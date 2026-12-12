@@ -9,7 +9,7 @@ xcodebuild -project LectureStream.xcodeproj -scheme LectureStream -configuration
 app="$build_dir/DerivedData/Build/Products/Release-iphoneos/LectureStream.app"
 test -f "$app/Info.plist"
 test -f "$app/LectureStream"
-xcrun lipo -verify_arch arm64 "$app/LectureStream"
+xcrun lipo "$app/LectureStream" -verify_arch arm64
 rm -rf "$build_dir/Payload"
 mkdir -p "$build_dir/Payload"
 ditto "$app" "$build_dir/Payload/LectureStream.app"

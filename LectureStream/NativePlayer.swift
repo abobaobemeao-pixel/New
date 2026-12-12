@@ -24,6 +24,34 @@ private enum PlaybackError: LocalizedError {
     var errorDescription: String? { "TUM Live did not return a playable video URL for this lecture. Check your enrollment and sign-in, or try again later." }
 }
 
+private enum StreamQuality: String, CaseIterable, Identifiable {
+    case automatic, balanced, dataSaver, high
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .automatic: return "Auto (adaptive)"
+        case .balanced: return "Balanced"
+        case .dataSaver: return "Data saver"
+        case .high: return "High"
+        }
+    }
+    var bitRate: Double {
+        switch self {
+        case .automatic: return 0
+        case .balanced: return 2_500_000
+        case .dataSaver: return 900_000
+        case .high: return 5_000_000
+        }
+    }
+    var detail: String {
+        switch self {
+        case .automatic: return "No preferred bitrate limit"
+        case .balanced: return "Prefer up to 2.5 Mbps"
+        case .dataSaver: return "Prefer up to 0.9 Mbps"
+        case .high: return "Prefer up to 5 Mbps"
+        }
+    }
+}
 @MainActor private final class NativePlayback: ObservableObject {
     let player = AVPlayer()
     @Published var sources: [PlaybackSource] = []
@@ -31,14 +59,35 @@ private enum PlaybackError: LocalizedError {
     @Published var loading = false
     @Published var error: String?
     @Published var speed: Float = 1
-    @Published var elapsed: Double = 0
-    @Published var duration: Double = 0
+    // AVKit draws its own timeline. These values must not invalidate the entire
+    // SwiftUI hierarchy on each playback tick.
+    private var elapsed: Double = 0
+    private var duration: Double = 0
     @Published var isLive = false
-    @Published var isPlaying = false
+    @Published private(set) var buffering = false
+    @Published private(set) var quality = StreamQuality(rawValue: UserDefaults.standard.string(forKey: "player.streamQuality") ?? "") ?? .balanced
+    private var resuming = false
     private var resumeKey: String?
     private var pendingSeek: Double?
     private var savedSecond: Int = -1
     private var generation = 0
+
+    init() {
+        player.automaticallyWaitsToMinimizeStalling = true
+    }
+
+    private func setBuffering(_ value: Bool) {
+        if buffering != value { buffering = value }
+    }
+
+    func changeQuality(_ value: StreamQuality) {
+        guard quality != value else { return }
+        quality = value
+        UserDefaults.standard.set(value.rawValue, forKey: "player.streamQuality")
+        if selected?.url.isFileURL == false {
+            player.currentItem?.preferredPeakBitRate = value.bitRate
+        }
+    }
 
     func load(video: Video, api: TUMAPI, scope: String, localURL: URL?) async {
         generation += 1
@@ -47,6 +96,9 @@ private enum PlaybackError: LocalizedError {
         error = nil
         player.pause()
         player.replaceCurrentItem(with: nil)
+        pendingSeek = nil
+        resuming = false
+        setBuffering(false)
         sources = []
         selected = nil
         elapsed = 0
@@ -103,8 +155,12 @@ private enum PlaybackError: LocalizedError {
     func select(_ source: PlaybackSource, at time: Double? = nil) async {
         generation += 1
         let ticket = generation
-        let position = time ?? elapsed
+        let current = player.currentTime().seconds
+        let position = time ?? (current.isFinite && current >= 0 ? current : elapsed)
         player.pause()
+        pendingSeek = nil
+        resuming = false
+        setBuffering(false)
         loading = true
         error = nil
         defer { if ticket == generation { loading = false } }
@@ -120,34 +176,54 @@ private enum PlaybackError: LocalizedError {
         }
         let asset = AVURLAsset(url: source.url, options: source.url.isFileURL ? nil : [AVURLAssetHTTPCookiesKey: cookies])
         let item = AVPlayerItem(asset: asset)
+        if !source.url.isFileURL {
+            // Give recordings a larger buffer; keep live lectures closer to real time.
+            item.preferredForwardBufferDuration = isLive ? 8 : 25
+            item.preferredPeakBitRate = quality.bitRate
+        }
         pendingSeek = !isLive && position > 0 && position.isFinite ? position : nil
         player.replaceCurrentItem(with: item)
         selected = source
         player.defaultRate = speed
-        player.playImmediately(atRate: speed)
+        setBuffering(true)
+        // Do not play the beginning of a recording and then seek again: prepare
+        // the saved position first, and let AVPlayer build a sufficient buffer.
+        if pendingSeek == nil { player.play() }
     }
 
     func update() {
         guard let item = player.currentItem else { return }
         if item.status == .failed {
             player.pause()
+            setBuffering(false)
             // Do not display raw errors that might contain private signed URLs.
-            error = "Native playback failed. The stream may have expired, be unavailable, or require renewed TUM sign-in. Try reloading the lecture."
-            isPlaying = false
+            if error == nil { error = "Native playback failed. The stream may have expired, be unavailable, or require renewed TUM sign-in. Try reloading the lecture." }
             return
         }
-        isPlaying = player.timeControlStatus == .playing
+        setBuffering(item.status == .unknown || pendingSeek != nil || resuming || player.timeControlStatus == .waitingToPlayAtSpecifiedRate)
         let length = item.duration.seconds
         duration = length.isFinite && length > 0 ? length : 0
         if item.status == .readyToPlay, let target = pendingSeek {
             pendingSeek = nil
-            seek(duration > 0 ? min(target, max(0, duration - 1)) : target)
+            resuming = true
+            let ticket = generation
+            let seconds = duration > 0 ? min(target, max(0, duration - 1)) : target
+            player.seek(to: CMTime(seconds: seconds, preferredTimescale: 600),
+                        toleranceBefore: CMTime(seconds: 0.5, preferredTimescale: 600),
+                        toleranceAfter: CMTime(seconds: 0.5, preferredTimescale: 600)) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.generation == ticket else { return }
+                    self.resuming = false
+                    self.player.defaultRate = self.speed
+                    self.player.play()
+                }
+            }
             return
         }
         let now = player.currentTime().seconds
         if now.isFinite && now >= 0 { elapsed = now }
-        if !isLive && item.status == .readyToPlay && pendingSeek == nil && Int(elapsed) / 5 != savedSecond {
-            savedSecond = Int(elapsed) / 5
+        if !isLive && item.status == .readyToPlay && pendingSeek == nil && !resuming && Int(elapsed) / 15 != savedSecond {
+            savedSecond = Int(elapsed) / 15
             persist()
         }
     }
@@ -157,19 +233,22 @@ private enum PlaybackError: LocalizedError {
         let target = min(max(0, seconds), duration > 0 ? duration : max(0, seconds))
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
     }
-    func skip(_ delta: Double) { seek(elapsed + delta) }
+    func skip(_ delta: Double) {
+        let now = player.currentTime().seconds
+        seek((now.isFinite && now >= 0 ? now : elapsed) + delta)
+    }
     func changeSpeed(_ value: Float) {
         speed = value
         player.defaultRate = value
-        if player.rate != 0 { player.rate = value }
+        if player.timeControlStatus != .paused && !resuming { player.play() }
     }
     func persist() {
-        guard !isLive, pendingSeek == nil, elapsed.isFinite, let resumeKey else { return }
+        guard !isLive, pendingSeek == nil, !resuming, elapsed.isFinite, let resumeKey else { return }
         UserDefaults.standard.set(duration > 0 && elapsed >= duration - 2 ? 0 : elapsed, forKey: resumeKey)
     }
     func stop() {
         generation += 1
-        if let item = player.currentItem, item.status == .readyToPlay, pendingSeek == nil {
+        if let item = player.currentItem, item.status == .readyToPlay, pendingSeek == nil, !resuming {
             let now = player.currentTime().seconds
             if now.isFinite && now >= 0 { elapsed = now }
             persist()
@@ -212,8 +291,11 @@ struct PlayerScreen: View {
                         ZStack {
                             Color.black
                             SystemVideoPlayer(player: playback.player)
-                            if playback.loading {
-                                ProgressView("Loading lecture…").tint(.white).foregroundStyle(.white)
+                            if playback.loading || playback.buffering {
+                                ProgressView(playback.loading ? "Loading lecture…" : "Buffering…")
+                                    .tint(.white).foregroundStyle(.white)
+                                    .padding(12).background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 10))
+                                    .allowsHitTesting(false)
                             }
                             if let error = playback.error {
                                 VStack(spacing: 10) {
@@ -247,6 +329,24 @@ struct PlayerScreen: View {
                                 } label: { Label(speedText(playback.speed), systemImage: "speedometer") }
                             }.buttonStyle(.bordered).disabled(playback.selected == nil || playback.error != nil)
 
+                            if playback.selected?.url.isFileURL == false {
+                                Menu {
+                                    ForEach(StreamQuality.allCases) { mode in
+                                        Button { playback.changeQuality(mode) } label: {
+                                            if mode == playback.quality { Label(mode.title, systemImage: "checkmark") }
+                                            else { Text(mode.title) }
+                                        }
+                                    }
+                                } label: {
+                                    Label("Quality: " + playback.quality.title, systemImage: "gearshape")
+                                }.buttonStyle(.bordered)
+                                Text(playback.quality.detail + " · Actual quality depends on the available stream variants.")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if downloads.activeVideo != nil {
+                                    Label("A download is running. Cancel it in Library if streaming stalls.", systemImage: "arrow.down.circle")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
                             if playback.sources.count > 1 {
                                 Menu {
                                     ForEach(playback.sources) { source in
@@ -297,7 +397,7 @@ struct PlayerScreen: View {
         .task {
             while !Task.isCancelled {
                 playback.update()
-                try? await Task.sleep(nanoseconds: 500_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
         .onDisappear { playback.stop() }

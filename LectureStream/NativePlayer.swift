@@ -14,7 +14,7 @@ private struct PlaybackStream: Decodable {
     let playlistUrlPres: String?
     let liveNow: Bool?
 }
-private struct PlaybackSource: Identifiable, Hashable {
+struct PlaybackSource: Identifiable, Hashable {
     let title: String
     let url: URL
     var id: String { title }
@@ -24,7 +24,7 @@ private enum PlaybackError: LocalizedError {
     var errorDescription: String? { "TUM Live did not return a playable video URL for this lecture. Check your enrollment and sign-in, or try again later." }
 }
 
-private enum StreamQuality: String, CaseIterable, Identifiable {
+enum StreamQuality: String, CaseIterable, Identifiable {
     case automatic, balanced, dataSaver, high
     var id: String { rawValue }
     var title: String {
@@ -52,7 +52,7 @@ private enum StreamQuality: String, CaseIterable, Identifiable {
         }
     }
 }
-@MainActor private final class NativePlayback: ObservableObject {
+@MainActor final class NativePlayback: ObservableObject {
     let player = AVPlayer()
     @Published var sources: [PlaybackSource] = []
     @Published var selected: PlaybackSource?
@@ -71,6 +71,9 @@ private enum StreamQuality: String, CaseIterable, Identifiable {
     private var pendingSeek: Double?
     private var savedSecond: Int = -1
     private var generation = 0
+    private var sessionKey: String?
+    private var loadTask: Task<Void, Never>?
+    private var monitorTask: Task<Void, Never>?
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
@@ -89,7 +92,31 @@ private enum StreamQuality: String, CaseIterable, Identifiable {
         }
     }
 
-    func load(video: Video, api: TUMAPI, scope: String, localURL: URL?) async {
+    // Playback belongs to the lecture presentation, not the embedded view.
+    // AVKit fullscreen/PiP can temporarily hide the SwiftUI hierarchy.
+    func begin(video: Video, api: TUMAPI, scope: String, localURL: URL?, force: Bool = false) {
+        let key = "\(scope)/\(video.courseSlug)/\(video.id)"
+        guard force || sessionKey != key else { return }
+        if sessionKey != nil && sessionKey != key { stop() }
+        sessionKey = key
+        loadTask?.cancel()
+        generation += 1
+        loadTask = Task { [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            await self.load(video: video, api: api, scope: scope, localURL: localURL)
+        }
+        if monitorTask == nil {
+            monitorTask = Task { [weak self] in
+                while !Task.isCancelled {
+                    self?.update()
+                    do { try await Task.sleep(nanoseconds: 500_000_000) }
+                    catch { break }
+                }
+            }
+        }
+    }
+
+    private func load(video: Video, api: TUMAPI, scope: String, localURL: URL?) async {
         generation += 1
         let ticket = generation
         loading = true
@@ -248,6 +275,11 @@ private enum StreamQuality: String, CaseIterable, Identifiable {
     }
     func stop() {
         generation += 1
+        loadTask?.cancel()
+        loadTask = nil
+        monitorTask?.cancel()
+        monitorTask = nil
+        sessionKey = nil
         if let item = player.currentItem, item.status == .readyToPlay, pendingSeek == nil, !resuming {
             let now = player.currentTime().seconds
             if now.isFinite && now >= 0 { elapsed = now }
@@ -255,15 +287,24 @@ private enum StreamQuality: String, CaseIterable, Identifiable {
         }
         player.pause()
         player.replaceCurrentItem(with: nil)
+        pendingSeek = nil
+        resuming = false
+        selected = nil
+        sources = []
+        loading = false
+        error = nil
+        setBuffering(false)
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 }
 
 private struct SystemVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
+    func makeCoordinator() -> Coordinator { Coordinator(player: player) }
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
+        controller.delegate = context.coordinator
         controller.showsPlaybackControls = true
         controller.allowsPictureInPicturePlayback = true
         controller.videoGravity = .resizeAspect
@@ -272,12 +313,37 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
         if controller.player !== player { controller.player = player }
     }
+
+    @MainActor final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
+        let player: AVPlayer
+        init(player: AVPlayer) { self.player = player }
+
+        func playerViewController(_ playerViewController: AVPlayerViewController,
+                                  willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+            preservePlayback(playerViewController, coordinator)
+        }
+
+        func playerViewController(_ playerViewController: AVPlayerViewController,
+                                  willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
+            preservePlayback(playerViewController, coordinator)
+        }
+
+        private func preservePlayback(_ controller: AVPlayerViewController, _ transition: UIViewControllerTransitionCoordinator) {
+            let item = player.currentItem
+            let shouldPlay = player.timeControlStatus != .paused
+            transition.animate(alongsideTransition: nil) { [weak self, weak controller] _ in
+                guard let self, let controller, let item, self.player.currentItem === item else { return }
+                if controller.player !== self.player { controller.player = self.player }
+                if shouldPlay && self.player.timeControlStatus == .paused { self.player.play() }
+            }
+        }
+    }
 }
 
 struct PlayerScreen: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
-    @StateObject private var playback = NativePlayback()
+    @ObservedObject var playback: NativePlayback
     @EnvironmentObject private var downloads: DownloadStore
     @State private var showDownloads = false
     let video: Video
@@ -301,7 +367,7 @@ struct PlayerScreen: View {
                                 VStack(spacing: 10) {
                                     Image(systemName: "exclamationmark.triangle").font(.title2)
                                     Text(error).font(.footnote).multilineTextAlignment(.center)
-                                    Button("Retry") { Task { await load() } }.buttonStyle(.borderedProminent)
+                                    Button("Retry") { load(force: true) }.buttonStyle(.borderedProminent)
                                 }.foregroundStyle(.white).padding(16).frame(maxWidth: .infinity, maxHeight: .infinity).background(.black.opacity(0.90))
                             }
                         }
@@ -393,16 +459,11 @@ struct PlayerScreen: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
         .sheet(isPresented: $showDownloads) { DownloadOptionsView(video: video) }
-        .task(id: video.id) { await load() }
-        .task {
-            while !Task.isCancelled {
-                playback.update()
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-            }
-        }
-        .onDisappear { playback.stop() }
+        .onAppear { load() }
     }
 
-    private func load() async { await playback.load(video: video, api: store.api, scope: downloads.scope, localURL: downloads.localURL(for: video)) }
+    private func load(force: Bool = false) {
+        playback.begin(video: video, api: store.api, scope: downloads.scope, localURL: downloads.localURL(for: video), force: force)
+    }
     private func speedText(_ value: Float) -> String { "\(value.formatted(.number.precision(.fractionLength(0...2))))×" }
 }

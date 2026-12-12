@@ -8,6 +8,7 @@ import SwiftUI
 }
 struct RootView: View {
     @EnvironmentObject var store: Store
+    @StateObject private var playback = NativePlayback()
     var body: some View {
         TabView {
             NavigationStack { HomeView() }.tabItem { Label("Home", systemImage: "house.fill") }
@@ -17,7 +18,9 @@ struct RootView: View {
             NavigationStack { ProfileView() }.tabItem { Label("You", systemImage: "person.crop.circle") }
         }.task { await store.start() }
         .sheet(isPresented: $store.showLogin) { LoginScreen() }
-        .fullScreenCover(item: $store.player) { PlayerScreen(video: $0) }
+        .fullScreenCover(item: $store.player, onDismiss: { playback.stop() }) { video in
+            PlayerScreen(playback: playback, video: video)
+        }
     }
 }
 struct HomeView: View {

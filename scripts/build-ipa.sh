@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+swift scripts/create-icon.swift LectureStream/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+xcodegen generate
+build_dir="$PWD/build"
+mkdir -p "$build_dir"
+xcodebuild -project LectureStream.xcodeproj -scheme LectureStream -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$build_dir/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build
+app="$build_dir/DerivedData/Build/Products/Release-iphoneos/LectureStream.app"
+test -f "$app/Info.plist"
+test -f "$app/LectureStream"
+xcrun lipo -verify_arch arm64 "$app/LectureStream"
+rm -rf "$build_dir/Payload"
+mkdir -p "$build_dir/Payload"
+ditto "$app" "$build_dir/Payload/LectureStream.app"
+rm -f "$build_dir/LectureStream.ipa"
+(cd "$build_dir" && /usr/bin/zip -q -r -y LectureStream.ipa Payload)
+/usr/bin/unzip -t "$build_dir/LectureStream.ipa"

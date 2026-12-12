@@ -1,0 +1,96 @@
+import SwiftUI
+
+struct CoursesView: View {
+    @EnvironmentObject var store: Store
+    var body: some View {
+        List {
+            Section("My enrolled courses") {
+                if store.account == nil { SignInCard().listRowInsets(EdgeInsets()) }
+                else if store.enrolled.isEmpty { Text("No enrolled courses returned for this semester.").foregroundStyle(.secondary) }
+                else { ForEach(store.enrolled) { course in CourseLink(course: course) } }
+            }
+            Section("Public courses") {
+                let other = store.courses.filter { course in !store.enrolled.contains { $0.id == course.id } }
+                if other.isEmpty { Text("No public courses loaded.").foregroundStyle(.secondary) }
+                ForEach(other) { course in CourseLink(course: course) }
+            }
+            if let error = store.error { Section { ErrorBanner(message: error) } }
+        }.navigationTitle("Courses").toolbar { ToolbarItem(placement: .topBarTrailing) { SemesterMenu() } }.refreshable { await store.refresh() }
+    }
+}
+struct CourseLink: View {
+    let course: Course
+    var body: some View { NavigationLink { CourseDetail(course: course) } label: { HStack(spacing: 12) { Image(systemName: "books.vertical.fill").foregroundStyle(.tint).frame(width: 40, height: 40).background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10)); VStack(alignment: .leading) { Text(course.name).font(.subheadline.bold()); Text(course.slug).font(.caption).foregroundStyle(.secondary) } }.padding(.vertical, 4) } }
+}
+struct CourseDetail: View {
+    @EnvironmentObject var store: Store
+    let course: Course
+    @State private var details: Course?
+    @State private var failure: String?
+    @State private var loading = false
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 18) {
+                Text(course.name).font(.title.bold()).padding(.horizontal)
+                if loading { ProgressView("Loading recordings…").frame(maxWidth: .infinity) }
+                if let failure { VStack(alignment: .leading) { Text(failure).font(.footnote); Button("Retry") { Task { await load() } } }.padding(.horizontal) }
+                let items = (details ?? course).recordings.sorted { ($0.date ?? .distantPast) > ($1.date ?? .distantPast) }
+                if !loading && items.isEmpty { EmptyPanel(icon: "film", title: "No recordings", detail: "This course may not publish recordings, or your session may not have access.") }
+                ForEach(items) { lecture in VideoCard(video: Video(lecture: lecture, courseName: course.name, courseSlug: course.slug)) }
+            }.padding(.vertical)
+        }.navigationTitle("Lectures").navigationBarTitleDisplayMode(.inline).task { await load() }.refreshable { await load() }
+    }
+    private func load() async { guard let term = store.selectedSemester ?? course.semester else { return }; loading = true; failure = nil; defer { loading = false }; do { details = try await store.api.details(course, fallback: term) } catch { failure = error.localizedDescription } }
+}
+struct SearchView: View {
+    @EnvironmentObject var store: Store
+    @State private var query = ""
+    var body: some View {
+        List {
+            if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { EmptyPanel(icon: "magnifyingglass", title: "Find a lecture", detail: "Search the loaded courses and recordings in this semester.") }
+            else {
+                let courses = store.courses.filter { $0.name.localizedCaseInsensitiveContains(query) || $0.slug.localizedCaseInsensitiveContains(query) }
+                let videos = store.videos.filter { $0.lecture.title.localizedCaseInsensitiveContains(query) || $0.courseName.localizedCaseInsensitiveContains(query) }
+                if courses.isEmpty && videos.isEmpty { Text("No matches. Try another semester or open a course to browse its recordings.").foregroundStyle(.secondary) }
+                if !courses.isEmpty { Section("Courses") { ForEach(courses) { CourseLink(course: $0) } } }
+                if !videos.isEmpty { Section("Lectures") { ForEach(videos) { VideoRow(video: $0) } } }
+            }
+        }.navigationTitle("Search").searchable(text: $query, prompt: "Course or lecture").toolbar { ToolbarItem(placement: .topBarTrailing) { SemesterMenu() } }
+    }
+}
+struct VideoRow: View {
+    @EnvironmentObject var store: Store
+    let video: Video
+    var body: some View { Button { store.open(video) } label: { HStack(spacing: 12) { Image(systemName: "play.rectangle.fill").font(.title2).foregroundStyle(.tint).frame(width: 60, height: 45).background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8)); VStack(alignment: .leading, spacing: 4) { Text(video.lecture.title).font(.subheadline.bold()).foregroundStyle(.primary).lineLimit(2); Text(video.courseName).font(.caption).foregroundStyle(.secondary).lineLimit(1) }; Spacer(); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) } }.buttonStyle(.plain) }
+}
+struct LibraryView: View {
+    @EnvironmentObject var store: Store
+    @State private var confirm = false
+    var body: some View {
+        List {
+            Section("Watch later") { if store.library.saved.isEmpty { Text("Save a lecture using its bookmark button.").foregroundStyle(.secondary) }; ForEach(store.library.saved) { video in VideoRow(video: video).swipeActions { Button(role: .destructive) { store.toggle(video) } label: { Label("Remove", systemImage: "trash") } } } }
+            Section("Recently opened") { if store.library.history.isEmpty { Text("Your recently opened lectures appear here.").foregroundStyle(.secondary) }; ForEach(store.library.history) { VideoRow(video: $0) }; if !store.library.history.isEmpty { Button("Clear history", role: .destructive) { confirm = true } } }
+        }.navigationTitle("Library").confirmationDialog("Clear your local lecture history?", isPresented: $confirm, titleVisibility: .visible) { Button("Clear history", role: .destructive) { store.clearHistory() } }
+    }
+}
+struct ProfileView: View {
+    @EnvironmentObject var store: Store
+    @State private var confirm = false
+    var body: some View {
+        List {
+            Section("Account") {
+                if let account = store.account {
+                    Label(account.displayName.isEmpty ? "TUM account" : account.displayName, systemImage: "person.crop.circle.fill").font(.headline)
+                    Label("Session verified with TUM Live", systemImage: "checkmark.shield").foregroundStyle(.secondary)
+                    Button("Sign out on this device", role: .destructive) { confirm = true }
+                } else { SignInCard().listRowInsets(EdgeInsets()) }
+                Button("Refresh account and courses") { Task { await store.refresh() } }.disabled(store.loading)
+            }
+            Section("About") {
+                Text("LectureStream is an independent iOS client for TUM Live, not an official TUM app.")
+                Text("Your password is entered on TUM's own page. Session cookies stay on this device; saved lectures and history are stored locally by account.")
+                Text("Course permissions and video playback remain controlled by TUM Live.")
+            }.font(.subheadline)
+        }.navigationTitle("You").confirmationDialog("Sign out of LectureStream?", isPresented: $confirm, titleVisibility: .visible) { Button("Sign out", role: .destructive) { Task { await store.signOut() } } } message: { Text("This clears the app's web session. It does not sign you out of other TUM apps or Safari.") }
+    }
+}

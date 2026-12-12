@@ -1,0 +1,4 @@
+build/
+LectureStream.xcodeproj/
+LectureStream/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+.DS_Store

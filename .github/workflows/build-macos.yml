@@ -1,0 +1,29 @@
+name: Build LectureStream macOS
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'macOS/**'
+      - '.github/workflows/build-macos.yml'
+      - 'scripts/create-icon.swift'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15-intel
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcodebuild -version
+      - run: brew install xcodegen
+      - name: Build universal macOS app and disk image
+        run: bash macOS/build-mac.sh
+      - name: Upload Mac installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: LectureStream-macOS
+          path: |
+            macOS/build/LectureStream-macOS.dmg
+            macOS/build/LectureStream-macOS.zip
+          if-no-files-found: error

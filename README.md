@@ -12,3 +12,6 @@ Offline downloads: Library → Downloads. The stream-detail API must indicate do
 Playback performance (0.3.1): AVPlayer waits for sufficient buffer, requests 25 seconds forward buffering for recordings and 8 seconds for live streams, resumes at the stored position before playback, and avoids publishing timeline ticks to the SwiftUI screen. Quality preferences are Auto, Balanced (default), Data saver and High; these are HLS bitrate hints rather than forced resolution, and depend on the server's available variants. Real-device network and playback measurements are still needed.
 
 Fullscreen lifecycle (0.3.2): the root lecture presentation retains one native playback session. AVKit fullscreen transitions and download sheets no longer trigger destructive cleanup or a fresh API load on reappearance. Monitoring runs for the session lifetime, and the player is cleared when the lecture cover actually closes. Fullscreen transition callbacks retain the same player item and restore playback if it had been playing before transition. Requires real-device fullscreen and rotation verification.
+
+## macOS
+A separate native macOS 14+ desktop app lives in [macOS/](macOS/README.md). Its own workflow builds universal Intel/Apple Silicon DMG and ZIP installers. The iOS app is unchanged.

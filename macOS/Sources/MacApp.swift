@@ -1,0 +1,411 @@
+import SwiftUI
+import AppKit
+import AVKit
+import AVFoundation
+
+@main struct LectureStreamMacApp: App {
+    @StateObject private var store = Store()
+    var body: some Scene {
+        Window("LectureStream", id: "main") {
+            DesktopRoot().environmentObject(store).environmentObject(store.downloads)
+                .frame(minWidth: 850, minHeight: 540)
+                .tint(Color(red: 0.13, green: 0.46, blue: 0.94))
+        }.defaultSize(width: 1280, height: 800)
+    }
+}
+private enum Destination: String, CaseIterable, Identifiable {
+    case home = "Home", live = "Live now", enrolled = "My courses", courses = "All courses"
+    case saved = "Watch later", history = "History", downloads = "Downloads"
+    var id: String { rawValue }
+    var icon: String {
+        switch self {
+        case .home: return "house"
+        case .live: return "dot.radiowaves.left.and.right"
+        case .enrolled: return "graduationcap"
+        case .courses: return "rectangle.stack"
+        case .saved: return "bookmark"
+        case .history: return "clock.arrow.circlepath"
+        case .downloads: return "arrow.down.circle"
+        }
+    }
+}
+struct DesktopRoot: View {
+    @EnvironmentObject private var store: Store
+    @EnvironmentObject private var downloads: DownloadStore
+    @StateObject private var playback = NativePlayback()
+    @State private var destination: Destination? = .home
+    @State private var search = ""
+    @State private var course: Course?
+    @State private var courseLectures: [Video] = []
+    @State private var courseLoading = false
+    @State private var courseError: String?
+    @State private var confirmSignOut = false
+    @State private var deleting: OfflineLecture?
+    private var current: Destination { destination ?? .home }
+    private var browsingCourses: Bool { current == .enrolled || current == .courses }
+    private var courseList: [Course] {
+        (current == .enrolled ? store.enrolled : store.courses)
+            .filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+            .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+    private var videos: [Video] {
+        let base: [Video]
+        switch current {
+        case .home: base = store.videos
+        case .live: base = store.liveVideos
+        case .enrolled, .courses: base = courseLectures
+        case .saved: base = store.library.saved
+        case .history: base = store.library.history
+        case .downloads: base = downloads.items.map(\.video)
+        }
+        return base.filter { search.isEmpty || $0.lecture.title.localizedCaseInsensitiveContains(search) || $0.courseName.localizedCaseInsensitiveContains(search) }
+    }
+    var body: some View {
+        NavigationSplitView {
+            List(selection: $destination) {
+                Section("Discover") {
+                    ForEach([Destination.home, .live, .enrolled, .courses]) { item in
+                        Label(item.rawValue, systemImage: item.icon).tag(item)
+                    }
+                }
+                Section("Library") {
+                    ForEach([Destination.saved, .history, .downloads]) { item in
+                        Label(item.rawValue, systemImage: item.icon).tag(item)
+                    }
+                }
+            }.listStyle(.sidebar).navigationTitle("LectureStream")
+                .safeAreaInset(edge: .bottom) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Divider()
+                        if let account = store.account {
+                            Label(account.displayName.isEmpty ? "TUM account" : account.displayName, systemImage: "person.crop.circle.fill").font(.subheadline.bold())
+                            Button("Sign out", role: .destructive) { confirmSignOut = true }.buttonStyle(.borderless)
+                        } else {
+                            Button { store.showLogin = true } label: { Label("Sign in to TUM", systemImage: "person.crop.circle") }.buttonStyle(.borderedProminent)
+                            Text("Guest access to public lectures").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
+                }.navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 260)
+        } detail: {
+            HSplitView {
+                browser.frame(minWidth: 270, idealWidth: 380)
+                if let video = store.player {
+                    DesktopPlayer(video: video, playback: playback).frame(minWidth: 440)
+                } else {
+                    VStack(spacing: 14) {
+                        Image(systemName: "play.rectangle").font(.system(size: 62, weight: .light)).foregroundStyle(.secondary)
+                        Text("Your campus, on demand").font(.title2.bold())
+                        Text("Choose a lecture to start watching.").foregroundStyle(.secondary)
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity).frame(minWidth: 440)
+                }
+            }
+        }
+        .navigationSplitViewStyle(.balanced)
+        .toolbar {
+            ToolbarItem(placement: .automatic) {
+                if !store.semesters.isEmpty {
+                    Menu {
+                        ForEach(store.semesters) { term in
+                            Button { resetCourse(); Task { await store.select(term) } } label: {
+                                if term == store.selectedSemester { Label(term.label, systemImage: "checkmark") }
+                                else { Text(term.label) }
+                            }
+                        }
+                    } label: { Label(store.selectedSemester?.label ?? "Semester", systemImage: "calendar") }
+                }
+            }
+            ToolbarItem(placement: .automatic) {
+                Button { Task { await store.refresh() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
+                    .keyboardShortcut("r", modifiers: .command).disabled(store.loading)
+            }
+        }
+        .task { await store.start(); syncPlayback() }
+        .onChange(of: destination) { _, _ in resetCourse(); search = "" }
+        .onChange(of: store.player?.id) { _, _ in syncPlayback() }
+        .onChange(of: downloads.scope) { _, _ in resetCourse(); syncPlayback() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in playback.stop() }
+        .sheet(isPresented: $store.showLogin) { LoginScreen().frame(width: 740, height: 660) }
+        .confirmationDialog("Sign out and remove this account’s offline videos?", isPresented: $confirmSignOut) {
+            Button("Sign out", role: .destructive) { playback.stop(); Task { await store.signOut() } }
+        }
+        .confirmationDialog("Delete this offline video?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
+            Button("Delete", role: .destructive) {
+                if let deleting {
+                    if store.player?.id == deleting.id { playback.stop(); store.player = nil }
+                    downloads.remove(deleting)
+                }
+                deleting = nil
+            }
+        }
+    }
+    private var browser: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    if browsingCourses && course != nil {
+                        Button { resetCourse() } label: { Image(systemName: "chevron.left") }.help("Back to courses")
+                    }
+                    Text(browsingCourses ? course?.name ?? current.rawValue : current.rawValue).font(.title2.bold())
+                    Spacer()
+                    if store.loading || courseLoading { ProgressView().controlSize(.small) }
+                }
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search", text: $search).textFieldStyle(.plain)
+                    if !search.isEmpty { Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain) }
+                }.padding(9).background(Color.secondary.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+                if let error = store.error, current != .downloads { Text(error).font(.caption).foregroundStyle(.secondary).lineLimit(3) }
+                if let courseError, browsingCourses, course != nil {
+                    Text(courseError).font(.caption).foregroundStyle(.orange)
+                    Button("Retry") { if let course { openCourse(course) } }
+                }
+                if current == .history && !store.library.history.isEmpty { Button("Clear history") { store.clearHistory() }.buttonStyle(.borderless) }
+                if current == .downloads {
+                    if let message = downloads.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    if let active = downloads.activeVideo {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(active.lecture.title).font(.caption.bold())
+                            if let fraction = downloads.progress {
+                                ProgressView(value: fraction)
+                                Text(fraction.formatted(.percent.precision(.fractionLength(0)))).font(.caption2)
+                            } else { ProgressView() }
+                            Button("Cancel download", role: .destructive) { downloads.cancel() }.buttonStyle(.borderless)
+                        }
+                    }
+                    Text(ByteCountFormatter.string(fromByteCount: downloads.items.reduce(Int64(0)) { $0 + $1.bytes }, countStyle: .file) + " stored locally").font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding(16)
+            Divider()
+            if browsingCourses && course == nil {
+                if courseList.isEmpty { emptyState("No courses", "Select another semester, refresh, or sign in.") }
+                else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            ForEach(courseList) { item in
+                                Button { openCourse(item) } label: {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "books.vertical.fill").font(.title2).foregroundStyle(.blue).frame(width: 40, height: 46)
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text(item.name).font(.headline).foregroundStyle(.primary)
+                                            Text(item.semester?.label ?? "Course").font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                                    }.padding(10).contentShape(Rectangle())
+                                }.buttonStyle(.plain).background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                            }
+                        }.padding(12)
+                    }
+                }
+            } else if videos.isEmpty {
+                emptyState(courseLoading || store.loading ? "Loading…" : "No lectures", current == .downloads ? "Download an eligible lecture from the player." : "Try another search, semester or course.")
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 9) {
+                        ForEach(videos) { video in
+                            Button { store.open(video) } label: {
+                                LectureTile(video: video, selected: store.player?.id == video.id, offline: downloads.localURL(for: video) != nil)
+                            }.buttonStyle(.plain).contextMenu {
+                                Button(store.isSaved(video) ? "Remove from watch later" : "Save to watch later") { store.toggle(video) }
+                                if let item = downloads.items.first(where: { $0.id == video.id }), current == .downloads {
+                                    Button("Delete download", role: .destructive) { deleting = item }
+                                }
+                            }
+                        }
+                    }.padding(12)
+                }
+            }
+        }.frame(maxHeight: .infinity)
+    }
+    private func emptyState(_ title: String, _ detail: String) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: current.icon).font(.system(size: 34)).foregroundStyle(.secondary)
+            Text(title).font(.headline)
+            Text(detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
+        }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+    private func resetCourse() { course = nil; courseLectures = []; courseLoading = false; courseError = nil }
+    private func openCourse(_ selected: Course) {
+        course = selected
+        search = ""
+        courseError = nil
+        courseLectures = selected.recordings.map { Video(lecture: $0, courseName: selected.name, courseSlug: selected.slug) }
+        guard let term = store.selectedSemester ?? selected.semester else { return }
+        courseLoading = true
+        Task {
+            defer { if course?.id == selected.id { courseLoading = false } }
+            do {
+                let detail = try await store.api.details(selected, fallback: term)
+                guard course?.id == selected.id else { return }
+                courseLectures = detail.recordings.map { Video(lecture: $0, courseName: detail.name, courseSlug: detail.slug) }
+                    .sorted { ($0.lecture.date ?? .distantPast) > ($1.lecture.date ?? .distantPast) }
+            } catch { if course?.id == selected.id { courseError = "Could not load all lectures. Please retry." } }
+        }
+    }
+    private func syncPlayback() {
+        guard let video = store.player else { playback.stop(); return }
+        playback.begin(video: video, api: store.api, scope: downloads.scope, localURL: downloads.localURL(for: video))
+    }
+}
+private struct LectureTile: View {
+    let video: Video
+    let selected: Bool
+    let offline: Bool
+    var body: some View {
+        HStack(spacing: 12) {
+            ZStack(alignment: .bottomTrailing) {
+                RoundedRectangle(cornerRadius: 8).fill(LinearGradient(colors: [Color(red: 0.10, green: 0.23, blue: 0.40), Color(red: 0.18, green: 0.46, blue: 0.68)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Image(systemName: "play.rectangle.fill").font(.title).foregroundStyle(.white.opacity(0.85)).frame(maxWidth: .infinity, maxHeight: .infinity)
+                if video.lecture.liveNow == true {
+                    Text("LIVE").font(.caption2.bold()).padding(4).background(.red, in: RoundedRectangle(cornerRadius: 4)).padding(5).foregroundStyle(.white)
+                } else if let length = video.lecture.durationText {
+                    Text(length).font(.caption2.monospacedDigit()).padding(3).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 3)).padding(5).foregroundStyle(.white)
+                }
+            }.frame(width: 106, height: 62)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(video.lecture.title).font(.subheadline.bold()).lineLimit(2).foregroundStyle(.primary)
+                Text(video.courseName).font(.caption).lineLimit(2).foregroundStyle(.secondary)
+                HStack(spacing: 5) {
+                    if offline { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).help("Available offline") }
+                    if let date = video.lecture.date { Text(date.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary) }
+                }.font(.caption2)
+            }
+            Spacer(minLength: 0)
+        }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
+            .background(selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
+    }
+}
+private struct DesktopPlayer: View {
+    @EnvironmentObject private var store: Store
+    @EnvironmentObject private var downloads: DownloadStore
+    let video: Video
+    @ObservedObject var playback: NativePlayback
+    @State private var showDownload = false
+    private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("Now watching", systemImage: "play.rectangle").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                Spacer()
+                Button { store.player = nil } label: { Image(systemName: "xmark.circle.fill").font(.title2) }.buttonStyle(.plain).help("Close lecture")
+            }.padding(14)
+            ZStack {
+                Color.black
+                MacVideoSurface(player: playback.player)
+                if playback.loading || playback.buffering {
+                    ProgressView(playback.loading ? "Loading lecture…" : "Buffering…").padding(14)
+                        .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
+                        .environment(\.colorScheme, .dark).allowsHitTesting(false)
+                }
+                if let error = playback.error {
+                    VStack(spacing: 12) {
+                        Image(systemName: "exclamationmark.triangle").font(.title)
+                        Text(error).multilineTextAlignment(.center).font(.callout)
+                        Button("Retry") { playback.begin(video: video, api: store.api, scope: downloads.scope, localURL: downloads.localURL(for: video), force: true) }.buttonStyle(.borderedProminent)
+                        Button("Sign in to TUM") { store.showLogin = true }
+                    }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(.black.opacity(0.94)).environment(\.colorScheme, .dark)
+                }
+            }.frame(minHeight: 250, idealHeight: 480, maxHeight: .infinity)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text(video.lecture.title).font(.title2.bold()).textSelection(.enabled)
+                    Text(video.courseName).font(.subheadline).foregroundStyle(.secondary)
+                    HStack(spacing: 9) {
+                        if playback.isLive { Label("LIVE", systemImage: "dot.radiowaves.left.and.right").foregroundStyle(.red).font(.caption.bold()) }
+                        else {
+                            Button { playback.skip(-10) } label: { Image(systemName: "gobackward.10") }.help("Back 10 seconds")
+                            Button { playback.skip(10) } label: { Image(systemName: "goforward.10") }.help("Forward 10 seconds")
+                        }
+                        Menu {
+                            ForEach(speeds, id: \.self) { speed in
+                                Button { playback.changeSpeed(speed) } label: {
+                                    if speed == playback.speed { Label(speedLabel(speed), systemImage: "checkmark") }
+                                    else { Text(speedLabel(speed)) }
+                                }
+                            }
+                        } label: { Label(speedLabel(playback.speed), systemImage: "speedometer") }
+                        if playback.selected?.url.isFileURL == false {
+                            Menu {
+                                ForEach(StreamQuality.allCases) { quality in
+                                    Button { playback.changeQuality(quality) } label: {
+                                        if quality == playback.quality { Label(quality.title, systemImage: "checkmark") }
+                                        else { Text(quality.title) }
+                                    }
+                                }
+                            } label: { Label(playback.quality.title, systemImage: "gearshape") }
+                        }
+                    }
+                    if playback.sources.count > 1 {
+                        Menu {
+                            ForEach(playback.sources) { source in
+                                Button { Task { await playback.select(source) } } label: {
+                                    if playback.selected == source { Label(source.title, systemImage: "checkmark") }
+                                    else { Text(source.title) }
+                                }
+                            }
+                        } label: { Label(playback.selected?.title ?? "Video source", systemImage: "rectangle.on.rectangle") }
+                    }
+                    HStack {
+                        Button { store.toggle(video) } label: {
+                            Label(store.isSaved(video) ? "Saved" : "Watch later", systemImage: store.isSaved(video) ? "bookmark.fill" : "bookmark")
+                        }
+                        if video.lecture.liveNow != true {
+                            Button { showDownload = true } label: {
+                                Label(downloads.localURL(for: video) != nil ? "Downloaded" : "Download", systemImage: downloads.localURL(for: video) != nil ? "checkmark.circle.fill" : "arrow.down.circle")
+                            }
+                        }
+                        ShareLink(item: video.watchURL) { Label("Share", systemImage: "square.and.arrow.up") }
+                    }
+                    if downloads.activeVideo != nil { Text("A download is running. Cancel it from Downloads if streaming stalls.").font(.caption).foregroundStyle(.secondary) }
+                    if playback.selected?.url.isFileURL == true {
+                        Label("Playing offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.caption)
+                    } else { Label("Native Mac playback · TUM Live", systemImage: "play.circle").foregroundStyle(.secondary).font(.caption) }
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
+            }.frame(minHeight: 150, idealHeight: 210, maxHeight: 270)
+        }.sheet(isPresented: $showDownload) { MacDownloadDialog(video: video).frame(width: 460, height: 330) }
+    }
+    private func speedLabel(_ value: Float) -> String { "\(value.formatted(.number.precision(.fractionLength(0...2))))×" }
+}
+private struct MacDownloadDialog: View {
+    @EnvironmentObject private var store: Store
+    @EnvironmentObject private var downloads: DownloadStore
+    @Environment(\.dismiss) private var dismiss
+    let video: Video
+    @State private var choices: [DownloadOption] = []
+    @State private var loading = true
+    @State private var error: String?
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Download lecture").font(.title2.bold())
+            Text(video.lecture.title).foregroundStyle(.secondary)
+            if downloads.localURL(for: video) != nil {
+                Label("Already available offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            } else if loading {
+                ProgressView("Checking availability…")
+            } else if let error {
+                Text(error).font(.callout).foregroundStyle(.secondary)
+                Button("Retry") { Task { await load() } }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(choices) { choice in
+                            Button { downloads.begin(video: video, choice: choice, api: store.api); dismiss() } label: {
+                                Label(choice.friendlyName.isEmpty ? "Video" : choice.friendlyName, systemImage: "arrow.down.circle")
+                            }.buttonStyle(.borderedProminent).disabled(downloads.activeVideo != nil)
+                        }
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Text("Keep LectureStream running until the download finishes. Only authorized files are offered.").font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
+        }.padding(24).task { if downloads.localURL(for: video) == nil { await load() } else { loading = false } }
+    }
+    private func load() async {
+        loading = true; error = nil
+        defer { loading = false }
+        do { choices = try await downloads.options(for: video, api: store.api) }
+        catch is CancellationError { return }
+        catch { self.error = "No authorized download is available, or TUM Live could not be reached. Sign in if needed and retry." }
+    }
+}

@@ -6,3 +6,5 @@ For local building on macOS, install Xcode and XcodeGen, then run bash scripts/b
 Never enter TUM credentials anywhere except the official sign-in page. No credential collection or external backend is included.
 
 Lecture playback does not open a web view. The authenticated stream detail API resolves fresh HLS sources for each play request. The official web view is retained solely for university sign-in. If the server denies access or provides no playable URL, the app displays an error rather than bypassing restrictions or opening the website.
+
+Offline downloads: Library → Downloads. The stream-detail API must indicate downloads_enabled and supply a download_url. The app downloads only these authorized files, validates the downloaded media, stores it locally (not backed up), and plays it with AVPlayer without a network connection. One file per lecture; downloads run in the foreground with progress and cancellation. Account downloads are separated and removed at explicit sign-out. No HLS ripping or permission bypass. Real-device download, offline playback and sign-out testing are still required.

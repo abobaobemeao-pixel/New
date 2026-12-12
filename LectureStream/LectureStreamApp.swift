@@ -3,7 +3,7 @@ import SwiftUI
 @main struct LectureStreamApp: App {
     @StateObject private var store = Store()
     var body: some Scene {
-        WindowGroup { RootView().environmentObject(store).tint(Color(red: 0.13, green: 0.46, blue: 0.94)) }
+        WindowGroup { RootView().environmentObject(store).environmentObject(store.downloads).tint(Color(red: 0.13, green: 0.46, blue: 0.94)) }
     }
 }
 struct RootView: View {

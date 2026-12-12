@@ -2,6 +2,7 @@ import SwiftUI
 
 @MainActor final class Store: ObservableObject {
     let api = TUMAPI()
+    let downloads = DownloadStore()
     @Published var account: Account?
     @Published var semesters: [Semester] = []
     @Published var selectedSemester: Semester?
@@ -26,7 +27,7 @@ import SwiftUI
             do { nextAccount = try await api.account() }
             catch APIError.status(let n) where [401, 403, 404].contains(n) { nextAccount = nil }
             guard ticket == generation else { return }
-            if account?.id != nextAccount?.id { courses = []; enrolled = []; liveVideos = []; player = nil }; account = nextAccount; loadLibrary()
+            if account?.id != nextAccount?.id { courses = []; enrolled = []; liveVideos = []; player = nil }; account = nextAccount; downloads.setAccount(nextAccount?.id); loadLibrary()
             let terms = try await api.semesters()
             guard ticket == generation else { return }
             semesters = terms.semesters ?? [terms.current]
@@ -50,7 +51,7 @@ import SwiftUI
         } catch { if ticket == generation { self.error = error.localizedDescription } }
     }
     func select(_ semester: Semester) async { selectedSemester = semester; courses = []; enrolled = []; liveVideos = []; await refresh() }
-    func signOut() async { generation += 1; loading = true; player = nil; account = nil; courses = []; enrolled = []; liveVideos = []; library = LibraryData(); await api.clearSession(); await refresh() }
+    func signOut() async { generation += 1; loading = true; player = nil; downloads.signOut(); account = nil; courses = []; enrolled = []; liveVideos = []; library = LibraryData(); await api.clearSession(); await refresh() }
     var videos: [Video] {
         var seen = Set<Int>()
         return (liveVideos + courses.flatMap { course in course.recordings.map { Video(lecture: $0, courseName: course.name, courseSlug: course.slug) } }).filter { seen.insert($0.id).inserted }.sorted { a,b in

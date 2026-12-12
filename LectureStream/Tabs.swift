@@ -68,6 +68,7 @@ struct LibraryView: View {
     @State private var confirm = false
     var body: some View {
         List {
+            Section("Offline") { NavigationLink { DownloadsView() } label: { Label("Downloads", systemImage: "arrow.down.circle.fill") } }
             Section("Watch later") { if store.library.saved.isEmpty { Text("Save a lecture using its bookmark button.").foregroundStyle(.secondary) }; ForEach(store.library.saved) { video in VideoRow(video: video).swipeActions { Button(role: .destructive) { store.toggle(video) } label: { Label("Remove", systemImage: "trash") } } } }
             Section("Recently opened") { if store.library.history.isEmpty { Text("Your recently opened lectures appear here.").foregroundStyle(.secondary) }; ForEach(store.library.history) { VideoRow(video: $0) }; if !store.library.history.isEmpty { Button("Clear history", role: .destructive) { confirm = true } } }
         }.navigationTitle("Library").confirmationDialog("Clear your local lecture history?", isPresented: $confirm, titleVisibility: .visible) { Button("Clear history", role: .destructive) { store.clearHistory() } }
@@ -91,6 +92,6 @@ struct ProfileView: View {
                 Text("Your password is entered on TUM's own page. Session cookies stay on this device; saved lectures and history are stored locally by account.")
                 Text("Native video playback uses AVPlayer. TUM Live remains responsible for course permissions and stream availability.")
             }.font(.subheadline)
-        }.navigationTitle("You").confirmationDialog("Sign out of LectureStream?", isPresented: $confirm, titleVisibility: .visible) { Button("Sign out", role: .destructive) { Task { await store.signOut() } } } message: { Text("This clears the app's web session. It does not sign you out of other TUM apps or Safari.") }
+        }.navigationTitle("You").confirmationDialog("Sign out of LectureStream?", isPresented: $confirm, titleVisibility: .visible) { Button("Sign out", role: .destructive) { Task { await store.signOut() } } } message: { Text("This clears the app's web session and removes this account's offline videos. It does not sign you out of other TUM apps or Safari.") }
     }
 }

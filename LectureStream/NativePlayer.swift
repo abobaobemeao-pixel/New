@@ -40,7 +40,7 @@ private enum PlaybackError: LocalizedError {
     private var savedSecond: Int = -1
     private var generation = 0
 
-    func load(video: Video, api: TUMAPI, accountID: Int?) async {
+    func load(video: Video, api: TUMAPI, scope: String, localURL: URL?) async {
         generation += 1
         let ticket = generation
         loading = true
@@ -51,9 +51,19 @@ private enum PlaybackError: LocalizedError {
         selected = nil
         elapsed = 0
         duration = 0
-        resumeKey = "playback.\(accountID.map(String.init) ?? "guest").\(video.id)"
+        resumeKey = "playback.\(scope).\(video.id)"
         savedSecond = -1
         defer { if ticket == generation { loading = false } }
+        if let localURL, FileManager.default.fileExists(atPath: localURL.path) {
+            isLive = false
+            let source = PlaybackSource(title: "Offline", url: localURL)
+            sources = [source]
+            let resume = resumeKey.map { UserDefaults.standard.double(forKey: $0) } ?? 0
+            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+            try? AVAudioSession.sharedInstance().setActive(true)
+            await select(source, at: resume)
+            return
+        }
         do {
             // Resolve again on every open, including saved videos. No stored stream
             // URLs, no scraped HTML, and no anonymous retry for a denied request.
@@ -98,7 +108,7 @@ private enum PlaybackError: LocalizedError {
         loading = true
         error = nil
         defer { if ticket == generation { loading = false } }
-        let allCookies = await TUMAPI.dataStore.httpCookieStore.allCookies()
+        let allCookies = source.url.isFileURL ? [] : await TUMAPI.dataStore.httpCookieStore.allCookies()
         guard !Task.isCancelled, ticket == generation else { return }
         // Only cookies scoped to the media origin are made available to AVFoundation.
         let host = source.url.host?.lowercased() ?? ""
@@ -108,7 +118,7 @@ private enum PlaybackError: LocalizedError {
             let pathMatches = path == cookie.path || (path.hasPrefix(cookie.path) && (cookie.path.hasSuffix("/") || path.dropFirst(cookie.path.count).first == "/"))
             return (domain == host || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + domain))) && pathMatches && (cookie.expiresDate.map { $0 > Date() } ?? true)
         }
-        let asset = AVURLAsset(url: source.url, options: [AVURLAssetHTTPCookiesKey: cookies])
+        let asset = AVURLAsset(url: source.url, options: source.url.isFileURL ? nil : [AVURLAssetHTTPCookiesKey: cookies])
         let item = AVPlayerItem(asset: asset)
         pendingSeek = !isLive && position > 0 && position.isFinite ? position : nil
         player.replaceCurrentItem(with: item)
@@ -189,6 +199,8 @@ struct PlayerScreen: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
     @StateObject private var playback = NativePlayback()
+    @EnvironmentObject private var downloads: DownloadStore
+    @State private var showDownloads = false
     let video: Video
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
@@ -254,6 +266,11 @@ struct PlayerScreen: View {
                                 }.buttonStyle(.bordered)
                                 ShareLink(item: video.watchURL) { Label("Share", systemImage: "square.and.arrow.up") }.buttonStyle(.bordered)
                             }
+                            if video.lecture.liveNow != true {
+                                Button { showDownloads = true } label: {
+                                    Label(downloads.localURL(for: video) != nil ? "Downloaded" : "Download", systemImage: downloads.localURL(for: video) != nil ? "checkmark.circle.fill" : "arrow.down.circle")
+                                }.buttonStyle(.bordered)
+                            }
                             if playback.error != nil {
                                 Button("Sign in again") {
                                     dismiss()
@@ -275,6 +292,7 @@ struct PlayerScreen: View {
             }.navigationTitle("Now watching").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
+        .sheet(isPresented: $showDownloads) { DownloadOptionsView(video: video) }
         .task(id: video.id) { await load() }
         .task {
             while !Task.isCancelled {
@@ -285,6 +303,6 @@ struct PlayerScreen: View {
         .onDisappear { playback.stop() }
     }
 
-    private func load() async { await playback.load(video: video, api: store.api, accountID: store.account?.id) }
+    private func load() async { await playback.load(video: video, api: store.api, scope: downloads.scope, localURL: downloads.localURL(for: video)) }
     private func speedText(_ value: Float) -> String { "\(value.formatted(.number.precision(.fractionLength(0...2))))×" }
 }

@@ -89,7 +89,7 @@ struct ProfileView: View {
             Section("About") {
                 Text("LectureStream is an independent iOS client for TUM Live, not an official TUM app.")
                 Text("Your password is entered on TUM's own page. Session cookies stay on this device; saved lectures and history are stored locally by account.")
-                Text("Course permissions and video playback remain controlled by TUM Live.")
+                Text("Native video playback uses AVPlayer. TUM Live remains responsible for course permissions and stream availability.")
             }.font(.subheadline)
         }.navigationTitle("You").confirmationDialog("Sign out of LectureStream?", isPresented: $confirm, titleVisibility: .visible) { Button("Sign out", role: .destructive) { Task { await store.signOut() } } } message: { Text("This clears the app's web session. It does not sign you out of other TUM apps or Safari.") }
     }

@@ -99,27 +99,3 @@ struct LoginScreen: View {
         } catch { message = "Sign-in could not be verified. \(error.localizedDescription)" }
     }
 }
-struct PlayerScreen: View {
-    @EnvironmentObject var store: Store
-    @Environment(\.dismiss) var dismiss
-    let video: Video
-    @StateObject private var web = WebState()
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 0) {
-                WebPanel(url: video.watchURL, state: web)
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(video.lecture.title).font(.title3.bold())
-                    Text(video.courseName).font(.subheadline).foregroundStyle(.secondary)
-                    HStack {
-                        Button { store.toggle(video) } label: { Label(store.isSaved(video) ? "Saved" : "Save", systemImage: store.isSaved(video) ? "bookmark.fill" : "bookmark") }.buttonStyle(.bordered)
-                        ShareLink(item: video.watchURL) { Label("Share", systemImage: "square.and.arrow.up") }.buttonStyle(.bordered)
-                        Spacer()
-                    }
-                    Text("Playback, speed and fullscreen use TUM Live's official controls.").font(.caption).foregroundStyle(.secondary)
-                }.padding().frame(maxWidth: .infinity, alignment: .leading).background(.background)
-            }.navigationTitle("Now watching").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
-        }
-    }
-}

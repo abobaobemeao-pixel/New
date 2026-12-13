@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 echo "CampusStream USB Sync — one-time setup"
 echo "This installs pymobiledevice3 in a private virtual environment and a per-user LaunchAgent."
 echo "It does not install an iPhone or iPad app, modify signing, or require sudo."
-echo "Enable USB sync on the Mac and mobile device; connect only the intended unlocked iPhone or iPad.
-echo "Repeat setup for each device. Previously authorized devices can be retained.""
+echo "Enable USB sync on the Mac and mobile device; connect only the intended unlocked iPhone or iPad."
+echo "Repeat setup for each device. Previously authorized devices can be retained."
 read -r -p "Continue? [y/N] " answer
 [[ "$answer" == y || "$answer" == Y ]] || exit 0
 PY=""

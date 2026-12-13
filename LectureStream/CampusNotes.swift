@@ -99,6 +99,29 @@ private enum CampusNotesError: LocalizedError {
     @Published private(set) var records: [CampusNoteRecord] = []
     @Published private(set) var usbEnabled = UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled")
     @Published private(set) var usbStatus = "Automatic USB sync is off."
+    @Published private(set) var usbExchangeStatus = ""
+    private struct USBExchangeReceipt: Decodable {
+        let timestamp: Double
+        let received: Int
+        let sent: Int
+    }
+    private func updateUSBExchangeStatus() {
+        #if os(iOS)
+        let receiptURL = usbRoot.appendingPathComponent("last-exchange.json")
+        guard let data = try? Data(contentsOf: receiptURL), data.count < 4096,
+              let receipt = try? JSONDecoder().decode(USBExchangeReceipt.self, from: data),
+              receipt.timestamp.isFinite, receipt.received >= 0, receipt.sent >= 0 else {
+            usbExchangeStatus = "Waiting for the Mac USB helper. Authorize this device using setup on the Mac."
+            return
+        }
+        let date = Date(timeIntervalSince1970: receipt.timestamp)
+        let age = Date().timeIntervalSince(date)
+        let last = date.formatted(date: .abbreviated, time: .standard)
+        usbExchangeStatus = age >= -60 && age < 45
+            ? "Mac helper connected. Last exchange: " + last
+            : "No recent Mac exchange. Last contact: " + last
+        #endif
+    }
     @Published private(set) var returnNotice = ""
     @Published private(set) var pendingReturns: [URL] = []
     private var returnSamples: [URL: ReturnSample] = [:]
@@ -715,9 +738,15 @@ private enum CampusNotesError: LocalizedError {
         lastUSBPublish = .distantPast
         usbFailures.removeAll()
         usbTick()
+        #if os(iOS)
+        if !usbStatus.contains("failed") && !usbStatus.contains("could not") && !usbStatus.hasPrefix("USB staging:") {
+            usbStatus += " Local preparation complete; the Mac helper transfers staged files."
+        }
+        #endif
     }
     func usbTick() {
         guard usbEnabled else { return }
+        updateUSBExchangeStatus()
         do {
             if !usbPrepared { try prepareUSB() }
             CampusProgress.shared.usbTick()
@@ -1023,13 +1052,16 @@ private struct CampusNoteTransfer: FileDocument {
                             Toggle("Automatically sync study notes and reading progress over USB", isOn: Binding(
                                 get: { library.usbEnabled }, set: { library.setUSB($0) }))
                             Text(library.usbStatus).font(.caption).foregroundStyle(.secondary)
+                            if library.usbEnabled && !library.usbExchangeStatus.isEmpty {
+                                Text(library.usbExchangeStatus).font(.caption).foregroundStyle(.secondary)
+                            }
                             Button("Sync now") { library.syncNow() }.disabled(!library.usbEnabled)
                             #if os(macOS)
                             CampusUSBSetupView()
                             #else
-                            Text("Enable once, then connect to your trusted Mac after importing a GoodNotes export. The Mac helper transfers files even while CampusStream is closed. Received files appear automatically when the app is next active.").font(.caption).foregroundStyle(.secondary)
+                            Text("Authorize each iPhone or iPad once using USB setup on your trusted Mac. Keep the helper running. Sync now prepares local files; the Mac helper transfers them. Received files appear when CampusStream is active.").font(.caption).foregroundStyle(.secondary)
                             #endif
-                            Text("Only the chosen trusted device and CampusStream's shared sync folder are used. No network service. Latest export wins; personal file and folder deletions are propagated to updated devices.").font(.caption).foregroundStyle(.secondary)
+                            Text("Only explicitly authorized trusted devices and CampusStream's shared sync folder are used. No network service. Latest export wins; personal file and folder deletions are propagated to updated devices.").font(.caption).foregroundStyle(.secondary)
                         }
                         Section("Manual USB / file transfer") {
                             Button { export(nil) } label: { Label("Export all study documents", systemImage: "arrow.up.document") }
@@ -1178,7 +1210,7 @@ private struct CampusNotesPDFView: NSViewRepresentable {
     }
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("One-time setup: enable USB sync in both apps, connect and unlock only your intended iPad, and trust this Mac. The installer uses a local Python 3 virtual environment, installs pymobiledevice3, and registers a per-user login agent. Python 3.11+ and internet are needed once.")
+            Text("One-time setup: enable USB sync in both apps, connect and unlock only the intended iPhone or iPad, and trust this Mac. The installer uses a local Python 3 virtual environment, installs pymobiledevice3, and registers a per-user login agent. Python 3.11+ and internet are needed once.")
                 .font(.caption).foregroundStyle(.secondary)
             HStack {
                 Button("Set up automatic USB sync…") {

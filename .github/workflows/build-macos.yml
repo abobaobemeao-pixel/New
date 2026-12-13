@@ -47,7 +47,7 @@ jobs:
       - name: Package editable Mac source
         run: |
           mkdir -p "$RUNNER_TEMP/CampusStream-Xcode"
-          cp -R macOS/USBHelper macOS/Sources macOS/LectureStreamMac.xcodeproj macOS/README.md macOS/Tests macOS/build-remux.sh macOS/build/remux/ffmpeg macOS/build/remux/COPYING.LGPLv2.1 macOS/build/remux/source.tar.gz "$RUNNER_TEMP/CampusStream-Xcode/"
+          cp -R macOS/USBHelper macOS/Sources macOS/LectureStreamMac.xcodeproj macOS/README.md macOS/create-icon.swift macOS/Tests macOS/build-remux.sh macOS/build/remux/ffmpeg macOS/build/remux/COPYING.LGPLv2.1 macOS/build/remux/source.tar.gz "$RUNNER_TEMP/CampusStream-Xcode/"
           ditto -c -k --keepParent "$RUNNER_TEMP/CampusStream-Xcode" "$RUNNER_TEMP/CampusStream-Xcode.zip"
       - name: Upload Xcode project
         uses: actions/upload-artifact@v4

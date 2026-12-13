@@ -1264,7 +1264,7 @@ struct MoodleScreen: View {
     @State private var renameRequest: MaterialRename?
     @State private var renameText = ""
     @State private var renameError: String?
-    @State private var originalName: String?
+    @State private var originalNameRequest: MaterialRename?
     @State private var confirmReset = false
     @State private var showNoteLibrary = false
     @State private var pendingStudyPDF: MoodleFile?
@@ -1415,7 +1415,7 @@ struct MoodleScreen: View {
     @ViewBuilder private func renameActions(_ item: MoodleLink, course: URL) -> some View {
         Button { requestRename(item, course: course) } label: { Label("Rename", systemImage: "pencil") }
         if displayName(item, course: course) != item.title {
-            Button { originalName = item.title } label: { Label("Show original name", systemImage: "info.circle") }
+            Button { originalNameRequest = MaterialRename(item: item, course: course) } label: { Label("Show original name", systemImage: "info.circle") }
             Button {
                 do { try CampusMaterialNames.shared.rename(renameKey(item), course: course, name: nil) }
                 catch { materialError = error.localizedDescription }
@@ -1622,9 +1622,14 @@ struct MoodleScreen: View {
                 }
             }.padding(24).presentationDetents([.medium, .large])
         }
-        .alert("Original name", isPresented: Binding(get: { originalName != nil }, set: { if !$0 { originalName = nil } })) {
-            Button("OK") { originalName = nil }
-        } message: { Text(originalName ?? "") }
+        .sheet(item: $originalNameRequest) { request in
+            VStack(alignment: .leading, spacing: 16) {
+                Label("Original name", systemImage: "info.circle").font(.title2.bold())
+                Text(request.item.title).textSelection(.enabled)
+                Text("Displayed as: " + displayName(request.item, course: request.course)).foregroundStyle(.secondary)
+                Button("Done") { originalNameRequest = nil }.buttonStyle(.borderedProminent)
+            }.padding(24).presentationDetents([.medium])
+        }
         .sheet(item: $materialDeletion) { request in
             VStack(alignment: .leading, spacing: 16) {
                 Label(request.personal ? "Delete permanently?" : "Remove local downloads?", systemImage: "trash")
@@ -1844,7 +1849,7 @@ struct MoodleScreen: View {
                                     if item.url.scheme == "campus-local" && (["pdf", "file"].contains(item.url.host ?? "") || item.isPersonalFolder) {
                                         Button(role: .destructive) {
                                             requestMaterialDeletion(item, course: nil)
-                                        } label: { Label(item.isFolder ? "Delete personal folder" : "Delete personal PDF", systemImage: "trash") }
+                                        } label: { Label(item.isFolder ? "Delete personal folder" : "Delete personal file", systemImage: "trash") }
                                     } else if !item.isCourse, item.note == nil, let saved = currentSaved, item.url.scheme == "https",
                                               item.isFolder || offline.entry(item.url, in: saved).flatMap({ offline.localURL($0, course: saved) }) != nil {
                                         Button(role: .destructive) {
@@ -1900,6 +1905,9 @@ struct MoodleScreen: View {
                             }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
                             Button { importPDFs(into: item) } label: {
                                     Label("Import files here", systemImage: "doc.badge.plus").font(.caption)
+                                }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
+                                Button { importDirectory(into: item) } label: {
+                                    Label("Import folder here", systemImage: "folder.badge.plus").font(.caption)
                                 }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
                                                             }
                             if let children = folderChildren(item) {

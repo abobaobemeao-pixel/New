@@ -4,6 +4,17 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
+		00000000000000000000002F = {
+			isa = PBXShellScriptBuildPhase;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/create-icon.swift");
+			outputPaths = ("$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/AppIcon.icns");
+			name = "Generate CampusStream app icon";
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "set -e\niconDir=\"$DERIVED_FILE_DIR/CampusStreamIcon\"\nmkdir -p \"$iconDir/AppIcon.iconset\" \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH\"\n/usr/bin/swift \"$SRCROOT/create-icon.swift\" \"$iconDir/source.png\"\nfor size in 16 32 128 256 512; do\n  /usr/bin/sips -z \"$size\" \"$size\" \"$iconDir/source.png\" --out \"$iconDir/AppIcon.iconset/icon_${size}x${size}.png\" >/dev/null\n  double=$((size*2))\n  /usr/bin/sips -z \"$double\" \"$double\" \"$iconDir/source.png\" --out \"$iconDir/AppIcon.iconset/icon_${size}x${size}@2x.png\" >/dev/null\ndone\n/usr/bin/iconutil -c icns \"$iconDir/AppIcon.iconset\" -o \"$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/AppIcon.icns\"\n";
+		};
 		00000000000000000000002B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UniversityAccount.swift; sourceTree = "<group>"; };
 		00000000000000000000002C = { isa = PBXBuildFile; fileRef = 00000000000000000000002B; };
 		00000000000000000000002D = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LectureWorkspace.swift; sourceTree = "<group>"; };
@@ -213,6 +224,7 @@
 				000000000000000000000007,
 				000000000000000000000009,
 				000000000000000000000008,
+				00000000000000000000002F,
 			);
 			buildRules = ();
 			dependencies = ();
@@ -294,6 +306,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";
 				ENABLE_APP_SANDBOX = "NO";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				SWIFT_VERSION = "5.0";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 			};
@@ -317,6 +330,7 @@
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";
 				ENABLE_APP_SANDBOX = "NO";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				SWIFT_VERSION = "5.0";
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
 			};

@@ -3,6 +3,7 @@
 // xcrun swiftc -swift-version 5 Sources/{Models,Downloads}.swift Tests/DownloadChecks.swift -o /tmp/CampusStreamChecks && /tmp/CampusStreamChecks
 import Foundation
 import WebKit
+import AVFoundation
 import SwiftUI
 
 enum APIError: LocalizedError { case refused }
@@ -41,6 +42,24 @@ enum APIError: LocalizedError { case refused }
         store.cancel()
         try await Task.sleep(nanoseconds: 50_000_000)
         precondition(store.activeVideo == nil && store.failedVideo == nil && store.errorMessage == nil)
+        if CommandLine.arguments.count == 3 {
+            let helper = URL(fileURLWithPath: CommandLine.arguments[1])
+            let input = URL(fileURLWithPath: CommandLine.arguments[2])
+            let output = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".mp4")
+            defer { try? FileManager.default.removeItem(at: output) }
+            for inputs in [[input], [input, input]] {
+                try await DownloadStore.remux(inputs: inputs, destination: output, helper: helper)
+                let asset = AVURLAsset(url: output)
+                let playable = try await asset.load(.isPlayable)
+                let videoTracks = try await asset.loadTracks(withMediaType: .video)
+                let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+                let duration = try await asset.load(.duration)
+                precondition(playable && videoTracks.count == 1 && audioTracks.count == 1)
+                precondition(abs(duration.seconds - 2) < 0.2)
+                try FileManager.default.removeItem(at: output)
+            }
+            print("Joined HLS segments → playable MP4 with video and audio passed")
+        }
         print("Download checks passed")
     }
 

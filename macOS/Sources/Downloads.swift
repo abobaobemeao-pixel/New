@@ -32,9 +32,11 @@ struct OfflineLecture: Codable, Identifiable {
 
 enum OfflineError: LocalizedError {
     case unavailable, invalidMedia, badResponse, unsupportedStream, assemblyFailed, presentationUnavailable, liveLecture, streamMismatch
-    case http(Int), invalidPlaylist, incompletePlaylist
+    case missingHelper, remuxFailed(Int), http(Int), invalidPlaylist, incompletePlaylist
     var errorDescription: String? {
         switch self {
+        case .missingHelper: return "The media helper is missing. Reinstall the packaged CampusStream app."
+        case .remuxFailed(let code): return "MP4 conversion failed (FFmpeg exit \(code)). The recording may be incomplete or unsupported."
         case .http(let code):
             return code == 401 || code == 403 ? "Access denied (HTTP \(code)). Sign in again and retry." : "Media server returned HTTP \(code)."
         case .invalidPlaylist: return "Expected a video playlist. Check your sign-in and retry."
@@ -259,9 +261,10 @@ private final class TransferDelegate: NSObject, URLSessionTaskDelegate {
         } catch {
             guard token == ticket, !Task.isCancelled else { return }
             let diagnostic = error as NSError
+            let cause = (diagnostic.userInfo[NSUnderlyingErrorKey] as? NSError).map { " Underlying error: \($0.domain) (\($0.code))." } ?? ""
             let reason = (error as? OfflineError)?.localizedDescription
                 ?? (error as? APIError)?.localizedDescription
-                ?? "\(diagnostic.domain) (code \(diagnostic.code))."
+                ?? "\(diagnostic.domain) (code \(diagnostic.code)).\(cause)"
             errorMessage = "\(stage) failed. \(reason)"
             failedVideo = video.localCopy
         }
@@ -375,7 +378,7 @@ private final class TransferDelegate: NSObject, URLSessionTaskDelegate {
             return name
         }
         
-        var assets: [AVURLAsset] = []
+        var inputs: [URL] = []
         for (index, item) in playlists.enumerated() {
             guard item.0.filter({ $0.hasPrefix("#EXT-X-MAP:") }).count <= 1 else { throw OfflineError.unsupportedStream }
             
@@ -437,42 +440,47 @@ private final class TransferDelegate: NSObject, URLSessionTaskDelegate {
             }
             guard sawMedia, pendingRange == nil else { throw OfflineError.unsupportedStream }
             try writer.synchronize()
-            assets.append(AVURLAsset(url: joined))
+            inputs.append(joined)
         }
         
         try Task.checkCancellation()
-        let composition = AVMutableComposition()
-        func insert(_ asset: AVURLAsset, type: AVMediaType, required: Bool) async throws {
-            guard let source = try await asset.loadTracks(withMediaType: type).first else {
-                if required { throw OfflineError.unsupportedStream }; return
-            }
-            let range = try await source.load(.timeRange)
-            guard range.duration.isNumeric, CMTimeCompare(range.duration, .zero) > 0,
-                  let track = composition.addMutableTrack(withMediaType: type, preferredTrackID: kCMPersistentTrackID_Invalid) else { throw OfflineError.assemblyFailed }
-            try track.insertTimeRange(range, of: source, at: range.start)
-            if type == .video { track.preferredTransform = try await source.load(.preferredTransform) }
-        }
-        
-        try await insert(assets[0], type: .video, required: true)
-        try await insert(assets.last!, type: .audio, required: audio != nil)
-        
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough), exporter.supportedFileTypes.contains(.mp4) else { throw OfflineError.unsupportedStream }
-        exporter.outputURL = destination
-        exporter.outputFileType = .mp4
-        exporter.shouldOptimizeForNetworkUse = true
-        
-        try await withTaskCancellationHandler(operation: {
-            try Task.checkCancellation()
-            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                exporter.exportAsynchronously { continuation.resume() }
-            }
-            try Task.checkCancellation()
-        }, onCancel: { exporter.cancelExport() })
-        
-        guard exporter.status == .completed else { throw OfflineError.assemblyFailed }
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/ffmpeg")
+        try await Self.remux(inputs: inputs, destination: destination, helper: helper)
         if token == ticket { progress = 1 }
     }
     
+    // Only local, app-created files reach this process. No playlist URLs or cookies.
+    static func remux(inputs: [URL], destination: URL, helper: URL) async throws {
+        guard (1...2).contains(inputs.count), inputs.allSatisfy({ $0.isFileURL }),
+              destination.isFileURL else { throw OfflineError.invalidMedia }
+        guard FileManager.default.isExecutableFile(atPath: helper.path) else { throw OfflineError.missingHelper }
+        var arguments = ["-nostdin", "-hide_banner", "-loglevel", "error", "-n"]
+        for input in inputs {
+            arguments += ["-protocol_whitelist", "file", "-i", input.path]
+        }
+        arguments += ["-map", "0:v:0", "-map", inputs.count == 2 ? "1:a:0" : "0:a:0?",
+                      "-map_metadata", "-1", "-c", "copy", "-f", "mp4", destination.path]
+        let process = Process()
+        process.executableURL = helper
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try Task.checkCancellation()
+        try process.run()
+        do {
+            while process.isRunning { try await Task.sleep(nanoseconds: 100_000_000) }
+            try Task.checkCancellation()
+        } catch {
+            if process.isRunning { process.terminate() }
+            await Task.detached { process.waitUntilExit() }.value
+            throw error
+        }
+        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
+            throw OfflineError.remuxFailed(process.terminationStatus)
+        }
+    }
+
     func remove(_ item: OfflineLecture) {
         try? FileManager.default.removeItem(at: directory.appendingPathComponent(item.filename))
         items.removeAll { $0.id == item.id }
@@ -498,7 +506,7 @@ struct DownloadProgressRow: View {
             Text(downloads.activeVideo?.lecture.title ?? "Saving").font(.subheadline.bold()).lineLimit(2)
             if let progress = downloads.progress {
                 ProgressView(value: progress)
-                Text(progress.formatted(.percent.precision(.fractionLength(0)))).font(.caption).foregroundStyle(.secondary)
+                Text(progress >= 0.95 ? (progress < 1 ? "Preparing MP4…" : "Checking saved video…") : progress.formatted(.percent.precision(.fractionLength(0)))).font(.caption).foregroundStyle(.secondary)
             } else {
                 ProgressView("Saving…")
             }

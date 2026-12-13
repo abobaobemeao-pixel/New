@@ -156,10 +156,8 @@ enum StreamQuality: String, CaseIterable, Identifiable {
             if let id = result.stream.id, id != video.id { throw PlaybackError.unavailable }
             isLive = result.stream.liveNow ?? (video.lecture.liveNow == true)
             let fields: [(String, [String?])] = [
-                // Prefer lecture slides on a fresh playback session.
-                // Keep presentation first before URL deduplication.
-                ("Presentation", [result.stream.playlistUrlPres]),
                 ("Combined", [result.stream.hlsUrl, result.stream.playlistUrl]),
+                ("Presentation", [result.stream.playlistUrlPres]),
                 ("Camera", [result.stream.playlistUrlCam])
             ]
             var seen = Set<URL>()
@@ -318,9 +316,6 @@ struct MacVideoSurface: NSViewRepresentable {
     let player: AVPlayer
     var active: Bool
     var skip: (Double) -> Void
-    var onPiPChanged: (Bool) -> Void
-    var onPiPFailed: () -> Void
-    var restoreLecture: () -> Void
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
@@ -328,14 +323,10 @@ struct MacVideoSurface: NSViewRepresentable {
         view.controlsStyle = .floating
         view.showsFullScreenToggleButton = true
         view.allowsPictureInPicturePlayback = true
-        view.pictureInPictureDelegate = context.coordinator
         view.videoGravity = .resizeAspect
         context.coordinator.view = view
         context.coordinator.active = active
         context.coordinator.skip = skip
-        context.coordinator.onPiPChanged = onPiPChanged
-        context.coordinator.onPiPFailed = onPiPFailed
-        context.coordinator.restoreLecture = restoreLecture
         context.coordinator.start()
         return view
     }
@@ -343,27 +334,11 @@ struct MacVideoSurface: NSViewRepresentable {
         if view.player !== player { view.player = player }
         context.coordinator.active = active
         context.coordinator.skip = skip
-        context.coordinator.onPiPChanged = onPiPChanged
-        context.coordinator.onPiPFailed = onPiPFailed
-        context.coordinator.restoreLecture = restoreLecture
     }
     static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) { coordinator.stop() }
 
-    final class Coordinator: NSObject, AVPlayerViewPictureInPictureDelegate {
+    final class Coordinator {
         weak var view: AVPlayerView?
-        var onPiPChanged: ((Bool) -> Void)?
-        var onPiPFailed: (() -> Void)?
-        var restoreLecture: (() -> Void)?
-        func playerViewShouldAutomaticallyDismissAtPicture(inPictureStart playerView: AVPlayerView) -> Bool { false }
-        func playerViewDidStartPicture(inPicture playerView: AVPlayerView) { onPiPChanged?(true) }
-        func playerViewDidStopPicture(inPicture playerView: AVPlayerView) { onPiPChanged?(false) }
-        func playerView(_ playerView: AVPlayerView, failedToStartPictureInPictureWithError error: Error) { onPiPFailed?() }
-        func playerView(_ playerView: AVPlayerView, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-            restoreLecture?()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak playerView] in
-                completionHandler(playerView?.window != nil && playerView?.player?.currentItem != nil)
-            }
-        }
         var active = false
         var skip: ((Double) -> Void)?
         private var monitor: Any?

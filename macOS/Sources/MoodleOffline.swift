@@ -90,16 +90,6 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
            let saved = try? JSONDecoder().decode([String: Bool].self, from: data) { marks = saved }
         if let data = try? Data(contentsOf: manifest),
            let saved = try? JSONDecoder().decode([OfflineMoodleCourse].self, from: data) { courses = saved }
-        var legacy: [String: Bool] = [:]
-        for course in courses {
-            for item in course.entries where item.viewed {
-                legacy[progressKey(item.url, course: course.url)] = true
-            }
-        }
-        for (key, value) in marks {
-            legacy[CampusProgress.key("moodle", key)] = value
-        }
-        CampusProgress.shared.seed(legacy, scope: "moodle")
         monitor.pathUpdateHandler = { [weak self] path in
             let connected = path.status == .satisfied
             Task { @MainActor in self?.online = connected }
@@ -122,25 +112,8 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         return url.path + "?" + (url.query ?? "")
     }
     private func markKey(_ url: URL, course: URL) -> String { id(for: course) + "|" + materialKey(url) }
-    private func navigationCaption(_ title: String) -> Bool {
-        let s = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return s.first.map { "◀◄‹«←".contains($0) } == true ||
-               s.last.map { "▶►›»→".contains($0) } == true
-    }
     func page(_ url: URL, in course: OfflineMoodleCourse) -> [MoodleLink]? {
-        course.pages?[materialKey(url)]?.map { $0.link }.filter { link in
-            guard link.isFolder, link.url.path == "/course/section.php" else { return true }
-            return url.path == "/course/view.php" && !navigationCaption(link.title)
-        }
-    }
-    // Hide legacy navigation in flat search results without removing files.
-    func materialsForDisplay(in course: OfflineMoodleCourse) -> [MoodleLink] {
-        let rootKeys = page(course.url, in: course).map { Set($0.map { materialKey($0.url) }) }
-        return course.entries.map { $0.link }.filter { link in
-            guard link.isFolder, link.url.path == "/course/section.php" else { return true }
-            if let rootKeys { return rootKeys.contains(materialKey(link.url)) && !navigationCaption(link.title) }
-            return !navigationCaption(link.title)
-        }
+        course.pages?[materialKey(url)]?.map { $0.link }
     }
     private func snapshot(_ links: [MoodleLink]) -> [OfflineMoodleEntry] {
         links.map { link in
@@ -153,11 +126,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         let key = materialKey(url)
         return course.entries.first { materialKey($0.url) == key }
     }
-    private func progressKey(_ url: URL, course: URL) -> String {
-        CampusProgress.key("moodle", markKey(url, course: course))
-    }
     func isViewed(_ url: URL, course: URL) -> Bool {
-        if let value = CampusProgress.shared.value(progressKey(url, course: course)) { return value }
         if let mark = marks[markKey(url, course: course)] { return mark }
         return self.course(for: course).flatMap { entry(url, in: $0) }?.viewed ?? false
     }
@@ -165,9 +134,6 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         setViewed(!isViewed(url, course: course), url: url, course: course)
     }
     private func setViewed(_ value: Bool, url: URL, course: URL) {
-        guard CampusProgress.shared.set(progressKey(url, course: course), scope: "moodle", viewed: value) else {
-            status = "Could not save reading progress."; return
-        }
         let previous = marks
         marks[markKey(url, course: course)] = value
         do {

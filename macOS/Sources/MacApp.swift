@@ -9,7 +9,6 @@ import AVFoundation
         Window("CampusStream", id: "main") {
             MacCampusRoot().environmentObject(store).environmentObject(store.downloads)
                 .frame(minWidth: 850, minHeight: 540)
-                .modifier(CampusUSBObserver())
                 .tint(Color(red: 0.13, green: 0.46, blue: 0.94))
         }.defaultSize(width: 1280, height: 800)
     }
@@ -35,8 +34,6 @@ struct DesktopRoot: View {
     @EnvironmentObject private var downloads: DownloadStore
     @StateObject private var playback = NativePlayback()
     var active = true
-    var onBrowseMoodle: () -> Void = {}
-    var onRestoreLecture: () -> Void = {}
     @State private var destination: Destination? = .home
     @State private var search = ""
     @State private var course: Course?
@@ -94,7 +91,7 @@ struct DesktopRoot: View {
             HSplitView {
                 browser.frame(minWidth: 270, idealWidth: 380)
                 if let video = store.player {
-                    DesktopPlayer(video: video, playback: playback, active: active, onBrowseMoodle: onBrowseMoodle, onRestoreLecture: onRestoreLecture).frame(minWidth: 440)
+                    DesktopPlayer(video: video, playback: playback, active: active).frame(minWidth: 440)
                 } else {
                     VStack(spacing: 14) {
                         Image(systemName: "play.rectangle").font(.system(size: 62, weight: .light)).foregroundStyle(.secondary)
@@ -165,25 +162,11 @@ struct DesktopRoot: View {
                 }
                 if current == .history && !store.library.history.isEmpty { Button("Clear history") { store.clearHistory() }.buttonStyle(.borderless) }
                 if current == .downloads {
-                    if let failed = downloads.failedVideo {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Label(failed.lecture.title, systemImage: "exclamationmark.triangle").font(.caption.bold())
-                            Text(downloads.message ?? "Download failed").font(.caption).foregroundStyle(.secondary)
-                            HStack {
-                                Button("Retry") { downloads.retry(api: store.api) }.disabled(downloads.activeVideo != nil)
-                                Button("Dismiss") { downloads.clearFailure() }
-                            }.buttonStyle(.borderless)
-                        }
-                    } else if let message = downloads.message { Text(message).font(.caption).foregroundStyle(.secondary) }
-                    if let active = downloads.activeVideo {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(active.lecture.title).font(.caption.bold())
-                            if let fraction = downloads.progress {
-                                ProgressView(value: fraction)
-                                Text(fraction.formatted(.percent.precision(.fractionLength(0)))).font(.caption2)
-                            } else { ProgressView() }
-                            Button("Cancel download", role: .destructive) { downloads.cancel() }.buttonStyle(.borderless)
-                        }
+                    if let message = downloads.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    if downloads.activeVideo != nil {
+                        DownloadProgressRow()
+                    } else if downloads.failedVideo != nil {
+                        DownloadFailureRow()
                     }
                     Text(ByteCountFormatter.string(fromByteCount: downloads.items.reduce(Int64(0)) { $0 + $1.bytes }, countStyle: .file) + " stored locally").font(.caption).foregroundStyle(.secondary)
                 }
@@ -266,9 +249,15 @@ private struct LectureTile: View {
     let offline: Bool
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: "play.circle.fill")
-                .font(.system(size: 30)).foregroundStyle(Color.accentColor)
-                .frame(width: 40, height: 44)
+            ZStack(alignment: .bottomTrailing) {
+                RoundedRectangle(cornerRadius: 8).fill(LinearGradient(colors: [Color(red: 0.10, green: 0.23, blue: 0.40), Color(red: 0.18, green: 0.46, blue: 0.68)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                Image(systemName: "play.rectangle.fill").font(.title).foregroundStyle(.white.opacity(0.85)).frame(maxWidth: .infinity, maxHeight: .infinity)
+                if video.lecture.liveNow == true {
+                    Text("LIVE").font(.caption2.bold()).padding(4).background(.red, in: RoundedRectangle(cornerRadius: 4)).padding(5).foregroundStyle(.white)
+                } else if let length = video.lecture.durationText {
+                    Text(length).font(.caption2.monospacedDigit()).padding(3).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 3)).padding(5).foregroundStyle(.white)
+                }
+            }.frame(width: 106, height: 62)
             VStack(alignment: .leading, spacing: 4) {
                 Text(video.lecture.title).font(.subheadline.bold()).lineLimit(2).foregroundStyle(.primary)
                 Text(video.courseName).font(.caption).lineLimit(2).foregroundStyle(.secondary)
@@ -277,12 +266,7 @@ private struct LectureTile: View {
                     if let date = video.lecture.date { Text(date.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary) }
                 }.font(.caption2)
             }
-            Spacer(minLength: 8)
-            if video.lecture.liveNow == true {
-                Text("LIVE").font(.caption2.bold()).foregroundStyle(.red)
-            } else if let length = video.lecture.durationText {
-                Text(length).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            Spacer(minLength: 0)
         }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
             .background(selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
     }
@@ -293,11 +277,6 @@ private struct DesktopPlayer: View {
     let video: Video
     @ObservedObject var playback: NativePlayback
     var active = true
-    var onBrowseMoodle: () -> Void = {}
-    var onRestoreLecture: () -> Void = {}
-    @State private var pipActive = false
-    @State private var browseRequested = false
-    @State private var pipNotice: String?
     @State private var showDownload = false
     @State private var showCustomSpeed = false
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
@@ -310,16 +289,7 @@ private struct DesktopPlayer: View {
             }.padding(14)
             ZStack {
                 Color.black
-                MacVideoSurface(player: playback.player, active: active && !playback.isLive, skip: { playback.skip($0) },
-                    onPiPChanged: { value in
-                        pipActive = value
-                        if value && browseRequested {
-                            browseRequested = false; pipNotice = nil; onBrowseMoodle()
-                        }
-                    }, onPiPFailed: {
-                        browseRequested = false
-                        pipNotice = "Picture in Picture could not start. Try the PiP control again."
-                    }, restoreLecture: onRestoreLecture)
+                MacVideoSurface(player: playback.player, active: active && !playback.isLive, skip: { playback.skip($0) })
                 if !playback.isLive && playback.selected != nil && playback.error == nil {
                     VStack {
                         HStack {
@@ -350,21 +320,6 @@ private struct DesktopPlayer: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(video.lecture.title).font(.title2.bold()).textSelection(.enabled)
                     Text(video.courseName).font(.subheadline).foregroundStyle(.secondary)
-                    Button {
-                        if pipActive {
-                            browseRequested = false; pipNotice = nil; onBrowseMoodle()
-                        } else {
-                            browseRequested = true
-                            pipNotice = "Click the PiP icon in the video controls. Moodle opens when the floating video starts."
-                        }
-                    } label: { Label("Browse Moodle in PiP", systemImage: "pip") }
-                        .buttonStyle(.borderedProminent).disabled(playback.selected == nil || playback.error != nil)
-                    if let pipNotice {
-                        HStack {
-                            Text(pipNotice).font(.caption).foregroundStyle(.secondary)
-                            if browseRequested { Button("Cancel") { browseRequested = false; self.pipNotice = nil }.buttonStyle(.borderless) }
-                        }
-                    }
                     HStack(spacing: 9) {
                         if playback.isLive { Label("LIVE", systemImage: "dot.radiowaves.left.and.right").foregroundStyle(.red).font(.caption.bold()) }
                         else {
@@ -447,16 +402,13 @@ private struct MacDownloadDialog: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("Download lecture").font(.title2.bold())
-            Text(video.lecture.title).foregroundStyle(.secondary)
+            Text(video.lecture.title).foregroundStyle(.secondary).lineLimit(2)
             if downloads.localURL(for: video) != nil {
                 Label("Already available offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             } else if downloads.activeVideo?.id == video.id {
-                if let progress = downloads.progress { ProgressView(value: progress) } else { ProgressView("Downloading…") }
-                Button("Cancel download", role: .destructive) { downloads.cancel() }
+                DownloadProgressRow()
             } else if downloads.failedVideo?.id == video.id {
-                Text(downloads.message ?? "Download failed").font(.callout).foregroundStyle(.secondary)
-                Button("Retry download") { downloads.retry(api: store.api) }
-                Button("Choose another download") { downloads.clearFailure(); Task { await load() } }
+                DownloadFailureRow()
             } else if loading {
                 ProgressView("Checking availability…")
             } else if let error {
@@ -472,18 +424,29 @@ private struct MacDownloadDialog: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Keep LectureStream running until the download finishes. Only authorized files are offered.").font(.caption).foregroundStyle(.secondary)
+                Text("Only the presentation video is downloaded, including its audio when available. Keep CampusStream running until the download finishes.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
-        }.padding(24).task { if downloads.localURL(for: video) == nil { await load() } else { loading = false } }
+            HStack { Spacer(); Button(downloads.activeVideo?.id == video.id ? "Hide" : "Done") { dismiss() }.keyboardShortcut(.cancelAction) }
+        }.padding(24)
+        .task(id: downloads.activeVideo?.id == video.id || downloads.failedVideo?.id == video.id) {
+            guard downloads.localURL(for: video) == nil,
+                  downloads.activeVideo?.id != video.id, downloads.failedVideo?.id != video.id else { return }
+            await load()
+        }
     }
     private func load() async {
         loading = true; error = nil
         defer { loading = false }
         do { choices = try await downloads.options(for: video, api: store.api) }
         catch is CancellationError { return }
-        catch { self.error = "No authorized download is available, or TUM Live could not be reached. Sign in if needed and retry." }
+        catch {
+            if let reason = error as? OfflineError { self.error = reason.localizedDescription }
+            else {
+                let diagnostic = error as NSError
+                self.error = "Could not check presentation download availability (\(diagnostic.domain), code \(diagnostic.code)). Sign in if needed and retry."
+            }
+        }
     }
 }
 
@@ -521,22 +484,16 @@ private struct MacCampusRoot: View {
             Divider()
             ZStack {
                 if openedLive {
-                    DesktopRoot(active: area == .live, onBrowseMoodle: {
-                        openedMoodle = true; area = .moodle
-                    }, onRestoreLecture: {
-                        openedLive = true; area = .live
-                    })
+                    DesktopRoot(active: area == .live)
+                        .opacity(area == .live ? 1 : 0)
                         .allowsHitTesting(area == .live)
                         .accessibilityHidden(area != .live)
-                        .zIndex(area == .live ? 2 : 0)
                 }
                 if openedMoodle {
                     MacMoodleWorkspace(model: moodle)
-                        .background(Color(nsColor: .windowBackgroundColor))
                         .opacity(area == .moodle ? 1 : 0)
                         .allowsHitTesting(area == .moodle)
                         .accessibilityHidden(area != .moodle)
-                        .zIndex(area == .moodle ? 2 : 0)
                 }
                 if area == .home {
                     VStack(spacing: 22) {
@@ -549,7 +506,6 @@ private struct MacCampusRoot: View {
                         Text("Independent student app · Official university sign-in").font(.caption).foregroundStyle(.secondary)
                     }.padding(30).frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color(nsColor: .windowBackgroundColor))
-                        .zIndex(3)
                 }
             }
         }

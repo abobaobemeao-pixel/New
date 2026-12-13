@@ -1,7 +1,7 @@
 name: Build CampusStream macOS
 on:
   push:
-    branches: [main]
+    branches: [campusstream-14.5-arm64]
     paths:
       - 'macOS/**'
       - '.github/workflows/build-macos.yml'
@@ -11,15 +11,11 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version
-      - name: Test USB merge policy
-        run: |
-          python3 -m unittest discover -s macOS/USBHelper -p 'test_*.py'
-          bash -n macOS/USBHelper/setup-usb-sync.command
       - name: Validate checked-in Xcode project
         run: |
           plutil -lint macOS/LectureStreamMac.xcodeproj/project.pbxproj
@@ -27,8 +23,7 @@ jobs:
       - name: Package editable Mac source
         run: |
           mkdir -p "$RUNNER_TEMP/CampusStream-Xcode"
-          cp -R macOS/Sources macOS/LectureStreamMac.xcodeproj macOS/README.md macOS/USBHelper "$RUNNER_TEMP/CampusStream-Xcode/"
-          chmod +x "$RUNNER_TEMP/CampusStream-Xcode/USBHelper/setup-usb-sync.command"
+          cp -R macOS/Sources macOS/LectureStreamMac.xcodeproj macOS/README.md macOS/Tests "$RUNNER_TEMP/CampusStream-Xcode/"
           ditto -c -k --keepParent "$RUNNER_TEMP/CampusStream-Xcode" "$RUNNER_TEMP/CampusStream-Xcode.zip"
       - name: Upload Xcode project
         uses: actions/upload-artifact@v4
@@ -36,7 +31,7 @@ jobs:
           name: CampusStream-Xcode
           path: ${{ runner.temp }}/CampusStream-Xcode.zip
           if-no-files-found: error
-      - name: Build universal macOS app and disk image
+      - name: Build macOS 14.5 arm64 app and disk image
         run: bash macOS/build-mac.sh
       - name: Upload Mac installer
         uses: actions/upload-artifact@v4

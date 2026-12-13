@@ -1,7 +1,6 @@
 import SwiftUI
 import WebKit
 import PDFKit
-import UniformTypeIdentifiers
 import AppKit
 
 // Compare semester identity rather than relying on a Moodle widget to hide rows.
@@ -109,16 +108,7 @@ private struct MoodlePageIndex: Decodable {
 }
 struct MoodleFile: Identifiable {
     let url: URL
-    let source: URL?
-    let studyID: String?
-    let isAnnotation: Bool
-    init(url: URL, source: URL? = nil, studyID: String? = nil, isAnnotation: Bool = false) {
-        self.url = url; self.source = source; self.studyID = studyID; self.isAnnotation = isAnnotation
-    }
     var id: URL { url }
-    var readerTitle: String {
-        url.lastPathComponent + (isAnnotation ? " · Annotated" : "")
-    }
 }
 
 @MainActor final class MoodleBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
@@ -150,33 +140,7 @@ struct MoodleFile: Identifiable {
     private var pendingVisibility: (id: String, hidden: Bool)?
     private var verifiedCourseList = false
     private var semesterInitialized = false
-    @Published private var folderCache: [URL: [MoodleLink]] = [:]
-    @Published private(set) var inlineFolderFailures = Set<URL>()
-    private var inlineFolderTasks: [URL: Task<Void, Never>] = [:]
-    private var inlineFolderWorkers: [URL: MoodleFolderWorker] = [:]
-    func inlineChildren(_ url: URL) -> [MoodleLink]? { folderCache[url] }
-    func loadInlineFolder(_ item: MoodleLink) {
-        guard item.isFolder, folderCache[item.url] == nil, inlineFolderTasks[item.url] == nil,
-              !resetting, !signingIn else { return }
-        let url = item.url
-        let worker = MoodleFolderWorker(dataStore: dataStore)
-        inlineFolderFailures.remove(url)
-        inlineFolderWorkers[url] = worker
-        inlineFolderTasks[url] = Task { [weak self] in
-            let children = await worker.read(url)
-            guard let self, !Task.isCancelled else { return }
-            self.inlineFolderTasks.removeValue(forKey: url)
-            self.inlineFolderWorkers.removeValue(forKey: url)
-            if let children {
-                self.folderCache[url] = children.filter { $0.url != url }
-            } else { self.inlineFolderFailures.insert(url) }
-        }
-    }
-    private func cancelInlineFolders() {
-        for task in inlineFolderTasks.values { task.cancel() }
-        for worker in inlineFolderWorkers.values { worker.cancel() }
-        inlineFolderTasks.removeAll(); inlineFolderWorkers.removeAll(); inlineFolderFailures.removeAll()
-    }
+    private var folderCache: [URL: [MoodleLink]] = [:]
     private var rootCache: [URL: [MoodleLink]] = [:]
     private var semesterFilter: MoodleCourseFilter?
     private var indexTicket = 0
@@ -211,8 +175,6 @@ struct MoodleFile: Identifiable {
     private var resetting = false
     private var transfers: [ObjectIdentifier: WKDownload] = [:]
     private var destinations: [ObjectIdentifier: URL] = [:]
-    private var noteDownloadSources: [ObjectIdentifier: URL] = [:]
-    private var requestedNoteSource: URL?
     private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Moodle-" + UUID().uuidString, isDirectory: true)
 
     lazy var webView: WKWebView = {
@@ -257,11 +219,9 @@ struct MoodleFile: Identifiable {
             await worker.read(url)
         }, cancelPage: { worker.cancel() })
     }
-    func openOfflineFile(_ url: URL, source: URL? = nil) {
+    func openOfflineFile(_ url: URL) {
         notice = nil
-        let original = MoodleFile(url: url, source: source)
-        lastFile = original
-        preview = CampusStudyPDF.preferred(original)
+        preview = MoodleFile(url: url)
     }
     func showCachedCourse(_ course: MoodleLink, materials: [MoodleLink], loadOnline: Bool) {
         scanTask?.cancel()
@@ -397,17 +357,8 @@ struct MoodleFile: Identifiable {
         }
     }
     func calendar() { open(URL(string: "https://www.moodle.tum.de/calendar/view.php?view=upcoming")!) }
-    @discardableResult
-    func openSavedAnnotation(_ url: URL) -> Bool {
-        guard !resetting, allowed(url), let annotated = CampusStudyPDF.savedAnnotation(for: url) else { return false }
-        lastFile = annotated
-        preview = annotated
-        notice = nil
-        return true
-    }
     func open(_ url: URL) {
         guard !resetting, allowed(url) else { notice = "This link is outside the approved TUM / LRZ domains."; return }
-        if openSavedAnnotation(url) { return }
         let path = url.path
         if path == "/course/view.php" {
             if selectedCourseURL != url {
@@ -424,7 +375,6 @@ struct MoodleFile: Identifiable {
             selectedCourseURL = url
         }
         let material = path.hasPrefix("/pluginfile.php/") || path == "/mod/resource/view.php"
-        requestedNoteSource = material ? url : nil
         if material {
             previousLinks = links; previousTitle = title; previousFilters = filters
         }
@@ -464,7 +414,6 @@ struct MoodleFile: Identifiable {
         currentNavigation = webView.goForward()
     }
     func refresh() {
-        cancelInlineFolders()
         if webView.url == nil { homePage() }
         else {
             if !signingIn && !browsingActivity { webPreference = false; nativeMode = true }
@@ -574,9 +523,8 @@ struct MoodleFile: Identifiable {
             const section = a.closest('li.section, .course-section, [data-for="section"], .section.main, [id^="section-"]');
             if (!section) return 'Course materials';
             const heading = section.querySelector('.sectionname, .section-title, [data-for="section_title"], h2, h3, h4');
-            const chapter = heading?.querySelector('a[href*="/course/section.php"]');
-            return clean(chapter?.textContent || heading?.innerText || heading?.textContent)
-              .replace(/^(?:Einklappen|Ausklappen|Collapse|Expand)\s+/i, '').replace(/^[◀◄‹«←]\s*|\s*[▶►›»→]$/g,'') || 'Course materials';
+            return clean(heading?.querySelector('a')?.innerText || heading?.innerText || heading?.textContent)
+              .replace(/^(?:Einklappen|Ausklappen|Collapse|Expand)\s+/i, '') || 'Course materials';
           }
           function add(a, raw, fallback) {
             if (!raw) return;
@@ -598,15 +546,6 @@ struct MoodleFile: Identifiable {
                 u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
             if (inCourse ? !material : !course) return;
             if (inCourse && !u.pathname.startsWith('/pluginfile.php/') && !u.searchParams.get('id')) return;
-            // Course sections belong at the course root; previous/next
-            // chapter links on section pages are not folder children.
-            if (u.pathname === '/course/section.php') {
-              if (path !== '/course/view.php') return;
-              if (a.closest('nav, [role=navigation], .section-navigation, .sectionnavigation, .activity-navigation, #course-index, #courseindex, .courseindex, .drawer, .breadcrumb, .pagination')) return;
-              const caption = clean(a.innerText || a.textContent || '');
-              if (/^[◀◄‹«←]|[▶►›»→]$/.test(caption)) return;
-            }
-            if (inCourse && a.closest('nav, [role=navigation], .section-navigation, .sectionnavigation, .activity-navigation, .breadcrumb, .pagination, #course-index, #courseindex, .courseindex, .drawer')) return;
             // Do not surface navigation/sidebar copies, edit actions, or session-key links.
             if (u.searchParams.has('sesskey') || u.searchParams.has('edit')) return;
             const activity = a.querySelector('.instancename, .activityname, .aalink, .coursename');
@@ -670,59 +609,36 @@ struct MoodleFile: Identifiable {
           // Convert DOM into a bounded, inert representation, never execute stored HTML.
           if (inCourse && path !== '/mod/folder/view.php' && path !== '/mod/resource/view.php') {
             const candidates = Array.from(root.querySelectorAll(
-              '.section-summary, .summary, .sectiondescription, .section-description, [data-for="section_description"], [data-region="section-description"], .modtype_label, [data-modname="label"], [data-modtype="label"], .activity-label, .activity-altcontent, .contentwithoutlink, .course-description-item, .description-inner, .activity-description, .section .no-overflow, .course-section .no-overflow, [data-for="section"] .no-overflow'
-            )).filter(el => !el.closest('nav, [role=navigation], .drawer, #course-index, .courseindex, .availabilityinfo, .editing, .activity-hidden, .hiddenactivity'));
-            // Themes differ: a label may be wrapped in description-inner or
-            // have no Moodle-specific class at all. Find rich prose in the
-            // content section, excluding activity controls and navigation.
-            for (const section of root.querySelectorAll('li.section, .course-section, [data-for="section"], .section.main')) {
-              for (const el of section.querySelectorAll('p, h3, h4, h5, ul, ol, blockquote, pre')) {
-                if (el.closest('nav, [role=navigation], .activityname, .activity-information, .availabilityinfo, .sectionname, .section-title, [data-for="section_title"], .editing, .activity-hidden, .hiddenactivity, .drawer')) continue;
-                if (candidates.some(other => other.contains(el))) continue;
-                if (clean(el.textContent).length < 12) continue;
-                const parent = el.parentElement;
-                if (parent && !parent.querySelector('a.aalink, .activityname, [data-action], button, form') &&
-                    parent.querySelectorAll('p,h3,h4,h5,li,pre,blockquote').length > 1) candidates.push(parent);
-                else candidates.push(el);
-              }
-            }
-            const unique = [...new Set(candidates)];
-            const boxes = unique.filter(el => !unique.some(other => other !== el && other.contains(el)));
+              '.section-summary, .summary, .sectiondescription, [data-for="section_description"], .modtype_label .activity-description, .modtype_label .contentwithoutlink, .modtype_label .no-overflow, .activity.modtype_label .description, .modtype_label .activityinstance, .modtype_label .activity-content, .modtype_label .activity-altcontent'
+            ));
+            const boxes = candidates.filter(el => !candidates.some(other => other !== el && other.contains(el)));
             let n = 0;
             for (const box of boxes) {
               if (output.length >= 1000 || n >= 150) break;
-              // Collapsed sections often have display:none or aria-hidden set by
-              // the course UI. Their authorized text is still present in DOM.
-              // Never include explicitly hidden/restricted activities.
-              if (box.closest('.editing, .availabilityinfo, .activity-hidden, .hiddenactivity, .activity.hidden, .activity.stealth')) continue;
+              if (!visible(box) || box.closest('.editing, .availabilityinfo, .activity-hidden, .hiddenactivity')) continue;
               const blocks = [];
-              const tags = 'h1,h2,h3,h4,h5,h6,p,li,pre,blockquote';
-              const elements = (box.matches(tags) ? [box] : Array.from(box.querySelectorAll(tags)))
-                .filter(el => !el.closest('script,style,form,nav,.activityname,.availabilityinfo,.activity-information,.section-title,[data-for="section_title"],.activity-hidden,.hiddenactivity') &&
-                  !el.querySelector(tags));
+              const elements = Array.from(box.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote'))
+                .filter(el => !el.closest('script,style,form,nav') &&
+                  !el.querySelector('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote'));
               for (const el of elements.slice(0,200)) {
-                const text = (el.innerText || el.textContent || '').trim().slice(0,10000);
+                if (!visible(el)) continue;
+                const text = (el.innerText || '').trim().slice(0,10000);
                 if (!text) continue;
                 blocks.push({style:/^H[1-6]$/.test(el.tagName) ? 'heading' : el.tagName === 'LI' ? 'bullet' : el.tagName === 'PRE' ? 'code' : 'paragraph',text});
               }
               if (!blocks.length) {
-                const clone = box.cloneNode(true);
-                clone.querySelectorAll('script,style,form,nav,button,.activityname,.availabilityinfo,.activity-information,.section-title,[data-for="section_title"]').forEach(el => el.remove());
-                const text = (clone.textContent || '').trim().slice(0,30000);
+                const text = (box.innerText || '').trim().slice(0,30000);
                 if (text) blocks.push({style:'paragraph',text});
               }
               if (!blocks.length) continue;
               const references = [], refSeen = new Set();
               for (const a of Array.from(box.querySelectorAll('a[href]')).slice(0,100)) {
-                if (a.closest('nav, .activityname, .availabilityinfo, .activity-hidden, .hiddenactivity')) continue;
+                if (!visible(a)) continue;
                 let u; try { u = new URL(a.href, location.href); } catch { continue; }
                 if (u.protocol !== 'https:' || u.username || u.password ||
                     [...u.searchParams.keys()].some(k=>/^(sesskey|token|wstoken|password|auth|code)$/i.test(k)) ||
                     refSeen.has(u.href)) continue;
-                if (['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname) &&
-                    u.pathname === '/course/section.php' &&
-                    (path !== '/course/view.php' || a.closest('.section-navigation, .sectionnavigation, nav, [role=navigation]'))) continue;
-                const label = clean(a.innerText || a.textContent || a.getAttribute('title') || u.hostname);
+                const label = clean(a.innerText || a.getAttribute('title') || u.hostname);
                 if (!label) continue;
                 refSeen.add(u.href); references.push({title:label.slice(0,500),url:u.href});
               }
@@ -773,7 +689,6 @@ struct MoodleFile: Identifiable {
         var seen = Set<URL>()
         let parsed = index.links.compactMap { entry -> MoodleLink? in
             guard let url = URL(string: entry.url), isMoodle(url), seen.insert(url).inserted else { return nil }
-            if url.path == "/course/section.php", url.fragment?.hasPrefix("campus-note-") != true, page.path != "/course/view.php" { return nil }
             let action = entry.visibilityAction.flatMap { URL(string: $0) }.flatMap { isMoodle($0) ? $0 : nil }
             return MoodleLink(title: entry.title, url: url, section: entry.section, hidden: entry.hidden, visibilityAction: action, note: entry.note)
         }
@@ -995,14 +910,8 @@ struct MoodleFile: Identifiable {
         canGoForward = webView.canGoForward
     }
 
-    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
-        noteDownloadSources[ObjectIdentifier(download)] = requestedNoteSource ?? navigationAction.request.url
-        attach(download)
-    }
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
-        noteDownloadSources[ObjectIdentifier(download)] = requestedNoteSource ?? navigationResponse.response.url
-        attach(download)
-    }
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { attach(download) }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { attach(download) }
     private func attach(_ download: WKDownload) {
         guard !resetting else { download.cancel { _ in }; return }
         download.delegate = self
@@ -1032,20 +941,17 @@ struct MoodleFile: Identifiable {
         transfers.removeValue(forKey: key)
         downloading = !transfers.isEmpty
         guard !resetting, let file else { return }
-        let item = MoodleFile(url: file, source: noteDownloadSources.removeValue(forKey: key))
-        requestedNoteSource = nil
+        let item = MoodleFile(url: file)
         lastFile = item
         if pendingMaterial {
             links = previousLinks; title = previousTitle; filters = previousFilters
             pendingMaterial = false; indexReady = true; nativeMode = true
         }
-        preview = CampusStudyPDF.preferred(item)
+        preview = item
         notice = nil
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         let key = ObjectIdentifier(download)
-        noteDownloadSources.removeValue(forKey: key)
-        requestedNoteSource = nil
         if let file = destinations.removeValue(forKey: key) { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         transfers.removeValue(forKey: key)
         downloading = !transfers.isEmpty
@@ -1058,7 +964,6 @@ struct MoodleFile: Identifiable {
     func resetSession() async {
         guard !resetting else { return }
         resetting = true
-        cancelInlineFolders()
         scanTask?.cancel()
         scanGeneration += 1
         indexTicket += 1
@@ -1072,7 +977,7 @@ struct MoodleFile: Identifiable {
         semesterDashboard = nil
         webView.stopLoading()
         for download in Array(transfers.values) { download.cancel { _ in } }
-        transfers = [:]; destinations = [:]; noteDownloadSources = [:]; requestedNoteSource = nil; downloading = false
+        transfers = [:]; destinations = [:]; downloading = false
         links = []; filters = []; courseTitle = nil; selectedCourseURL = nil; indexURL = nil
         previousLinks = []; previousFilters = []; pendingMaterial = false
         signingIn = false; browsingActivity = false; nativeMode = true; indexReady = false
@@ -1095,19 +1000,10 @@ private struct MoodleWebSurface: NSViewRepresentable {
 struct MacMoodleWorkspace: View {
     @ObservedObject var model: MoodleBrowserModel
     @State private var search = ""
-    @State private var expandedFolders = Set<URL>()
-    @ObservedObject private var readingProgress = CampusProgress.shared
-    @ObservedObject private var importedPDFs = CampusImportedPDFs.shared
-    @State private var importTarget: MoodleLink?
-    @State private var importCourseURL: URL?
-    @State private var pickingPDFs = false
     @State private var showHidden = false
     @State private var confirmReset = false
-    @State private var showNoteLibrary = false
-    @State private var notesContext: MoodleFile?
     @StateObject private var offline = MoodleOfflineLibrary()
     @State private var offlineMode = false
-    @State private var showExternal = false
     @State private var offlineCourseID: String?
     @State private var syncChoice: MoodleLink?
     @State private var includeLarge = false
@@ -1135,13 +1031,10 @@ struct MacMoodleWorkspace: View {
                 }
             }
         } else {
-            let saved = currentSaved.map { offline.materialsForDisplay(in: $0) } ?? []
+            let saved = currentSaved?.entries.map { $0.link } ?? []
             var seen = Set<String>()
             let candidates: [MoodleLink]
-            if !tokens.isEmpty {
-                let personal = model.currentCourse.map { importedPDFs.links(course: $0.url) } ?? []
-                candidates = model.links + model.indexedMaterials + saved + personal
-            }
+            if !tokens.isEmpty { candidates = model.links + model.indexedMaterials + saved }
             else if !offline.online || model.links.isEmpty {
                 // Older downloads lack page snapshots; use their grouped manifest until re-synced.
                 candidates = model.links.isEmpty || currentSaved?.pages == nil ? model.links + saved : model.links
@@ -1157,85 +1050,8 @@ struct MacMoodleWorkspace: View {
                 return aScore == bScore ? a.title.localizedStandardCompare(b.title) == .orderedAscending : aScore > bScore
             }
     }
-    private struct InlineRow: Identifiable {
-        let item: MoodleLink
-        let depth: Int
-        let route: String
-        var id: String { route }
-    }
-    private func visibleRows(_ roots: [MoodleLink]) -> [InlineRow] {
-        var rows: [InlineRow] = []
-        func visit(_ item: MoodleLink, depth: Int, route: String, ancestors: Set<URL>) {
-            guard rows.count < 5000, depth <= 16, !ancestors.contains(item.url) else { return }
-            rows.append(InlineRow(item: item, depth: depth, route: route))
-            guard search.isEmpty, item.isFolder, expandedFolders.contains(item.url),
-                  let children = folderChildren(item) else { return }
-            var seen = Set<String>()
-            for child in children where seen.insert(presentationKey(child)).inserted {
-                // Older cached indexes can still contain sibling section links.
-                if child.isFolder && child.url.path == "/course/section.php" { continue }
-                visit(child, depth: depth + 1, route: route + "|" + child.id, ancestors: ancestors.union([item.url]))
-            }
-        }
-        for item in roots { visit(item, depth: 0, route: item.id, ancestors: []) }
-        return rows
-    }
-    private func toggleFolder(_ item: MoodleLink) {
-        if expandedFolders.contains(item.url) { expandedFolders.remove(item.url) }
-        else {
-            search = ""
-            expandedFolders.insert(item.url)
-            if offline.online && model.inlineChildren(item.url) == nil { model.loadInlineFolder(item) }
-        }
-    }
-    private func folderChildren(_ item: MoodleLink) -> [MoodleLink]? {
-        let local = ownedSectionItems(item)
-        let remote: [MoodleLink]?
-        if let saved = currentSaved, let page = offline.page(item.url, in: saved), !offline.online { remote = page }
-        else if let children = model.inlineChildren(item.url) { remote = children }
-        else if let saved = currentSaved { remote = offline.page(item.url, in: saved) }
-        else { remote = nil }
-        let personal = model.currentCourse.map { importedPDFs.links(course: $0.url, folder: item.url) } ?? []
-        guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
-        var seen = Set<String>()
-        return (local + (remote ?? []) + personal).filter { seen.insert(presentationKey($0)).inserted }
-    }
-    private func sectionKey(_ name: String) -> String {
-        let cleaned = name.replacingOccurrences(of: #"(?i)^(Einklappen|Ausklappen|Collapse|Expand)\s+"#, with: "", options: .regularExpression)
-        return MoodleSearch.normalized(cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "◀◄‹«←▶►›»→ ").union(.whitespacesAndNewlines)))
-    }
-    private var courseRoots: [MoodleLink] {
-        let roots = model.links
-        if let saved = currentSaved, roots.isEmpty {
-            return offline.page(saved.url, in: saved) ?? offline.materialsForDisplay(in: saved)
-        }
-        return roots
-    }
-    private func ownedSectionItems(_ folder: MoodleLink) -> [MoodleLink] {
-        guard folder.url.path == "/course/section.php", folder.isFolder else { return [] }
-        let name = sectionKey(folder.title)
-        guard !name.isEmpty else { return [] }
-        return courseRoots.filter { item in
-            !(item.isFolder && item.url.path == "/course/section.php") && sectionKey(item.section) == name
-        }
-    }
-    private func presentationKey(_ item: MoodleLink) -> String {
-        if let note = item.note {
-            return "text:" + MoodleSearch.normalized(note.searchText)
-        }
-        return offline.materialKey(item.url)
-    }
     private var grouped: [(name: String, items: [MoodleLink])] {
-        var values = filtered
-        if model.courseTitle != nil && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let folders = values.filter { $0.isFolder }
-            // A material shown inside an expandable chapter must never be
-            // rendered a second time at the root, even for legacy snapshots.
-            let owned = Set(folders.flatMap { folder in
-                (ownedSectionItems(folder) + (folderChildren(folder) ?? [])).map { presentationKey($0) }
-            })
-            values = values.filter { $0.isFolder || !owned.contains(presentationKey($0)) }
-        }
+        let values = filtered
         var seen = Set<String>()
         let names = values.map(\.section).filter { seen.insert($0).inserted }
         let groups = Dictionary(grouping: values, by: \.section)
@@ -1253,12 +1069,9 @@ struct MacMoodleWorkspace: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Button { showExternal = false; search = ""; offlineMode = false; offlineCourseID = nil; if offline.online { model.homePage() } else { model.showCachedHome() }; showHidden = false } label: { Label("My courses", systemImage: "books.vertical") }
-                Button { showExternal.toggle(); model.preview = nil } label: {
-                    Label(showExternal ? "Return to Moodle" : "External courses", systemImage: "folder")
-                }
+                Button { search = ""; offlineMode = false; offlineCourseID = nil; if offline.online { model.homePage() } else { model.showCachedHome() }; showHidden = false } label: { Label("My courses", systemImage: "books.vertical") }
                 Button {
-                    showExternal = false; search = ""; offlineMode.toggle(); offlineCourseID = nil
+                    search = ""; offlineMode.toggle(); offlineCourseID = nil
                     if offlineMode { model.preview = nil }
                 } label: { Label("Offline courses", systemImage: "arrow.down.circle") }
                 if !offlineMode, let course = model.currentCourse {
@@ -1271,7 +1084,7 @@ struct MacMoodleWorkspace: View {
                         search = ""
                         if !offline.online {
                             if model.title != model.courseTitle, let course = model.currentCourse, let saved = currentSaved {
-                                model.showCachedCourse(course, materials: offline.page(course.url, in: saved) ?? offline.materialsForDisplay(in: saved), loadOnline: false)
+                                model.showCachedCourse(course, materials: offline.page(course.url, in: saved) ?? saved.entries.map { $0.link }, loadOnline: false)
                             } else { model.showCachedHome() }
                         } else if model.nativeMode { model.back() } else { model.showList() }
                     } label: { Label("Back", systemImage: "chevron.left") }
@@ -1305,11 +1118,10 @@ struct MacMoodleWorkspace: View {
                     .disabled(offlineMode && (offlineCourseID == nil || offline.busy || !offline.online))
                     .keyboardShortcut("r", modifiers: .command).help("Refresh Moodle")
                 Menu {
-                    Button("GoodNotes & USB sync") { notesContext = nil; showNoteLibrary = true }
                     Button("Official Moodle page") { model.showPage() }
                     Button("Manage hidden courses on Moodle") { model.manageHiddenOnWebsite() }
                     Button("Calendar") { model.calendar() }
-                    if let file = model.lastFile { Button("Last opened document") { model.preview = CampusStudyPDF.preferred(file) } }
+                    if let file = model.lastFile { Button("Last opened document") { model.preview = file } }
                     Divider()
                     Button("Clear Moodle session", role: .destructive) { confirmReset = true }
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -1317,15 +1129,13 @@ struct MacMoodleWorkspace: View {
             Divider()
             ZStack {
                 MoodleWebSurface(model: model)
-                    .opacity(model.nativeMode || offlineMode || showExternal ? 0 : 1)
-                    .allowsHitTesting(!model.nativeMode && !offlineMode && !showExternal)
-                    .accessibilityHidden(model.nativeMode || offlineMode || showExternal)
-                if model.nativeMode || offlineMode || showExternal {
+                    .opacity(model.nativeMode || offlineMode ? 0 : 1)
+                    .allowsHitTesting(!model.nativeMode && !offlineMode)
+                    .accessibilityHidden(model.nativeMode || offlineMode)
+                if model.nativeMode || offlineMode {
                     HSplitView {
                         Group {
-                            if showExternal {
-                                ExternalCoursesView(onOpen: { model.preview = $0 }, onClose: { showExternal = false; model.preview = nil })
-                            } else if offlineMode { offlineBrowser }
+                            if offlineMode { offlineBrowser }
                             else { browser }
                         }.frame(minWidth: 310, idealWidth: 430)
                         reader.frame(minWidth: 420)
@@ -1353,27 +1163,9 @@ struct MacMoodleWorkspace: View {
                 startSync(saved)
             }
         }
-        .fileImporter(isPresented: $pickingPDFs, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
-            defer { importTarget = nil; importCourseURL = nil }
-            do {
-                guard let target = importTarget, let course = importCourseURL else { return }
-                let files = try result.get()
-                try importedPDFs.add(files, course: course, folder: target)
-                if model.currentCourse?.url == course {
-                    search = ""
-                    expandedFolders.insert(target.url)
-                }
-            } catch { materialError = error.localizedDescription }
-        }
         .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
             Button("OK") { materialError = nil }
         } message: { Text(materialError ?? "") }
-        .sheet(isPresented: $showNoteLibrary) {
-            CampusNotesPanel(file: notesContext, onViewPDF: { chosen in
-                model.preview = chosen
-                showNoteLibrary = false
-            }).frame(minWidth: 680, minHeight: 540)
-        }
         .confirmationDialog("Clear Moodle sign-in and all local Moodle downloads?", isPresented: $confirmReset) {
             Button("Clear Moodle session", role: .destructive) {
                 offline.clear(); offlineCourseID = nil; offlineMode = false
@@ -1415,28 +1207,16 @@ struct MacMoodleWorkspace: View {
             }
         }
     }
-    private func importPDFs(into folder: MoodleLink) {
-        guard folder.isFolder, let course = model.currentCourse else { return }
-        importTarget = folder
-        importCourseURL = course.url
-        pickingPDFs = true
-    }
     private func openItem(_ item: MoodleLink) {
-        if item.url.scheme == "campus-local" {
-            if let file = importedPDFs.file(item.url) { model.preview = file }
-            else { materialError = "This imported PDF is not available on this device." }
-            return
-        }
         if item.isCourse {
-            search = ""; expandedNotes = []; expandedFolders = []; offlineMode = false; offlineCourseID = nil
+            search = ""; expandedNotes = []; offlineMode = false; offlineCourseID = nil
             if let saved = offline.course(for: item.url) {
-                model.showCachedCourse(item, materials: offline.page(item.url, in: saved) ?? offline.materialsForDisplay(in: saved), loadOnline: offline.online)
+                model.showCachedCourse(item, materials: offline.page(item.url, in: saved) ?? saved.entries.map { $0.link }, loadOnline: offline.online)
             } else if offline.online { model.open(item.url) }
             else { materialError = "This course has not been downloaded. Connect to the internet to open it." }
             return
         }
         if item.note != nil { return }
-        if model.openSavedAnnotation(item.url) { return }
         if item.isFolder && !offline.online, let saved = currentSaved {
             if let children = offline.page(item.url, in: saved) {
                 search = ""; model.showCachedFolder(item, materials: children)
@@ -1451,7 +1231,7 @@ struct MacMoodleWorkspace: View {
         }
         if let saved = currentSaved, let entry = offline.entry(item.url, in: saved),
            let local = offline.localURL(entry, course: saved) {
-            model.openOfflineFile(local, source: item.url)
+            model.openOfflineFile(local)
             return
         }
         guard offline.online else {
@@ -1526,7 +1306,7 @@ struct MacMoodleWorkspace: View {
                     Image(systemName: offline.online ? "wifi" : "wifi.slash").foregroundStyle(offline.online ? Color.secondary : Color.orange)
                 }
                 if let saved = offline.selected(offlineCourseID) {
-                    Text("Version \(saved.version) · \(saved.entries.filter { offline.isViewed($0.url, course: saved.url) }.count)/\(saved.entries.count) viewed")
+                    Text("Version \(saved.version) · \(saved.entries.filter { $0.viewed }.count)/\(saved.entries.count) viewed")
                         .font(.caption).foregroundStyle(.secondary)
                     if let checked = saved.lastChecked { Text("Last checked: \(checked.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary) }
                     HStack {
@@ -1556,7 +1336,7 @@ struct MacMoodleWorkspace: View {
                         HStack(spacing: 10) {
                             Button {
                                 if let local = offline.localURL(item, course: saved) {
-                                    model.openOfflineFile(local, source: item.url)
+                                    model.openOfflineFile(local)
                                 } else if offline.online {
                                     offlineMode = false; model.open(item.url)
                                 }
@@ -1573,8 +1353,8 @@ struct MacMoodleWorkspace: View {
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.buttonStyle(.plain).disabled(offline.localURL(item, course: saved) == nil && !offline.online)
                             Button { offline.toggleViewed(item, in: saved) } label: {
-                                Image(systemName: offline.isViewed(item.url, course: saved.url) ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3).foregroundStyle(offline.isViewed(item.url, course: saved.url) ? Color.green : Color.secondary)
+                                Image(systemName: item.viewed ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3).foregroundStyle(item.viewed ? Color.green : Color.secondary)
                             }.buttonStyle(.borderless).help(item.viewed ? "Mark as not viewed" : "Mark as viewed")
                         }.padding(.vertical, 5)
                     }
@@ -1661,26 +1441,19 @@ struct MacMoodleWorkspace: View {
                 List {
                     ForEach(grouped, id: \.name) { group in
                         Section(group.name) {
-                            ForEach(visibleRows(group.items)) { row in
-                                let item = row.item
+                            ForEach(group.items) { item in
                                 if let note = item.note {
-                                    noteRow(item, note: note).padding(.leading, CGFloat(min(row.depth, 8)) * 16)
+                                    noteRow(item, note: note)
                                 } else {
                                 HStack(spacing: 10) {
-                                    Button { if item.isFolder { toggleFolder(item) } else { openItem(item) } } label: {
+                                    Button { openItem(item) } label: {
                                         HStack(spacing: 10) {
-                                            if item.isFolder {
-                                                Image(systemName: expandedFolders.contains(item.url) ? "chevron.down" : "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
-                                            }
-                                            Image(systemName: item.isFolder ? "folder.fill" : item.icon)
-                                                .font(.title3).foregroundStyle(item.isCourse || item.isFolder ? Color.blue : Color.orange)
+                                            Image(systemName: item.icon)
+                                                .font(.title3).foregroundStyle(item.isCourse ? Color.blue : Color.orange)
                                                 .frame(width: 30)
                                             VStack(alignment: .leading, spacing: 3) {
                                                 Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
                                                     .lineLimit(4)
-                                                if item.url.scheme == "campus-local" {
-                                                    Label("Personal PDF · Available offline", systemImage: "doc.badge.plus").font(.caption).foregroundStyle(.secondary)
-                                                }
                                                 if item.hidden == true { Text("Hidden course").font(.caption).foregroundStyle(.secondary) }
                                                 if let saved = currentSaved, let entry = offline.entry(item.url, in: saved) {
                                                     if offline.localURL(entry, course: saved) != nil {
@@ -1693,7 +1466,7 @@ struct MacMoodleWorkspace: View {
                                                 }
                                             }
                                             Spacer()
-                                            if !item.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
+                                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
                                         }.padding(.vertical, 7).contentShape(Rectangle())
                                     }.buttonStyle(.plain)
                                     if !item.isCourse, !item.isFolder, let course = model.currentCourse { viewedButton(item, course: course) }
@@ -1705,12 +1478,8 @@ struct MacMoodleWorkspace: View {
                                             .disabled(model.visibilityBusy || model.loading)
                                     }
                                 }
-                                .padding(.leading, CGFloat(min(row.depth, 8)) * 16)
                                 .contextMenu {
-                                    if item.isFolder {
-                                    Button { importPDFs(into: item) } label: { Label("Import PDFs into folder", systemImage: "doc.badge.plus") }
-                                }
-                                if item.isCourse {
+                                    if item.isCourse {
                                         Button(offline.course(for: item.url) == nil ? "Download course" : "Synchronize course") { configureSync(item) }
                                             .disabled(offline.busy || !offline.online)
                                     }
@@ -1719,20 +1488,6 @@ struct MacMoodleWorkspace: View {
                                             .disabled(model.visibilityBusy || model.loading)
                                     }
                                 }
-                                }
-                                if item.isFolder && expandedFolders.contains(item.url) {
-                                    Button { importPDFs(into: item) } label: {
-                                    Label("Import PDFs here", systemImage: "doc.badge.plus").font(.caption)
-                                }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
-                                if let children = folderChildren(item) {
-                                        if children.isEmpty { Text("Empty folder").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16) }
-                                    } else if !offline.online {
-                                        Text("Folder not synchronized").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16)
-                                    } else if model.inlineFolderFailures.contains(item.url) {
-                                        Button("Retry loading folder") { model.loadInlineFolder(item) }.padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16)
-                                    } else {
-                                        ProgressView("Loading folder…").controlSize(.small).padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16)
-                                    }
                                 }
                             }
                         }
@@ -1746,14 +1501,8 @@ struct MacMoodleWorkspace: View {
             if let file = model.preview {
                 HStack {
                     Image(systemName: "doc.richtext").foregroundStyle(.secondary)
-                    Text(file.readerTitle).font(.headline).lineLimit(1).textSelection(.enabled)
+                    Text(file.url.lastPathComponent).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()
-                    if file.url.pathExtension.lowercased() == "pdf" {
-                        if let alternate = CampusStudyPDF.alternate(file) {
-                            Button(file.isAnnotation ? "View original" : "View annotated") { model.preview = alternate }
-                        }
-                        Button { notesContext = file; showNoteLibrary = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
-                    }
                     ShareLink(item: file.url)
                     Button { NSWorkspace.shared.open(file.url) } label: { Image(systemName: "arrow.up.right.square") }.help("Open in default Mac application")
                     Button { model.preview = nil } label: { Image(systemName: "xmark.circle.fill") }.help("Close document")
@@ -1835,7 +1584,6 @@ struct MacMoodleWorkspace: View {
                     guard let u = URL(string: link.url), u.scheme == "https",
                           ["moodle.tum.de", "www.moodle.tum.de"].contains(u.host?.lowercased() ?? ""),
                           u.user == nil, u.password == nil, u.port == nil || u.port == 443 else { return nil }
-                    if u.path == "/course/section.php", u.fragment?.hasPrefix("campus-note-") != true, url.path != "/course/view.php" { return nil }
                     return MoodleLink(title: link.title, url: u, section: link.section, note: link.note)
                 }
                 if !children.isEmpty || delay > 0 { return children }

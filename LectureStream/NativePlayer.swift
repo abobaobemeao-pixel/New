@@ -72,11 +72,15 @@ enum StreamQuality: String, CaseIterable, Identifiable {
     private var savedSecond: Int = -1
     private var generation = 0
     private var sessionKey: String?
+    private var nowPlayingTitle = ""
+    private var nowPlayingCourse = ""
     private var loadTask: Task<Void, Never>?
     private var monitorTask: Task<Void, Never>?
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
+        // Keep lecture audio playing when the screen locks or the app backgrounds.
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
     }
 
     private func setBuffering(_ value: Bool) {
@@ -99,6 +103,8 @@ enum StreamQuality: String, CaseIterable, Identifiable {
         guard force || sessionKey != key else { return }
         if sessionKey != nil && sessionKey != key { stop() }
         sessionKey = key
+        nowPlayingTitle = video.lecture.title
+        nowPlayingCourse = video.courseName
         loadTask?.cancel()
         generation += 1
         loadTask = Task { [weak self] in
@@ -203,6 +209,16 @@ enum StreamQuality: String, CaseIterable, Identifiable {
         }
         let asset = AVURLAsset(url: source.url, options: source.url.isFileURL ? nil : [AVURLAssetHTTPCookiesKey: cookies])
         let item = AVPlayerItem(asset: asset)
+        // AVKit uses the item's external metadata for the system Now Playing UI.
+        let title = AVMutableMetadataItem()
+        title.identifier = .commonIdentifierTitle
+        title.value = nowPlayingTitle as NSString
+        title.extendedLanguageTag = "und"
+        let artist = AVMutableMetadataItem()
+        artist.identifier = .commonIdentifierArtist
+        artist.value = nowPlayingCourse as NSString
+        artist.extendedLanguageTag = "und"
+        item.externalMetadata = [title, artist]
         if !source.url.isFileURL {
             // Give recordings a larger buffer; keep live lectures closer to real time.
             item.preferredForwardBufferDuration = isLive ? 8 : 25
@@ -307,6 +323,8 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         controller.delegate = context.coordinator
         controller.showsPlaybackControls = true
         controller.allowsPictureInPicturePlayback = true
+        controller.canStartPictureInPictureAutomaticallyFromInline = true
+        controller.updatesNowPlayingInfoCenter = true
         controller.videoGravity = .resizeAspect
         return controller
     }
@@ -326,6 +344,13 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         func playerViewController(_ playerViewController: AVPlayerViewController,
                                   willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
             preservePlayback(playerViewController, coordinator)
+        }
+
+        // The lecture cover remains presented while PiP is active. Restore that
+        // same controller rather than opening a new lecture or replacing its item.
+        func playerViewController(_ playerViewController: AVPlayerViewController,
+                                  restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+            completionHandler(playerViewController.viewIfLoaded?.window != nil && player.currentItem != nil)
         }
 
         private func preservePlayback(_ controller: AVPlayerViewController, _ transition: UIViewControllerTransitionCoordinator) {
@@ -444,6 +469,13 @@ struct PlayerScreen: View {
                                 }.buttonStyle(.bordered)
                             }
                             Label("Native iOS video • TUM Live", systemImage: "play.rectangle").font(.caption).foregroundStyle(.secondary)
+                            if AVPictureInPictureController.isPictureInPictureSupported() {
+                                Label("Use the player’s PiP control, or leave the app while playing. Lock the screen to keep listening.", systemImage: "pip")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            } else {
+                                Label("Lock the screen to keep listening.", systemImage: "headphones")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
                         }.padding(.horizontal)
                         Divider().padding(.horizontal)
                         Text("More lectures").font(.headline).padding(.horizontal)

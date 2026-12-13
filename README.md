@@ -15,3 +15,6 @@ Fullscreen lifecycle (0.3.2): the root lecture presentation retains one native p
 
 ## macOS
 A separate native macOS 14+ desktop app lives in [macOS/](macOS/README.md). Its own workflow builds universal Intel/Apple Silicon DMG and ZIP installers. The iOS app is unchanged.
+
+## iOS background playback (0.3.3)
+The iOS target declares UIBackgroundModes audio and the IPA build checks the resulting Info.plist. AVPlayer uses continuesIfPossible background playback policy and the existing playback audio session. AVKit allows manual and automatic picture in picture where supported and manages system Now Playing from the lecture title and course metadata. The retained playback session continues across background transitions; explicitly closing the lecture stops it. To test on iPhone, play a lecture, leave the app, use the native PiP button, return to the lecture, lock the screen, and check audio plus system media controls. Device settings, interruptions and supported streams may affect playback. Force quitting the app stops playback. Mac source is unchanged.

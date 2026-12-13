@@ -5,13 +5,19 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.3.2"
-    CURRENT_PROJECT_VERSION: "5"
+    MARKETING_VERSION: "0.3.3"
+    CURRENT_PROJECT_VERSION: "6"
 targets:
   LectureStream:
     type: application
     platform: iOS
     sources: [LectureStream]
+    info:
+      path: LectureStream-Info.plist
+      properties:
+        CFBundleDisplayName: LectureStream
+        UILaunchScreen: {}
+        UIBackgroundModes: [audio]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: de.lecturestream.app

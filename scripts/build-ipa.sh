@@ -8,6 +8,8 @@ mkdir -p "$build_dir"
 xcodebuild -project LectureStream.xcodeproj -scheme LectureStream -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath "$build_dir/DerivedData" CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build
 app="$build_dir/DerivedData/Build/Products/Release-iphoneos/LectureStream.app"
 test -f "$app/Info.plist"
+# Fail rather than publish an IPA without iOS Background Modes: audio/AirPlay/PiP.
+test "$(/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$app/Info.plist")" = audio
 test -f "$app/LectureStream"
 xcrun lipo "$app/LectureStream" -verify_arch arm64
 rm -rf "$build_dir/Payload"

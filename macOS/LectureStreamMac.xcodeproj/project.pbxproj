@@ -4,6 +4,10 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
+		00000000000000000000002B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UniversityAccount.swift; sourceTree = "<group>"; };
+		00000000000000000000002C = { isa = PBXBuildFile; fileRef = 00000000000000000000002B; };
+		00000000000000000000002D = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LectureWorkspace.swift; sourceTree = "<group>"; };
+		00000000000000000000002E = { isa = PBXBuildFile; fileRef = 00000000000000000000002D; };
 		000000000000000000000026 = {
 			isa = PBXFileReference;
 			lastKnownFileType = sourcecode.swift;
@@ -154,6 +158,8 @@
 				000000000000000000000022,
 				000000000000000000000024,
 				000000000000000000000026,
+				00000000000000000000002B,
+				00000000000000000000002D,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -181,6 +187,8 @@
 				000000000000000000000021,
 				000000000000000000000025,
 				000000000000000000000027,
+				00000000000000000000002C,
+				00000000000000000000002E,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -279,7 +287,7 @@
 				GENERATE_INFOPLIST_FILE = "YES";
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
-				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
+				INFOPLIST_KEY_CFBundleIconFile = "AppIcon.icns";
 				MARKETING_VERSION = "0.6.7";
 				CURRENT_PROJECT_VERSION = "22";
 				CODE_SIGN_STYLE = "Manual";
@@ -302,7 +310,7 @@
 				GENERATE_INFOPLIST_FILE = "YES";
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
-				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
+				INFOPLIST_KEY_CFBundleIconFile = "AppIcon.icns";
 				MARKETING_VERSION = "0.6.7";
 				CURRENT_PROJECT_VERSION = "22";
 				CODE_SIGN_STYLE = "Manual";

@@ -4,6 +4,16 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
+		000000000000000000000026 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = ExternalCourses.swift;
+			sourceTree = "<group>";
+		};
+		000000000000000000000027 = { isa = PBXBuildFile; fileRef = 000000000000000000000026; };
+		000000000000000000000028 = { isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/weichsel/ZIPFoundation.git"; requirement = { kind = exactVersion; version = 0.9.20; }; };
+		000000000000000000000029 = { isa = XCSwiftPackageProductDependency; package = 000000000000000000000028; productName = ZIPFoundation; };
+		00000000000000000000002A = { isa = PBXBuildFile; productRef = 000000000000000000000029; };
 		000000000000000000000024 = {
 			isa = PBXFileReference;
 			lastKnownFileType = sourcecode.swift;
@@ -143,6 +153,7 @@
 				000000000000000000000020,
 				000000000000000000000022,
 				000000000000000000000024,
+				000000000000000000000026,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -169,6 +180,7 @@
 				00000000000000000000001F,
 				000000000000000000000021,
 				000000000000000000000025,
+				000000000000000000000027,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -183,8 +195,7 @@
 		000000000000000000000009 = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
-			files = (
-			);
+			files = (00000000000000000000002A);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		000000000000000000000002 = {
@@ -198,6 +209,7 @@
 			buildRules = ();
 			dependencies = ();
 			name = LectureStreamMac;
+			packageProductDependencies = (000000000000000000000029);
 			productName = CampusStream;
 			productReference = 000000000000000000000006;
 			productType = "com.apple.product-type.application";
@@ -212,6 +224,7 @@
 			knownRegions = (en, Base);
 			mainGroup = 000000000000000000000003;
 			productRefGroup = 000000000000000000000005;
+			packageReferences = (000000000000000000000028);
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -264,8 +277,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
-				MARKETING_VERSION = "0.5.8";
-				CURRENT_PROJECT_VERSION = "16";
+				MARKETING_VERSION = "0.5.9";
+				CURRENT_PROJECT_VERSION = "17";
 				CODE_SIGN_STYLE = "Manual";
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";
@@ -286,8 +299,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
-				MARKETING_VERSION = "0.5.8";
-				CURRENT_PROJECT_VERSION = "16";
+				MARKETING_VERSION = "0.5.9";
+				CURRENT_PROJECT_VERSION = "17";
 				CODE_SIGN_STYLE = "Manual";
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";

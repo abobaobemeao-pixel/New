@@ -1077,6 +1077,7 @@ struct MoodleScreen: View {
     let onCampus: () -> Void
     @ObservedObject private var offline: MoodleOfflineLibrary
     @State private var showDownloaded = false
+    @State private var showExternal = false
     @State private var syncChoice: MoodleLink?
     @State private var includeLarge = false
     @State private var removeCourse: OfflineMoodleCourse?
@@ -1193,15 +1194,18 @@ struct MoodleScreen: View {
                 // The official page is used for authentication and data access.
                 // The normal course browser is composed of native SwiftUI views.
                 MoodleWebSurface(model: model)
-                    .opacity(model.nativeMode ? 0 : 1)
-                    .allowsHitTesting(!model.nativeMode)
-                    .accessibilityHidden(model.nativeMode)
-                if model.nativeMode { nativeContent }
+                    .opacity(model.nativeMode || showExternal ? 0 : 1)
+                    .allowsHitTesting(!model.nativeMode && !showExternal)
+                    .accessibilityHidden(model.nativeMode || showExternal)
+                if showExternal {
+                    ExternalCoursesView(onOpen: { model.preview = $0 }, onClose: { showExternal = false })
+                        .background(Color(uiColor: .systemGroupedBackground))
+                } else if model.nativeMode { nativeContent }
             }
-            .navigationTitle(model.nativeMode ? (model.courseTitle == nil ? (showHidden ? "Hidden courses" : "My courses") : "Course materials") : (model.signingIn ? "TUM sign-in" : "Moodle activity"))
+            .navigationTitle(showExternal ? "External courses" : model.nativeMode ? (model.courseTitle == nil ? (showHidden ? "Hidden courses" : "My courses") : "Course materials") : (model.signingIn ? "TUM sign-in" : "Moodle activity"))
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !model.nativeMode {
+                if !model.nativeMode && !showExternal {
                     HStack {
                         Button { model.back() } label: { Image(systemName: "chevron.left") }.disabled(!model.canGoBack)
                         Button { model.forward() } label: { Image(systemName: "chevron.right") }.disabled(!model.canGoForward)
@@ -1214,7 +1218,9 @@ struct MoodleScreen: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    if !model.signingIn && (!model.nativeMode || model.courseTitle != nil) {
+                    if showExternal {
+                        Button { showExternal = false } label: { Label("My courses", systemImage: "chevron.left") }
+                    } else if !model.signingIn && (!model.nativeMode || model.courseTitle != nil) {
                         Button { search = ""; expandedFolders = []; if model.nativeMode { goHome() } else { model.showList() } } label: {
                             Label(model.nativeMode ? "Back" : "Courses", systemImage: "chevron.left")
                         }
@@ -1222,7 +1228,8 @@ struct MoodleScreen: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button { goHome() } label: { Label("My courses", systemImage: "books.vertical") }
+                        Button { showExternal = false; goHome() } label: { Label("My courses", systemImage: "books.vertical") }
+                        Button { showExternal.toggle() } label: { Label(showExternal ? "Return to Moodle" : "External courses", systemImage: "folder") }
                         Button { search = ""; showHidden = false; showDownloaded = true; model.showCachedHome() } label: { Label("Downloaded courses", systemImage: "arrow.down.circle") }
                         if let course = model.currentCourse {
                             Button { configureSync(course) } label: { Label(currentSaved == nil ? "Download course" : "Sync settings", systemImage: "arrow.down.circle") }
@@ -1345,6 +1352,13 @@ struct MoodleScreen: View {
                     }
                 }
                 if model.courseTitle == nil {
+                    Button { showExternal = true } label: {
+                        HStack {
+                            Label("External courses", systemImage: "folder")
+                            Spacer()
+                            Image(systemName: "chevron.right").font(.caption)
+                        }
+                    }
                     Button {
                         search = ""; showDownloaded.toggle(); showHidden = false
                     } label: {

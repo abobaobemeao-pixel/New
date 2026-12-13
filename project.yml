@@ -5,13 +5,19 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.5.8"
-    CURRENT_PROJECT_VERSION: "24"
+    MARKETING_VERSION: "0.5.9"
+    CURRENT_PROJECT_VERSION: "25"
+packages:
+  ZIPFoundation:
+    url: https://github.com/weichsel/ZIPFoundation.git
+    exactVersion: 0.9.20
 targets:
   LectureStream:
     type: application
     platform: iOS
     sources: [LectureStream]
+    dependencies:
+      - package: ZIPFoundation
     info:
       path: LectureStream-Info.plist
       properties:

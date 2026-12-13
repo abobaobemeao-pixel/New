@@ -1080,6 +1080,7 @@ struct MacMoodleWorkspace: View {
     @State private var notesContext: MoodleFile?
     @StateObject private var offline = MoodleOfflineLibrary()
     @State private var offlineMode = false
+    @State private var showExternal = false
     @State private var offlineCourseID: String?
     @State private var syncChoice: MoodleLink?
     @State private var includeLarge = false
@@ -1182,9 +1183,12 @@ struct MacMoodleWorkspace: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Button { search = ""; offlineMode = false; offlineCourseID = nil; if offline.online { model.homePage() } else { model.showCachedHome() }; showHidden = false } label: { Label("My courses", systemImage: "books.vertical") }
+                Button { showExternal = false; search = ""; offlineMode = false; offlineCourseID = nil; if offline.online { model.homePage() } else { model.showCachedHome() }; showHidden = false } label: { Label("My courses", systemImage: "books.vertical") }
+                Button { showExternal.toggle(); model.preview = nil } label: {
+                    Label(showExternal ? "Return to Moodle" : "External courses", systemImage: "folder")
+                }
                 Button {
-                    search = ""; offlineMode.toggle(); offlineCourseID = nil
+                    showExternal = false; search = ""; offlineMode.toggle(); offlineCourseID = nil
                     if offlineMode { model.preview = nil }
                 } label: { Label("Offline courses", systemImage: "arrow.down.circle") }
                 if !offlineMode, let course = model.currentCourse {
@@ -1243,13 +1247,15 @@ struct MacMoodleWorkspace: View {
             Divider()
             ZStack {
                 MoodleWebSurface(model: model)
-                    .opacity(model.nativeMode || offlineMode ? 0 : 1)
-                    .allowsHitTesting(!model.nativeMode && !offlineMode)
-                    .accessibilityHidden(model.nativeMode || offlineMode)
-                if model.nativeMode || offlineMode {
+                    .opacity(model.nativeMode || offlineMode || showExternal ? 0 : 1)
+                    .allowsHitTesting(!model.nativeMode && !offlineMode && !showExternal)
+                    .accessibilityHidden(model.nativeMode || offlineMode || showExternal)
+                if model.nativeMode || offlineMode || showExternal {
                     HSplitView {
                         Group {
-                            if offlineMode { offlineBrowser }
+                            if showExternal {
+                                ExternalCoursesView(onOpen: { model.preview = $0 }, onClose: { showExternal = false; model.preview = nil })
+                            } else if offlineMode { offlineBrowser }
                             else { browser }
                         }.frame(minWidth: 310, idealWidth: 430)
                         reader.frame(minWidth: 420)

@@ -233,7 +233,7 @@ private enum CampusNotesError: LocalizedError {
     }
     func alternatePDF(_ file: MoodleFile) -> MoodleFile? {
         guard file.url.pathExtension.lowercased() == "pdf",
-              let id = existingID(for: file, allowHash: false) else { return nil }
+              let id = existingID(for: file, allowHash: true) else { return nil }
         return pdf(id: id, annotated: !file.isAnnotation, source: file.source)
     }
     private static var device: String {
@@ -651,8 +651,7 @@ private enum CampusNotesError: LocalizedError {
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
                 .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") }
-            for file in files.prefix(100) {
-                guard !usbFailures.contains(file.lastPathComponent) else { continue }
+            for file in files.filter({ !usbFailures.contains($0.lastPathComponent) }).prefix(100) {
                 do {
                     let bytes = try read(file, maximum: 96_000_000)
                     let payload = try JSONDecoder().decode(CampusNotePayload.self, from: bytes)
@@ -674,14 +673,22 @@ private enum CampusNotesError: LocalizedError {
                 }
             }
             // Also publishes notes created before upgrading or enabling the feature.
+            var stagingFailures = 0
             if Date().timeIntervalSince(lastUSBPublish) > 60 {
                 for item in records {
-                    for version in item.versions { try publishUSB(item, version: version) }
+                    for version in item.versions {
+                        do { try publishUSB(item, version: version) }
+                        catch { stagingFailures += 1 }
+                    }
                 }
                 lastUSBPublish = Date()
             }
-            if applied > 0 { usbStatus = "Imported \(applied) updated note files over USB." }
-            else if usbFailures.isEmpty { usbStatus = "Notes ready for automatic USB exchange." }
+            if stagingFailures > 0 {
+                usbStatus = "USB staging: \(stagingFailures) files could not be prepared; remaining files were staged."
+            } else if !usbFailures.isEmpty {
+                usbStatus = "USB: \(usbFailures.count) received files could not be imported."
+            } else if applied > 0 { usbStatus = "Imported \(applied) updated note files over USB." }
+            else if files.isEmpty { usbStatus = "Notes ready for automatic USB exchange." }
         } catch { usbStatus = "USB staging: " + error.localizedDescription }
     }
     func remove(_ item: CampusNoteRecord) throws {

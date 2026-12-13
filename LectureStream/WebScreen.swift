@@ -82,20 +82,25 @@ struct LoginScreen: View {
             VStack(spacing: 0) {
                 Text("Use your university account on the official sign-in page. LectureStream does not ask for or store your password.")
                     .font(.footnote).foregroundStyle(.secondary).padding()
-                WebPanel(url: URL(string: "https://tum.live/login")!, state: web)
+                WebPanel(url: URL(string: "https://tum.live/login")!, state: web, onLoaded: {
+                    guard web.host == "tum.live" else { return }
+                    Task { await verify(automatic: true) }
+                })
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary).padding(8) }
                 Button { Task { await verify() } } label: {
                     HStack { if checking { ProgressView().tint(.white) }; Text("I've signed in — continue").bold() }.frame(maxWidth: .infinity)
                 }.buttonStyle(.borderedProminent).disabled(checking).padding()
             }.navigationTitle("TUM sign in").navigationBarTitleDisplayMode(.inline)
+                .task { await verify(automatic: true) }
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
         }
     }
-    private func verify() async {
+    private func verify(automatic: Bool = false) async {
+        guard !checking else { return }
         checking = true; defer { checking = false }
         do {
-            guard try await store.api.account() != nil else { message = "No active TUM Live session yet. Finish signing in above."; return }
+            guard try await store.api.account() != nil else { if !automatic { message = "No active TUM Live session yet. Finish signing in above." }; return }
             dismiss(); await store.refresh()
-        } catch { message = "Sign-in could not be verified. \(error.localizedDescription)" }
+        } catch { if !automatic { message = "Sign-in could not be verified. \(error.localizedDescription)" } }
     }
 }

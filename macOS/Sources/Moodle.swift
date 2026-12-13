@@ -1224,7 +1224,11 @@ struct MacMoodleWorkspace: View {
             }
             else { candidates = model.links }
             let personalRoots = tokens.isEmpty ? (model.currentCourse.map { importedPDFs.folders(course: $0.url) } ?? []) : []
-            source = (candidates + personalRoots).filter { seen.insert(offline.materialKey($0.url)).inserted }
+            // Include received personal PDFs even when the cached Moodle folder
+            // hierarchy differs between devices. grouped removes those already
+            // represented inside their original expandable folder.
+            let personalPDFs = tokens.isEmpty ? (model.currentCourse.map { importedPDFs.links(course: $0.url) } ?? []) : []
+            source = (candidates + personalRoots + personalPDFs).filter { seen.insert(offline.materialKey($0.url)).inserted }
         }
         guard !tokens.isEmpty else { return source }
         return source.filter { item in tokens.allSatisfy { item.searchKey.contains($0) } }
@@ -1879,9 +1883,16 @@ struct MacMoodleWorkspace: View {
                     Text(file.readerTitle).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()
                     if file.url.pathExtension.lowercased() == "pdf" {
-                        if let alternate = CampusStudyPDF.alternate(file) {
-                            Button(file.isAnnotation ? "View original" : "View annotated") { model.preview = alternate }
+                        let alternate = CampusStudyPDF.alternate(file)
+                        Button {
+                            if let alternate { model.preview = alternate }
+                        } label: {
+                            Label(file.isAnnotation ? "View original" : "View annotated",
+                                  systemImage: file.isAnnotation ? "doc" : "doc.badge.ellipsis")
                         }
+                        .disabled(alternate == nil)
+                        .help(alternate == nil ? "The other PDF version is not available on this Mac yet." : "Switch PDF version")
+                        .id(importedPDFs.revision)
                         Button { notesContext = file; showNoteLibrary = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                     }
                     ShareLink(item: file.url)

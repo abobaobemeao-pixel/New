@@ -96,6 +96,13 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     private var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("LectureStreamMac/Downloads", isDirectory: true).appendingPathComponent(scope, isDirectory: true)
     }
+    // The earlier presentation-only build stored its MP4s here.
+    private func savedFile(_ item: OfflineLecture) -> URL {
+        let current = directory.appendingPathComponent(item.filename)
+        if FileManager.default.fileExists(atPath: current.path) { return current }
+        return FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("LectureDownloads").appendingPathComponent(scope).appendingPathComponent(item.filename)
+    }
     private var metadataKey: String { "offline.items.\(scope)" }
     func setAccount(_ id: Int?) {
         let next = id.map { String($0) } ?? "guest"
@@ -109,6 +116,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     func signOut() {
         cancel()
         if scope != "guest" {
+            for item in items { try? FileManager.default.removeItem(at: savedFile(item)) }
             try? FileManager.default.removeItem(at: directory)
             UserDefaults.standard.removeObject(forKey: metadataKey)
         }
@@ -117,7 +125,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     }
     func localURL(for video: Video) -> URL? {
         guard let item = items.first(where: { $0.id == video.id && $0.video.courseSlug == video.courseSlug }) else { return nil }
-        let url = directory.appendingPathComponent(item.filename)
+        let url = savedFile(item)
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
     func options(for video: Video, api: TUMAPI) async throws -> [DownloadOption] {
@@ -253,7 +261,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
             let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
             guard bytes > 0 else { throw OfflineError.invalidMedia }
-            if let previous = items.first(where: { $0.id == video.id }) { try? FileManager.default.removeItem(at: folder.appendingPathComponent(previous.filename)) }
+            if let previous = items.first(where: { $0.id == video.id }) { try? FileManager.default.removeItem(at: savedFile(previous)) }
             items.removeAll { $0.id == video.id }
             items.insert(OfflineLecture(video: video.localCopy, variant: option.friendlyName, filename: filename, bytes: bytes), at: 0)
             save()
@@ -488,7 +496,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     }
 
     func remove(_ item: OfflineLecture) {
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent(item.filename))
+        try? FileManager.default.removeItem(at: savedFile(item))
         items.removeAll { $0.id == item.id }
         save()
     }
@@ -497,7 +505,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     }
     private func restore() {
         items = UserDefaults.standard.data(forKey: metadataKey).flatMap { try? JSONDecoder().decode([OfflineLecture].self, from: $0) } ?? []
-        items = items.filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.filename).path) }
+        items = items.filter { FileManager.default.fileExists(atPath: savedFile($0).path) }
         save()
     }
 }

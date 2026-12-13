@@ -34,7 +34,7 @@ enum APIError: LocalizedError { case refused }
         store.begin(video: video, choice: invalid, api: api)
         precondition(store.activeVideo?.id == video.id)
         try await waitForStop(store)
-        precondition(api.calls == 2 && store.failedVideo?.id == video.id && store.errorMessage != nil)
+        precondition(api.calls == 2 && store.failedVideo?.id == video.id && store.message != nil)
         store.retry(api: api)
         precondition(store.activeVideo != nil && store.failedVideo == nil)
         try await waitForStop(store)
@@ -42,7 +42,7 @@ enum APIError: LocalizedError { case refused }
         store.retry(api: api)
         store.cancel()
         try await Task.sleep(nanoseconds: 50_000_000)
-        precondition(store.activeVideo == nil && store.failedVideo == nil && store.errorMessage == nil)
+        precondition(store.activeVideo == nil && store.failedVideo == nil && store.message == nil)
         if CommandLine.arguments.count == 3 {
             let helper = URL(fileURLWithPath: CommandLine.arguments[1])
             let input = URL(fileURLWithPath: CommandLine.arguments[2])

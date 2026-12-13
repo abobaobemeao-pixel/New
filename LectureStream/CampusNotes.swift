@@ -714,6 +714,7 @@ private enum CampusNotesError: LocalizedError {
             if !usbPrepared { try prepareUSB() }
             CampusProgress.shared.usbTick()
             CampusPersonalFolders.shared.usbTick()
+            try CampusMaterialNames.shared.usbTick(inbox: incoming, outbox: outgoing)
             let fm = FileManager.default
             for id in deletedIDs { try publishDeletion(id) }
             let deletions = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.contains("-deleted-json-") }
@@ -734,7 +735,7 @@ private enum CampusNotesError: LocalizedError {
             }
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") }
+                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") && !$0.lastPathComponent.contains("-rename-json-") }
             for file in files.filter({ !usbFailures.contains($0.lastPathComponent) }).prefix(100) {
                 do {
                     let bytes = try read(file, maximum: 96_000_000)
@@ -1538,5 +1539,101 @@ private struct CampusPersonalFolder: Codable, Equatable {
                 lastPublish = Date()
             }
         } catch { lastPublish = .distantPast }
+    }
+}
+
+ 
+// Display names are separate from physical storage and source Moodle identities.
+// A nil name is a synchronized reset, not deletion of the rename record.
+private struct CampusMaterialName: Codable, Equatable {
+    let id: String
+    let name: String?
+    let date: Date
+}
+@MainActor final class CampusMaterialNames {
+    static let shared = CampusMaterialNames()
+    private let defaultsKey = "CampusStream.materialNames.v1"
+    private var entries: [String: CampusMaterialName] = [:]
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: defaultsKey),
+           let saved = try? JSONDecoder().decode([String: CampusMaterialName].self, from: data) {
+            entries = saved.filter { $0.key == $0.value.id && valid($0.value) }
+        }
+    }
+    private func key(_ material: String, course: URL) -> String? {
+        guard let courseID = CampusPDFPlacement.course(course) else { return nil }
+        return CampusProgress.hash(Data(("campus-name-v1|" + courseID + "|" + material).utf8))
+    }
+    private func valid(_ entry: CampusMaterialName) -> Bool {
+        entry.id.count == 64 && entry.id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+        entry.date.timeIntervalSinceReferenceDate.isFinite &&
+        (entry.name.map { !$0.isEmpty && $0.count <= 200 && !$0.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) } ?? true)
+    }
+    private func commit(_ next: [String: CampusMaterialName]) throws {
+        UserDefaults.standard.set(try JSONEncoder().encode(next), forKey: defaultsKey)
+        entries = next
+        CampusImportedPDFs.shared.changed()
+    }
+    func name(_ material: String, course: URL) -> String? {
+        guard let id = key(material, course: course) else { return nil }
+        return entries[id]?.name
+    }
+    func rename(_ material: String, course: URL, name: String?) throws {
+        guard let id = key(material, course: course) else { throw CampusNotesError.invalid }
+        let title = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let date = max(Date(), (entries[id]?.date ?? .distantPast).addingTimeInterval(0.001))
+        let entry = CampusMaterialName(id: id, name: title, date: date)
+        guard valid(entry) else { throw CampusNotesError.invalid }
+        var next = entries; next[id] = entry
+        try commit(next)
+    }
+    private func bytes(_ entry: CampusMaterialName) throws -> Data {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(entry)
+    }
+    private func filename(_ entry: CampusMaterialName, data: Data) -> String {
+        entry.id + "-rename-json-" + String(format: "%016llx", entry.date.timeIntervalSinceReferenceDate.bitPattern) + "-" + CampusProgress.hash(data) + ".json"
+    }
+    private func publish(_ entry: CampusMaterialName, to outbox: URL) throws {
+        let data = try bytes(entry)
+        let name = filename(entry, data: data)
+        let target = outbox.appendingPathComponent(name)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: target.path) {
+            let envelope = CampusProgressEnvelope(documentID: entry.id, title: "Material name",
+                version: .init(digest: CampusProgress.hash(data), kind: "rename", ext: "json", date: entry.date, device: "CampusStream"), data: data)
+            try JSONEncoder().encode(envelope).write(to: target, options: .atomic)
+        }
+        for file in try fm.contentsOfDirectory(at: outbox, includingPropertiesForKeys: nil)
+            where file.lastPathComponent.hasPrefix(entry.id + "-rename-json-") && file.lastPathComponent != name {
+            try? fm.removeItem(at: file)
+        }
+    }
+    func usbTick(inbox: URL, outbox: URL) throws {
+        let fm = FileManager.default
+        var next = entries
+        var accepted: [URL] = []
+        for file in try fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+            where file.lastPathComponent.contains("-rename-json-") {
+            do {
+                let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= 8192 else { continue }
+                let envelope = try JSONDecoder().decode(CampusProgressEnvelope.self, from: Data(contentsOf: file))
+                let value = try JSONDecoder().decode(CampusMaterialName.self, from: envelope.data)
+                guard valid(value), value.id == envelope.documentID, envelope.version.kind == "rename",
+                      envelope.version.ext == "json", envelope.version.date == value.date,
+                      envelope.version.digest == CampusProgress.hash(envelope.data),
+                      filename(value, data: envelope.data) == file.lastPathComponent else { continue }
+                if let old = next[value.id] {
+                    if value.date > old.date || (value.date == old.date && envelope.version.digest > CampusProgress.hash(try bytes(old))) {
+                        next[value.id] = value
+                    }
+                } else { next[value.id] = value }
+                accepted.append(file)
+            } catch { continue }
+        }
+        if next != entries { try commit(next) }
+        for value in entries.values { try publish(value, to: outbox) }
+        for file in accepted { try fm.removeItem(at: file) }
     }
 }

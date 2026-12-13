@@ -95,7 +95,10 @@ struct LibraryView: View {
     @State private var confirm = false
     var body: some View {
         List {
-            Section("Offline") { NavigationLink { DownloadsView() } label: { Label("Downloads", systemImage: "arrow.down.circle.fill") } }
+            Section("Offline") {
+                NavigationLink { DownloadsView() } label: { Label("Downloads", systemImage: "arrow.down.circle.fill") }
+                NavigationLink { CampusLectureNotesLibrary() } label: { Label("Notes", systemImage: "note.text") }
+            }
             Section("Watch later") { if store.library.saved.isEmpty { Text("Save a lecture using its bookmark button.").foregroundStyle(.secondary) }; ForEach(store.library.saved) { video in VideoRow(video: video).swipeActions { Button(role: .destructive) { store.toggle(video) } label: { Label("Remove", systemImage: "trash") } } } }
             Section("Recently opened") { if store.library.history.isEmpty { Text("Your recently opened lectures appear here.").foregroundStyle(.secondary) }; ForEach(store.library.history) { VideoRow(video: $0) }; if !store.library.history.isEmpty { Button("Clear history", role: .destructive) { confirm = true } } }
         }.navigationTitle("Library").confirmationDialog("Clear your local lecture history?", isPresented: $confirm, titleVisibility: .visible) { Button("Clear history", role: .destructive) { store.clearHistory() } }
@@ -120,5 +123,87 @@ struct ProfileView: View {
                 Text("Native video playback uses AVPlayer. TUM Live remains responsible for course permissions and stream availability.")
             }.font(.subheadline)
         }.navigationTitle("You").confirmationDialog("Sign out of LectureStream?", isPresented: $confirm, titleVisibility: .visible) { Button("Sign out", role: .destructive) { Task { await store.signOut() } } } message: { Text("This clears the app's web session and removes this account's offline videos. It does not sign you out of other TUM apps or Safari.") }
+    }
+}
+
+
+// The notes library opens the same editable text as the lecture player, without
+// starting playback or adding the lecture to recently opened history.
+@MainActor private struct CampusLectureNotesLibrary: View {
+    @EnvironmentObject private var store: Store
+    @EnvironmentObject private var downloads: DownloadStore
+    @ObservedObject private var notes = CampusLectureTextStore.shared
+    private var knownVideos: [Video] {
+        var seen = Set<Int>()
+        return (store.videos + store.library.saved + store.library.history + downloads.items.map(\.video))
+            .filter { seen.insert($0.id).inserted }.map(\.localCopy)
+    }
+    var body: some View {
+        let known = knownVideos
+        let rows = notes.summaries(scope: downloads.scope, knownVideos: known)
+        List {
+            if rows.isEmpty {
+                ContentUnavailableView("No lecture notes", systemImage: "note.text",
+                    description: Text("Write notes below a lecture video. Your saved notes will appear here."))
+            } else {
+                Section("Recently modified") {
+                    ForEach(rows) { row in
+                        NavigationLink {
+                            CampusLectureNoteDetail(note: row, scope: downloads.scope)
+                        } label: {
+                            HStack(alignment: .top, spacing: 12) {
+                                Image(systemName: "note.text").font(.title2)
+                                    .foregroundStyle(Color.accentColor).frame(width: 34)
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(row.title).font(.subheadline.bold()).foregroundStyle(.primary)
+                                    if !row.courseName.isEmpty {
+                                        Text(row.courseName).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Text(row.preview).font(.subheadline).foregroundStyle(.secondary).lineLimit(2)
+                                    Text(row.modified.timeIntervalSinceReferenceDate == 0 ? "Modification time unavailable" :
+                                        "Modified " + row.modified.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption2).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }.padding(.vertical, 4)
+                        }
+                    }
+                }
+            }
+            if let warning = notes.warning { Text(warning).font(.caption).foregroundStyle(.red) }
+        }
+        .navigationTitle("Notes")
+        .task(id: known) { notes.register(known, scope: downloads.scope) }
+    }
+}
+
+@MainActor private struct CampusLectureNoteDetail: View {
+    let note: CampusLectureNoteSummary
+    let scope: String
+    @EnvironmentObject private var downloads: DownloadStore
+    @ObservedObject private var notes = CampusLectureTextStore.shared
+    var body: some View {
+        if downloads.scope == scope {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(note.title).font(.title2.bold())
+                if !note.courseName.isEmpty { Text(note.courseName).foregroundStyle(.secondary) }
+                HStack {
+                    Text("Lecture notes").font(.headline)
+                    Spacer()
+                    CampusLectureNoteHistory(lectureID: note.id, scope: scope)
+                }
+                TextEditor(text: notes.binding(note.id, scope: scope))
+                    .font(.body).padding(6)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.25)))
+                    .accessibilityLabel("Lecture notes")
+                if let warning = notes.warning {
+                    Text(warning).font(.caption).foregroundStyle(.red)
+                } else {
+                    Text("Saved automatically · USB sync when enabled").font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding()
+                .navigationTitle("Lecture notes").navigationBarTitleDisplayMode(.inline)
+        } else {
+            ContentUnavailableView("Account changed", systemImage: "person.crop.circle")
+        }
     }
 }

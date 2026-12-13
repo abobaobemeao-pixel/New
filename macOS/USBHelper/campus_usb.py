@@ -202,13 +202,13 @@ async def exchange(config):
         return "USB sync disabled on Mac."
     devices = [d for d in await list_devices() if d.connection_type == "USB" and d.serial == config["serial"]]
     if not devices:
-        return "Waiting for your configured iPad over USB."
+        return "Waiting for this authorized device over USB."
     # Explicit USB, selected device only, no unsolicited trust prompts.
     async with await create_using_usbmux(serial=config["serial"], connection_type="USB", autopair=False) as lockdown:
         async with await HouseArrestService.create(lockdown, config["bundle"], documents_only=True) as afc:
             remote = await remote_root(afc)
             if not remote:
-                return "Enable automatic USB synchronization in CampusStream on iPad."
+                return "Enable automatic USB synchronization in CampusStream on the connected device."
             left, right = local_entries(), await remote_entries(afc, remote)
             pull, push = plan(left, right)
             received = sent = 0
@@ -241,9 +241,31 @@ async def exchange(config):
                         await afc.rm(temp)
                     except Exception:
                         pass
+            # A receipt is only written after an actual verified exchange pass.
+            receipt = json.dumps({"timestamp": time.time(), "received": sent, "sent": received}).encode()
+            temp = remote + "/.receipt-" + uuid.uuid4().hex
+            try:
+                await afc.set_file_contents(temp, receipt)
+                try:
+                    await afc.rm(remote + "/last-exchange.json")
+                except Exception:
+                    pass
+                await afc.rename(temp, remote + "/last-exchange.json")
+            finally:
+                try:
+                    await afc.rm(temp)
+                except Exception:
+                    pass
             if sent or received:
                 return f"USB: {received} received, {sent} sent. Notes appear when the apps are active."
-            return "iPad connected · study notes up to date."
+            return "Authorized device connected · exchange up to date."
+
+def authorized_devices(config):
+    # Migrate the original single-device format, retaining its explicit trust.
+    entries = config.get("devices")
+    if entries is None:
+        entries = [config] if "serial" in config and "bundle" in config else []
+    return [d for d in entries if isinstance(d, dict) and isinstance(d.get("serial"), str) and isinstance(d.get("bundle"), str)]
 
 async def setup():
     from pymobiledevice3.usbmux import list_devices
@@ -251,7 +273,7 @@ async def setup():
     from pymobiledevice3.services.house_arrest import HouseArrestService
     devices = [d for d in await list_devices() if d.connection_type == "USB"]
     if len(devices) != 1:
-        raise RuntimeError("Connect exactly one intended unlocked iPad using USB.")
+        raise RuntimeError("Connect exactly one intended unlocked iPhone or iPad using USB.")
     device = devices[0]
     print("Found one USB device. This setup authorizes only this device and its CampusStream app.")
     bundle = input("CampusStream bundle identifier [de.lecturestream.app]: ").strip() or "de.lecturestream.app"
@@ -264,8 +286,15 @@ async def setup():
     async with await create_using_usbmux(serial=device.serial, connection_type="USB", autopair=False) as lockdown:
         async with await HouseArrestService.create(lockdown, bundle, documents_only=True) as afc:
             if not await remote_root(afc):
-                raise RuntimeError("Enable USB sync on iPad, then try again. Confirm the installed bundle ID.")
-    atomic(HELPER / "config.json", json.dumps({"serial": device.serial, "bundle": bundle}).encode())
+                raise RuntimeError("Enable USB sync on the connected device, then try again. Confirm the installed bundle ID.")
+    config_path = HELPER / "config.json"
+    old = json.loads(config_path.read_text()) if config_path.is_file() else {}
+    entries = authorized_devices(old)
+    if entries and input("Keep previously authorized devices? [Y/n]: ").strip().lower() == "n":
+        entries = []
+    entries = [entry for entry in entries if entry["serial"] != device.serial]
+    entries.append({"serial": device.serial, "bundle": bundle})
+    atomic(config_path, json.dumps({"devices": entries}).encode())
     agent = HOME / "Library/LaunchAgents" / (LABEL + ".plist")
     plist = {"Label": LABEL, "ProgramArguments": [str(HELPER / "venv/bin/python"), str(HELPER / "campus_usb.py"), "--run"],
              "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 15,
@@ -279,14 +308,28 @@ async def setup():
     print("Automatic USB sync helper enabled. You may close this window.")
 
 async def run():
-    config = json.loads((HELPER / "config.json").read_text())
+    from pymobiledevice3.usbmux import list_devices
     previous = None
     while True:
         try:
-            msg = await asyncio.wait_for(exchange(config), timeout=180)
+            config = json.loads((HELPER / "config.json").read_text())
+            allowed = authorized_devices(config)
+            connected = {d.serial for d in await list_devices() if d.connection_type == "USB"}
+            targets = [d for d in allowed if d["serial"] in connected]
+            if not targets:
+                msg = ("Connected USB device not authorized. Run CampusStream USB setup for this iPhone or iPad."
+                       if connected else "Waiting for an authorized iPhone or iPad over USB.")
+            else:
+                messages = []
+                for i, target in enumerate(targets, 1):
+                    try:
+                        result = await asyncio.wait_for(exchange(target), timeout=180)
+                    except Exception as e:
+                        result = f"USB unavailable ({type(e).__name__}). Check trust, lock state and installed bundle ID."
+                    messages.append(f"Device {i}: {result}")
+                msg = " | ".join(messages)
         except Exception as e:
-            # Do not log paths, documents, serial numbers or pairing information.
-            msg = f"USB unavailable ({type(e).__name__}). Check trust, lock state and CampusStream installation."
+            msg = f"USB unavailable ({type(e).__name__}). Check helper configuration."
         if msg != previous:
             status(msg)
             previous = msg

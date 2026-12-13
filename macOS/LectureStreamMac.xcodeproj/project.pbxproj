@@ -264,8 +264,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
-				MARKETING_VERSION = "0.5.4";
-				CURRENT_PROJECT_VERSION = "12";
+				MARKETING_VERSION = "0.5.5";
+				CURRENT_PROJECT_VERSION = "13";
 				CODE_SIGN_STYLE = "Manual";
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";
@@ -286,8 +286,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
-				MARKETING_VERSION = "0.5.4";
-				CURRENT_PROJECT_VERSION = "12";
+				MARKETING_VERSION = "0.5.5";
+				CURRENT_PROJECT_VERSION = "13";
 				CODE_SIGN_STYLE = "Manual";
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";

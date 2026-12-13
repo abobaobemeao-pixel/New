@@ -35,6 +35,8 @@ struct DesktopRoot: View {
     @EnvironmentObject private var downloads: DownloadStore
     @StateObject private var playback = NativePlayback()
     var active = true
+    var onBrowseMoodle: () -> Void = {}
+    var onRestoreLecture: () -> Void = {}
     @State private var destination: Destination? = .home
     @State private var search = ""
     @State private var course: Course?
@@ -92,7 +94,7 @@ struct DesktopRoot: View {
             HSplitView {
                 browser.frame(minWidth: 270, idealWidth: 380)
                 if let video = store.player {
-                    DesktopPlayer(video: video, playback: playback, active: active).frame(minWidth: 440)
+                    DesktopPlayer(video: video, playback: playback, active: active, onBrowseMoodle: onBrowseMoodle, onRestoreLecture: onRestoreLecture).frame(minWidth: 440)
                 } else {
                     VStack(spacing: 14) {
                         Image(systemName: "play.rectangle").font(.system(size: 62, weight: .light)).foregroundStyle(.secondary)
@@ -292,6 +294,11 @@ private struct DesktopPlayer: View {
     let video: Video
     @ObservedObject var playback: NativePlayback
     var active = true
+    var onBrowseMoodle: () -> Void = {}
+    var onRestoreLecture: () -> Void = {}
+    @State private var pipActive = false
+    @State private var browseRequested = false
+    @State private var pipNotice: String?
     @State private var showDownload = false
     @State private var showCustomSpeed = false
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
@@ -304,7 +311,16 @@ private struct DesktopPlayer: View {
             }.padding(14)
             ZStack {
                 Color.black
-                MacVideoSurface(player: playback.player, active: active && !playback.isLive, skip: { playback.skip($0) })
+                MacVideoSurface(player: playback.player, active: active && !playback.isLive, skip: { playback.skip($0) },
+                    onPiPChanged: { value in
+                        pipActive = value
+                        if value && browseRequested {
+                            browseRequested = false; pipNotice = nil; onBrowseMoodle()
+                        }
+                    }, onPiPFailed: {
+                        browseRequested = false
+                        pipNotice = "Picture in Picture could not start. Try the PiP control again."
+                    }, restoreLecture: onRestoreLecture)
                 if !playback.isLive && playback.selected != nil && playback.error == nil {
                     VStack {
                         HStack {
@@ -335,6 +351,21 @@ private struct DesktopPlayer: View {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(video.lecture.title).font(.title2.bold()).textSelection(.enabled)
                     Text(video.courseName).font(.subheadline).foregroundStyle(.secondary)
+                    Button {
+                        if pipActive {
+                            browseRequested = false; pipNotice = nil; onBrowseMoodle()
+                        } else {
+                            browseRequested = true
+                            pipNotice = "Click the PiP icon in the video controls. Moodle opens when the floating video starts."
+                        }
+                    } label: { Label("Browse Moodle in PiP", systemImage: "pip") }
+                        .buttonStyle(.borderedProminent).disabled(playback.selected == nil || playback.error != nil)
+                    if let pipNotice {
+                        HStack {
+                            Text(pipNotice).font(.caption).foregroundStyle(.secondary)
+                            if browseRequested { Button("Cancel") { browseRequested = false; self.pipNotice = nil }.buttonStyle(.borderless) }
+                        }
+                    }
                     HStack(spacing: 9) {
                         if playback.isLive { Label("LIVE", systemImage: "dot.radiowaves.left.and.right").foregroundStyle(.red).font(.caption.bold()) }
                         else {
@@ -491,16 +522,22 @@ private struct MacCampusRoot: View {
             Divider()
             ZStack {
                 if openedLive {
-                    DesktopRoot(active: area == .live)
-                        .opacity(area == .live ? 1 : 0)
+                    DesktopRoot(active: area == .live, onBrowseMoodle: {
+                        openedMoodle = true; area = .moodle
+                    }, onRestoreLecture: {
+                        openedLive = true; area = .live
+                    })
                         .allowsHitTesting(area == .live)
                         .accessibilityHidden(area != .live)
+                        .zIndex(area == .live ? 2 : 0)
                 }
                 if openedMoodle {
                     MacMoodleWorkspace(model: moodle)
+                        .background(Color(nsColor: .windowBackgroundColor))
                         .opacity(area == .moodle ? 1 : 0)
                         .allowsHitTesting(area == .moodle)
                         .accessibilityHidden(area != .moodle)
+                        .zIndex(area == .moodle ? 2 : 0)
                 }
                 if area == .home {
                     VStack(spacing: 22) {
@@ -513,6 +550,7 @@ private struct MacCampusRoot: View {
                         Text("Independent student app · Official university sign-in").font(.caption).foregroundStyle(.secondary)
                     }.padding(30).frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(Color(nsColor: .windowBackgroundColor))
+                        .zIndex(3)
                 }
             }
         }

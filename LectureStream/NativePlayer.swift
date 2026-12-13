@@ -324,7 +324,12 @@ enum StreamQuality: String, CaseIterable, Identifiable {
 
 private struct SystemVideoPlayer: UIViewControllerRepresentable {
     let player: AVPlayer
-    func makeCoordinator() -> Coordinator { Coordinator(player: player) }
+    var onPiPChanged: (Bool) -> Void
+    var onPiPFailed: () -> Void
+    var restoreLecture: (@escaping (Bool) -> Void) -> Void
+    func makeCoordinator() -> Coordinator {
+        Coordinator(player: player, onPiPChanged: onPiPChanged, onPiPFailed: onPiPFailed, restoreLecture: restoreLecture)
+    }
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
@@ -338,11 +343,35 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
     }
     func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
         if controller.player !== player { controller.player = player }
+        context.coordinator.onPiPChanged = onPiPChanged
+        context.coordinator.onPiPFailed = onPiPFailed
+        context.coordinator.restoreLecture = restoreLecture
     }
 
     @MainActor final class Coordinator: NSObject, AVPlayerViewControllerDelegate {
         let player: AVPlayer
-        init(player: AVPlayer) { self.player = player }
+        var onPiPChanged: (Bool) -> Void
+        var onPiPFailed: () -> Void
+        var restoreLecture: (@escaping (Bool) -> Void) -> Void
+        init(player: AVPlayer, onPiPChanged: @escaping (Bool) -> Void, onPiPFailed: @escaping () -> Void,
+             restoreLecture: @escaping (@escaping (Bool) -> Void) -> Void) {
+            self.player = player; self.onPiPChanged = onPiPChanged
+            self.onPiPFailed = onPiPFailed; self.restoreLecture = restoreLecture
+        }
+
+        // AVKit may otherwise dismiss its own presentation on PiP start.
+        // Our lecture cover is the playback owner and must remain alive.
+        func playerViewControllerShouldAutomaticallyDismissAtPictureInPictureStart(_ playerViewController: AVPlayerViewController) -> Bool { false }
+
+        func playerViewControllerDidStartPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            onPiPChanged(true)
+        }
+        func playerViewControllerDidStopPictureInPicture(_ playerViewController: AVPlayerViewController) {
+            onPiPChanged(false)
+        }
+        func playerViewController(_ playerViewController: AVPlayerViewController, failedToStartPictureInPictureWithError error: Error) {
+            onPiPFailed()
+        }
 
         func playerViewController(_ playerViewController: AVPlayerViewController,
                                   willBeginFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator) {
@@ -358,7 +387,10 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
         // same controller rather than opening a new lecture or replacing its item.
         func playerViewController(_ playerViewController: AVPlayerViewController,
                                   restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
-            completionHandler(playerViewController.viewIfLoaded?.window != nil && player.currentItem != nil)
+            guard player.currentItem != nil else { completionHandler(false); return }
+            restoreLecture { [weak playerViewController] restored in
+                completionHandler(restored && playerViewController?.viewIfLoaded?.window != nil)
+            }
         }
 
         private func preservePlayback(_ controller: AVPlayerViewController, _ transition: UIViewControllerTransitionCoordinator) {
@@ -380,17 +412,42 @@ struct PlayerScreen: View {
     @EnvironmentObject private var downloads: DownloadStore
     @State private var showDownloads = false
     @State private var showCustomSpeed = false
+    @State private var pipActive = false
+    @State private var browseRequested = false
+    @State private var browsingMoodle = false
+    @State private var pipNotice: String?
     let video: Video
+    let moodle: MoodleBrowserModel
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
     var body: some View {
+        ZStack {
         NavigationStack {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         ZStack {
                             Color.black
-                            SystemVideoPlayer(player: playback.player)
+                            SystemVideoPlayer(player: playback.player, onPiPChanged: { active in
+                                pipActive = active
+                                if active && browseRequested {
+                                    browseRequested = false
+                                    pipNotice = nil
+                                    browsingMoodle = true
+                                }
+                            }, onPiPFailed: {
+                                browseRequested = false
+                                pipNotice = "Picture in Picture could not start. Try the player’s PiP control again."
+                            }, restoreLecture: { completion in
+                                // Do not discard an active PDF/Markup presentation.
+                                guard moodle.preview == nil || !browsingMoodle else {
+                                    completion(false)
+                                    return
+                                }
+                                browsingMoodle = false
+                                browseRequested = false
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { completion(true) }
+                            })
                             if playback.loading || playback.buffering {
                                 ProgressView(playback.loading ? "Loading lecture…" : "Buffering…")
                                     .tint(.white).foregroundStyle(.white)
@@ -411,6 +468,26 @@ struct PlayerScreen: View {
                         VStack(alignment: .leading, spacing: 13) {
                             Text(video.lecture.title).font(.title2.bold())
                             Text(video.courseName).font(.subheadline).foregroundStyle(.secondary)
+                            if AVPictureInPictureController.isPictureInPictureSupported() {
+                                Button {
+                                    if pipActive {
+                                        browseRequested = false; pipNotice = nil; browsingMoodle = true
+                                    } else {
+                                        browseRequested = true
+                                        pipNotice = "Tap the PiP icon in the video controls. Moodle will open when the floating video starts."
+                                    }
+                                } label: { Label("Browse Moodle in PiP", systemImage: "pip") }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(playback.selected == nil || playback.error != nil)
+                                if let pipNotice {
+                                    HStack {
+                                        Text(pipNotice).font(.caption).foregroundStyle(.secondary)
+                                        if browseRequested {
+                                            Button("Cancel") { browseRequested = false; self.pipNotice = nil }.font(.caption)
+                                        }
+                                    }
+                                }
+                            }
                             HStack {
                                 if playback.isLive {
                                     Label("LIVE", systemImage: "dot.radiowaves.left.and.right").font(.caption.bold()).foregroundStyle(.red)
@@ -483,7 +560,7 @@ struct PlayerScreen: View {
                             }
                             Label("Native iOS video • TUM Live", systemImage: "play.rectangle").font(.caption).foregroundStyle(.secondary)
                             if AVPictureInPictureController.isPictureInPictureSupported() {
-                                Label("Use the player’s PiP control, or leave the app while playing. Lock the screen to keep listening.", systemImage: "pip")
+                                Label("Start PiP with the video controls, then browse Moodle without closing the lecture. Lock the screen to keep listening.", systemImage: "pip")
                                     .font(.caption).foregroundStyle(.secondary)
                             } else {
                                 Label("Lock the screen to keep listening.", systemImage: "headphones")
@@ -502,6 +579,28 @@ struct PlayerScreen: View {
                 }
             }.navigationTitle("Now watching").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+        }
+        .allowsHitTesting(!browsingMoodle)
+        .accessibilityHidden(browsingMoodle)
+        if browsingMoodle {
+            // Keep the original AVPlayerViewController mounted behind this
+            // opaque sibling; presenting Moodle never destroys the player.
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    Button {
+                        browsingMoodle = false
+                    } label: { Label("Return to lecture", systemImage: "play.rectangle") }
+                    Spacer()
+                    if pipActive {
+                        Label("PiP active", systemImage: "pip.fill").font(.caption).foregroundStyle(.secondary)
+                    }
+                }.padding(.horizontal).padding(.vertical, 8).background(.bar)
+                Divider()
+                MoodleScreen(model: moodle, onCampus: { browsingMoodle = false })
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(uiColor: .systemBackground))
+                .zIndex(1)
+        }
         }
         .sheet(isPresented: $showDownloads) { DownloadOptionsView(video: video) }
         .sheet(isPresented: $showCustomSpeed) {

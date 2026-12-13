@@ -27,7 +27,7 @@ struct CampusRoot: View {
                 }.navigationTitle("Campus").navigationBarTitleDisplayMode(.inline)
             }
         case .live:
-            RootView(onCampus: { area = .home })
+            RootView(moodle: moodle, onCampus: { area = .home })
         case .moodle:
             MoodleScreen(model: moodle, onCampus: { area = .home })
         }

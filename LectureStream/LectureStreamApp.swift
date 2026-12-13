@@ -9,6 +9,7 @@ import SwiftUI
 struct RootView: View {
     @EnvironmentObject var store: Store
     @StateObject private var playback = NativePlayback()
+    let moodle: MoodleBrowserModel
     var onCampus: () -> Void
     var body: some View {
         TabView {
@@ -26,7 +27,7 @@ struct RootView: View {
         }.task { await store.start() }
         .sheet(isPresented: $store.showLogin) { LoginScreen() }
         .fullScreenCover(item: $store.player, onDismiss: { playback.stop() }) { video in
-            PlayerScreen(playback: playback, video: video)
+            PlayerScreen(playback: playback, video: video, moodle: moodle)
         }
     }
 }

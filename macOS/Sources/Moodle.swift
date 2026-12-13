@@ -108,6 +108,8 @@ private struct MoodlePageIndex: Decodable {
 }
 struct MoodleFile: Identifiable {
     let url: URL
+    let source: URL?
+    init(url: URL, source: URL? = nil) { self.url = url; self.source = source }
     var id: URL { url }
 }
 
@@ -175,6 +177,8 @@ struct MoodleFile: Identifiable {
     private var resetting = false
     private var transfers: [ObjectIdentifier: WKDownload] = [:]
     private var destinations: [ObjectIdentifier: URL] = [:]
+    private var noteDownloadSources: [ObjectIdentifier: URL] = [:]
+    private var requestedNoteSource: URL?
     private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Moodle-" + UUID().uuidString, isDirectory: true)
 
     lazy var webView: WKWebView = {
@@ -219,9 +223,9 @@ struct MoodleFile: Identifiable {
             await worker.read(url)
         }, cancelPage: { worker.cancel() })
     }
-    func openOfflineFile(_ url: URL) {
+    func openOfflineFile(_ url: URL, source: URL? = nil) {
         notice = nil
-        preview = MoodleFile(url: url)
+        preview = MoodleFile(url: url, source: source)
     }
     func showCachedCourse(_ course: MoodleLink, materials: [MoodleLink], loadOnline: Bool) {
         scanTask?.cancel()
@@ -375,6 +379,7 @@ struct MoodleFile: Identifiable {
             selectedCourseURL = url
         }
         let material = path.hasPrefix("/pluginfile.php/") || path == "/mod/resource/view.php"
+        requestedNoteSource = material ? url : nil
         if material {
             previousLinks = links; previousTitle = title; previousFilters = filters
         }
@@ -910,8 +915,14 @@ struct MoodleFile: Identifiable {
         canGoForward = webView.canGoForward
     }
 
-    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { attach(download) }
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { attach(download) }
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        noteDownloadSources[ObjectIdentifier(download)] = requestedNoteSource ?? navigationAction.request.url
+        attach(download)
+    }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        noteDownloadSources[ObjectIdentifier(download)] = requestedNoteSource ?? navigationResponse.response.url
+        attach(download)
+    }
     private func attach(_ download: WKDownload) {
         guard !resetting else { download.cancel { _ in }; return }
         download.delegate = self
@@ -941,7 +952,8 @@ struct MoodleFile: Identifiable {
         transfers.removeValue(forKey: key)
         downloading = !transfers.isEmpty
         guard !resetting, let file else { return }
-        let item = MoodleFile(url: file)
+        let item = MoodleFile(url: file, source: noteDownloadSources.removeValue(forKey: key))
+        requestedNoteSource = nil
         lastFile = item
         if pendingMaterial {
             links = previousLinks; title = previousTitle; filters = previousFilters
@@ -952,6 +964,8 @@ struct MoodleFile: Identifiable {
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         let key = ObjectIdentifier(download)
+        noteDownloadSources.removeValue(forKey: key)
+        requestedNoteSource = nil
         if let file = destinations.removeValue(forKey: key) { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         transfers.removeValue(forKey: key)
         downloading = !transfers.isEmpty
@@ -977,7 +991,7 @@ struct MoodleFile: Identifiable {
         semesterDashboard = nil
         webView.stopLoading()
         for download in Array(transfers.values) { download.cancel { _ in } }
-        transfers = [:]; destinations = [:]; downloading = false
+        transfers = [:]; destinations = [:]; noteDownloadSources = [:]; requestedNoteSource = nil; downloading = false
         links = []; filters = []; courseTitle = nil; selectedCourseURL = nil; indexURL = nil
         previousLinks = []; previousFilters = []; pendingMaterial = false
         signingIn = false; browsingActivity = false; nativeMode = true; indexReady = false
@@ -1002,6 +1016,8 @@ struct MacMoodleWorkspace: View {
     @State private var search = ""
     @State private var showHidden = false
     @State private var confirmReset = false
+    @State private var showNoteLibrary = false
+    @State private var notesContext: MoodleFile?
     @StateObject private var offline = MoodleOfflineLibrary()
     @State private var offlineMode = false
     @State private var offlineCourseID: String?
@@ -1118,6 +1134,7 @@ struct MacMoodleWorkspace: View {
                     .disabled(offlineMode && (offlineCourseID == nil || offline.busy || !offline.online))
                     .keyboardShortcut("r", modifiers: .command).help("Refresh Moodle")
                 Menu {
+                    Button("GoodNotes & USB sync") { notesContext = nil; showNoteLibrary = true }
                     Button("Official Moodle page") { model.showPage() }
                     Button("Manage hidden courses on Moodle") { model.manageHiddenOnWebsite() }
                     Button("Calendar") { model.calendar() }
@@ -1166,6 +1183,7 @@ struct MacMoodleWorkspace: View {
         .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
             Button("OK") { materialError = nil }
         } message: { Text(materialError ?? "") }
+        .sheet(isPresented: $showNoteLibrary) { CampusNotesPanel(file: notesContext).frame(minWidth: 680, minHeight: 540) }
         .confirmationDialog("Clear Moodle sign-in and all local Moodle downloads?", isPresented: $confirmReset) {
             Button("Clear Moodle session", role: .destructive) {
                 offline.clear(); offlineCourseID = nil; offlineMode = false
@@ -1231,7 +1249,7 @@ struct MacMoodleWorkspace: View {
         }
         if let saved = currentSaved, let entry = offline.entry(item.url, in: saved),
            let local = offline.localURL(entry, course: saved) {
-            model.openOfflineFile(local)
+            model.openOfflineFile(local, source: item.url)
             return
         }
         guard offline.online else {
@@ -1336,7 +1354,7 @@ struct MacMoodleWorkspace: View {
                         HStack(spacing: 10) {
                             Button {
                                 if let local = offline.localURL(item, course: saved) {
-                                    model.openOfflineFile(local)
+                                    model.openOfflineFile(local, source: item.url)
                                 } else if offline.online {
                                     offlineMode = false; model.open(item.url)
                                 }
@@ -1503,6 +1521,9 @@ struct MacMoodleWorkspace: View {
                     Image(systemName: "doc.richtext").foregroundStyle(.secondary)
                     Text(file.url.lastPathComponent).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()
+                    if file.url.pathExtension.lowercased() == "pdf" {
+                        Button { notesContext = file; showNoteLibrary = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
+                    }
                     ShareLink(item: file.url)
                     Button { NSWorkspace.shared.open(file.url) } label: { Image(systemName: "arrow.up.right.square") }.help("Open in default Mac application")
                     Button { model.preview = nil } label: { Image(systemName: "xmark.circle.fill") }.help("Close document")

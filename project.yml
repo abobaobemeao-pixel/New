@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.4"
-    CURRENT_PROJECT_VERSION: "12"
+    MARKETING_VERSION: "0.4.7"
+    CURRENT_PROJECT_VERSION: "13"
 targets:
   LectureStream:
     type: application
@@ -18,6 +18,8 @@ targets:
         CFBundleDisplayName: CampusStream
         UILaunchScreen: {}
         UIBackgroundModes: [audio]
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: de.lecturestream.app

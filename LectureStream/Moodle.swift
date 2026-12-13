@@ -91,6 +91,8 @@ private struct MoodlePageIndex: Decodable {
 }
 struct MoodleFile: Identifiable {
     let url: URL
+    let source: URL?
+    init(url: URL, source: URL? = nil) { self.url = url; self.source = source }
     var id: URL { url }
 }
 
@@ -158,6 +160,8 @@ struct MoodleFile: Identifiable {
     private var resetting = false
     private var transfers: [ObjectIdentifier: WKDownload] = [:]
     private var destinations: [ObjectIdentifier: URL] = [:]
+    private var noteDownloadSources: [ObjectIdentifier: URL] = [:]
+    private var requestedNoteSource: URL?
     private let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Moodle-" + UUID().uuidString, isDirectory: true)
 
     lazy var webView: WKWebView = {
@@ -311,6 +315,7 @@ struct MoodleFile: Identifiable {
             selectedCourseURL = url
         }
         let material = path.hasPrefix("/pluginfile.php/") || path == "/mod/resource/view.php"
+        requestedNoteSource = material ? url : nil
         if material {
             previousLinks = links; previousTitle = title; previousFilters = filters
         }
@@ -796,8 +801,14 @@ struct MoodleFile: Identifiable {
         canGoForward = webView.canGoForward
     }
 
-    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { attach(download) }
-    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { attach(download) }
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+        noteDownloadSources[ObjectIdentifier(download)] = requestedNoteSource ?? navigationAction.request.url
+        attach(download)
+    }
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        noteDownloadSources[ObjectIdentifier(download)] = requestedNoteSource ?? navigationResponse.response.url
+        attach(download)
+    }
     private func attach(_ download: WKDownload) {
         guard !resetting else { download.cancel { _ in }; return }
         download.delegate = self
@@ -827,7 +838,8 @@ struct MoodleFile: Identifiable {
         transfers.removeValue(forKey: key)
         downloading = !transfers.isEmpty
         guard !resetting, let file else { return }
-        let item = MoodleFile(url: file)
+        let item = MoodleFile(url: file, source: noteDownloadSources.removeValue(forKey: key))
+        requestedNoteSource = nil
         lastFile = item
         if pendingMaterial {
             links = previousLinks; title = previousTitle; filters = previousFilters
@@ -838,6 +850,8 @@ struct MoodleFile: Identifiable {
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         let key = ObjectIdentifier(download)
+        noteDownloadSources.removeValue(forKey: key)
+        requestedNoteSource = nil
         if let file = destinations.removeValue(forKey: key) { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         transfers.removeValue(forKey: key)
         downloading = !transfers.isEmpty
@@ -863,7 +877,7 @@ struct MoodleFile: Identifiable {
         semesterDashboard = nil
         webView.stopLoading()
         for download in Array(transfers.values) { download.cancel { _ in } }
-        transfers = [:]; destinations = [:]; downloading = false
+        transfers = [:]; destinations = [:]; noteDownloadSources = [:]; requestedNoteSource = nil; downloading = false
         links = []; filters = []; courseTitle = nil; selectedCourseURL = nil; indexURL = nil
         previousLinks = []; previousFilters = []; pendingMaterial = false
         signingIn = false; browsingActivity = false; nativeMode = true; indexReady = false
@@ -886,6 +900,7 @@ struct MoodleScreen: View {
     let onCampus: () -> Void
     @State private var search = ""
     @State private var confirmReset = false
+    @State private var showNoteLibrary = false
     @State private var showHidden = false
 
     private var filtered: [MoodleLink] {
@@ -960,6 +975,7 @@ struct MoodleScreen: View {
                             Button { model.preview = file } label: { Label("Last opened document", systemImage: "doc") }
                         }
                         Button { model.calendar() } label: { Label("Moodle calendar", systemImage: "calendar") }
+                        Button { showNoteLibrary = true } label: { Label("GoodNotes & USB sync", systemImage: "square.and.pencil") }
                         Button { model.showPage() } label: { Label("Official Moodle page", systemImage: "globe") }
                         Button(role: .destructive) { confirmReset = true } label: { Label("Clear Moodle session", systemImage: "person.crop.circle.badge.xmark") }
                     } label: { Image(systemName: "ellipsis.circle") }
@@ -975,6 +991,7 @@ struct MoodleScreen: View {
             .confirmationDialog("Clear Moodle sign-in and temporary files?", isPresented: $confirmReset) {
                 Button("Clear Moodle session", role: .destructive) { Task { await model.resetSession() } }
             }
+            .sheet(isPresented: $showNoteLibrary) { CampusNotesPanel(file: nil) }
             .fullScreenCover(item: $model.preview) { file in
                 MoodleFileSheet(file: file).interactiveDismissDisabled(true)
             }
@@ -1131,6 +1148,7 @@ struct MoodleScreen: View {
 private struct MoodleFileSheet: View {
     let file: MoodleFile
     @Environment(\.dismiss) private var dismiss
+    @State private var showNotes = false
     var body: some View {
         NavigationStack {
             Group {
@@ -1149,8 +1167,14 @@ private struct MoodleFileSheet: View {
             }.navigationTitle(file.url.lastPathComponent).navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
-                    ToolbarItem(placement: .primaryAction) { ShareLink(item: file.url) }
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        if file.url.pathExtension.lowercased() == "pdf" {
+                            Button { showNotes = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
+                        }
+                        ShareLink(item: file.url)
+                    }
                 }
+                .sheet(isPresented: $showNotes) { CampusNotesPanel(file: file) }
         }
     }
 }

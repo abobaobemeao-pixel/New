@@ -27,7 +27,7 @@ MARKER = b"CampusStreamUSB/1\n"
 LABEL = "de.lecturestream.usbsync"
 MAX = 96_000_000
 RAW_MAX = 64_000_000
-NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted)-(pdf|goodnotes|json)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
+NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted|file|rename)-(pdf|goodnotes|json|bin)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
 
 def atomic(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -50,7 +50,7 @@ def key(name):
     if not m:
         return None
     doc, kind, ext, stamp, digest = m.groups()
-    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted") and ext != "json"):
+    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted", "rename") and ext != "json") or (kind == "file" and ext != "bin"):
         return None
     date = struct.unpack(">d", bytes.fromhex(stamp))[0]
     if not math.isfinite(date):
@@ -87,7 +87,7 @@ def verify(name, blob):
     body = json.loads(blob)
     v = body["version"]
     data = base64.b64decode(body["data"], validate=True)
-    if not data or len(data) > RAW_MAX or hashlib.sha256(data).hexdigest() != v["digest"]:
+    if (not data and v["kind"] != "file") or len(data) > RAW_MAX or hashlib.sha256(data).hexdigest() != v["digest"]:
         raise ValueError("USB checksum mismatch")
     date = float(v["date"])
     if not math.isfinite(date):
@@ -101,6 +101,18 @@ def verify(name, blob):
         raise ValueError("Invalid reading progress")
     if v["kind"] == "deleted" and (len(blob) > 4096 or data != b"deleted-personal-v1" or date != 0):
         raise ValueError("Invalid deletion marker")
+    if v["kind"] == "file":
+        p = body.get("placement")
+        title = body["title"]
+        if not isinstance(p, dict) or p.get("originalDigest") != v["digest"] or not title or title in (".", "..") or "/" in title or len(title.encode("utf-8")) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in title):
+            raise ValueError("Invalid imported file")
+    if v["kind"] == "rename":
+        if len(blob) > 8192:
+            raise ValueError("Rename metadata exceeds limit")
+        r = json.loads(data)
+        title = r.get("name")
+        if r.get("id") != body["documentID"] or float(r["date"]) != date or (title is not None and (not isinstance(title, str) or not title.strip() or len(title) > 200 or any(ord(c) < 32 or ord(c) == 127 for c in title))):
+            raise ValueError("Invalid material name")
     if v["kind"] == "folder":
         if len(blob) > 8192:
             raise ValueError("Folder metadata exceeds limit")

@@ -12,19 +12,17 @@ iconutil -c icns build/icon/AppIcon.iconset -o build/icon/AppIcon.icns
 xcodebuild -project LectureStreamMac.xcodeproj -scheme LectureStreamMac \
   -configuration Release -destination 'generic/platform=macOS' \
   -derivedDataPath "$PWD/build/DerivedData" \
-  ARCHS="arm64 x86_64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-  MACOSX_DEPLOYMENT_TARGET=14.0 build
+  ARCHS="arm64" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+  MACOSX_DEPLOYMENT_TARGET=14.5 build
 app="$PWD/build/DerivedData/Build/Products/Release/CampusStream.app"
 test -f "$app/Contents/MacOS/CampusStream"
-xcrun lipo "$app/Contents/MacOS/CampusStream" -verify_arch arm64 x86_64
+xcrun lipo "$app/Contents/MacOS/CampusStream" -verify_arch arm64
 mkdir -p "$app/Contents/Resources"
 cp build/icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-mkdir -p "$app/Contents/Resources/USBHelper"
-cp USBHelper/campus_usb.py USBHelper/setup-usb-sync.command "$app/Contents/Resources/USBHelper/"
-chmod +x "$app/Contents/Resources/USBHelper/setup-usb-sync.command"
 codesign --force --sign - --options runtime "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
-/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" = 14.5
+xcrun vtool -show-build "$app/Contents/MacOS/CampusStream" | grep 'minos 14\.5'
 rm -rf build/stage build/CampusStream-macOS.dmg build/CampusStream-macOS.zip
 mkdir -p build/stage
 ditto "$app" build/stage/CampusStream.app

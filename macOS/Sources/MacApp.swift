@@ -9,7 +9,6 @@ import AVFoundation
         Window("CampusStream", id: "main") {
             MacCampusRoot().environmentObject(store).environmentObject(store.downloads)
                 .frame(minWidth: 850, minHeight: 540)
-                .modifier(CampusUSBObserver())
                 .tint(Color(red: 0.13, green: 0.46, blue: 0.94))
         }.defaultSize(width: 1280, height: 800)
     }
@@ -426,7 +425,7 @@ private struct MacDownloadDialog: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Keep LectureStream running until the download finishes. Only authorized files are offered.").font(.caption).foregroundStyle(.secondary)
+                Text("Only the presentation video is downloaded, including its audio when available. Keep CampusStream running until the download finishes.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
@@ -437,7 +436,13 @@ private struct MacDownloadDialog: View {
         defer { loading = false }
         do { choices = try await downloads.options(for: video, api: store.api) }
         catch is CancellationError { return }
-        catch { self.error = "No authorized download is available, or TUM Live could not be reached. Sign in if needed and retry." }
+        catch {
+            if let reason = error as? OfflineError { self.error = reason.localizedDescription }
+            else {
+                let diagnostic = error as NSError
+                self.error = "Could not check presentation download availability (\(diagnostic.domain), code \(diagnostic.code)). Sign in if needed and retry."
+            }
+        }
     }
 }
 

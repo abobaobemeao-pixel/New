@@ -4,16 +4,6 @@
 	classes = {};
 	objectVersion = 56;
 	objects = {
-		000000000000000000000024 = {
-			isa = PBXFileReference;
-			lastKnownFileType = sourcecode.swift;
-			path = CampusNotes.swift;
-			sourceTree = "<group>";
-		};
-		000000000000000000000025 = {
-			isa = PBXBuildFile;
-			fileRef = 000000000000000000000024;
-		};
 		000000000000000000000011 = {
 			isa = PBXBuildFile;
 			fileRef = 000000000000000000000010;
@@ -142,7 +132,6 @@
 				00000000000000000000001E,
 				000000000000000000000020,
 				000000000000000000000022,
-				000000000000000000000024,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -168,7 +157,6 @@
 				00000000000000000000001D,
 				00000000000000000000001F,
 				000000000000000000000021,
-				000000000000000000000025,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -264,8 +252,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
-				MARKETING_VERSION = "0.5.2";
-				CURRENT_PROJECT_VERSION = "10";
+				MARKETING_VERSION = "0.4.6";
+				CURRENT_PROJECT_VERSION = "4";
 				CODE_SIGN_STYLE = "Manual";
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";
@@ -286,8 +274,8 @@
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
 				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
-				MARKETING_VERSION = "0.5.2";
-				CURRENT_PROJECT_VERSION = "10";
+				MARKETING_VERSION = "0.4.6";
+				CURRENT_PROJECT_VERSION = "4";
 				CODE_SIGN_STYLE = "Manual";
 				CODE_SIGN_IDENTITY = "-";
 				ENABLE_HARDENED_RUNTIME = "YES";

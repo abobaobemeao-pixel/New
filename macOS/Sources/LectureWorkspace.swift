@@ -1,6 +1,6 @@
 import SwiftUI
 import AppKit
-import CryptoKit
+import AVFoundation
 
 // Personal lecture workspace. Store only local metadata, never signed stream URLs.
 @MainActor final class LectureWorkspace: ObservableObject {
@@ -87,7 +87,8 @@ import CryptoKit
                     } label: { Label("Timestamp", systemImage: "clock") }
                 }
                 if floating {
-                    Button("Dock") { panels.close() }.help("Return to the in-app notes")
+                    Button("Minimize main window") { panels.minimizeMainWindow() }
+                    Button("Dock") { panels.dock() }.help("Return to the in-app notes")
                 } else {
                     Button {
                         panels.open(video: video, scope: scope, playback: playback)
@@ -104,10 +105,17 @@ import CryptoKit
                     }
                 }
             }
-            TextEditor(text: workspace.binding(video, scope: scope))
-                .font(.body).padding(5)
-                .frame(minHeight: 100)
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
+            if !floating && panels.floatingLectureID == video.id {
+                VStack(spacing: 8) {
+                    Label("Notes are in the floating window", systemImage: "macwindow.on.rectangle")
+                    Button("Dock notes") { panels.dock() }
+                }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                TextEditor(text: workspace.binding(video, scope: scope))
+                    .font(.body).padding(5)
+                    .frame(minHeight: 100)
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
+            }
             if let warning = workspace.warning {
                 Text(warning).font(.caption).foregroundStyle(.red)
             } else {
@@ -126,8 +134,11 @@ private final class LectureFloatingPanel: NSPanel {
     static let shared = LectureNotesPanelController()
     private var panel: NSPanel?
     private var scope: String?
+    private weak var mainWindow: NSWindow?
+    @Published private(set) var floatingLectureID: Int?
     func open(video: Video, scope: String, playback: NativePlayback?) {
         close()
+        mainWindow = NSApp.mainWindow ?? NSApp.keyWindow
         let panel = LectureFloatingPanel(contentRect: NSRect(x: 0, y: 0, width: 440, height: 360),
             styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
             backing: .buffered, defer: false)
@@ -143,12 +154,24 @@ private final class LectureFloatingPanel: NSPanel {
         panel.center()
         self.panel = panel
         self.scope = scope
+        floatingLectureID = video.id
         panel.orderFrontRegardless()
         panel.makeKey()
     }
+    func minimizeMainWindow() {
+        mainWindow?.miniaturize(nil)
+        panel?.orderFrontRegardless()
+    }
+    func dock() {
+        let window = mainWindow
+        close()
+        window?.deminiaturize(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
     func close() {
         let old = panel
-        panel = nil; scope = nil
+        panel = nil; scope = nil; floatingLectureID = nil
         old?.delegate = nil
         old?.orderOut(nil)
         old?.close()
@@ -157,6 +180,6 @@ private final class LectureFloatingPanel: NSPanel {
         if let old = self.scope, old != scope { close() }
     }
     func windowWillClose(_ notification: Notification) {
-        panel = nil; scope = nil
+        panel = nil; scope = nil; floatingLectureID = nil
     }
 }

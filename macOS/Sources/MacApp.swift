@@ -266,15 +266,9 @@ private struct LectureTile: View {
     let offline: Bool
     var body: some View {
         HStack(spacing: 12) {
-            ZStack(alignment: .bottomTrailing) {
-                RoundedRectangle(cornerRadius: 8).fill(LinearGradient(colors: [Color(red: 0.10, green: 0.23, blue: 0.40), Color(red: 0.18, green: 0.46, blue: 0.68)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                Image(systemName: "play.rectangle.fill").font(.title).foregroundStyle(.white.opacity(0.85)).frame(maxWidth: .infinity, maxHeight: .infinity)
-                if video.lecture.liveNow == true {
-                    Text("LIVE").font(.caption2.bold()).padding(4).background(.red, in: RoundedRectangle(cornerRadius: 4)).padding(5).foregroundStyle(.white)
-                } else if let length = video.lecture.durationText {
-                    Text(length).font(.caption2.monospacedDigit()).padding(3).background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 3)).padding(5).foregroundStyle(.white)
-                }
-            }.frame(width: 106, height: 62)
+            Image(systemName: "play.circle.fill")
+                .font(.system(size: 30)).foregroundStyle(Color.accentColor)
+                .frame(width: 40, height: 44)
             VStack(alignment: .leading, spacing: 4) {
                 Text(video.lecture.title).font(.subheadline.bold()).lineLimit(2).foregroundStyle(.primary)
                 Text(video.courseName).font(.caption).lineLimit(2).foregroundStyle(.secondary)
@@ -283,7 +277,12 @@ private struct LectureTile: View {
                     if let date = video.lecture.date { Text(date.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary) }
                 }.font(.caption2)
             }
-            Spacer(minLength: 0)
+            Spacer(minLength: 8)
+            if video.lecture.liveNow == true {
+                Text("LIVE").font(.caption2.bold()).foregroundStyle(.red)
+            } else if let length = video.lecture.durationText {
+                Text(length).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+            }
         }.padding(8).frame(maxWidth: .infinity, alignment: .leading)
             .background(selected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10)).contentShape(Rectangle())
     }

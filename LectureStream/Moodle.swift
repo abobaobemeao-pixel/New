@@ -1223,13 +1223,13 @@ struct MoodleScreen: View {
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
                         Button { goHome() } label: { Label("My courses", systemImage: "books.vertical") }
-                        Button { goHome(); showDownloaded = true } label: { Label("Downloaded courses", systemImage: "arrow.down.circle") }
+                        Button { search = ""; showHidden = false; showDownloaded = true; model.showCachedHome() } label: { Label("Downloaded courses", systemImage: "arrow.down.circle") }
                         if let course = model.currentCourse {
                             Button { configureSync(course) } label: { Label(currentSaved == nil ? "Download course" : "Sync settings", systemImage: "arrow.down.circle") }
                                 .disabled(offline.busy || !offline.online)
                         }
                         if model.courseTitle == nil {
-                            Button { search = ""; showHidden.toggle() } label: {
+                            Button { search = ""; showDownloaded = false; showHidden.toggle() } label: {
                                 Label(showHidden ? "Show visible courses" : "Hidden courses", systemImage: showHidden ? "eye" : "eye.slash")
                             }
                             Button { model.manageHiddenOnWebsite() } label: { Label("Manage hidden courses on Moodle", systemImage: "globe") }
@@ -1253,7 +1253,9 @@ struct MoodleScreen: View {
             .onChange(of: offline.online) { wasOnline, isOnline in
                 if !wasOnline && isOnline {
                     if let saved = currentSaved, !offline.busy { startSync(saved) }
-                    else if model.courseTitle == nil { model.homePage() }
+                    else if model.courseTitle == nil && !showDownloaded { model.homePage() }
+                } else if model.courseTitle == nil {
+                    model.showCachedHome()
                 }
             }
             .onChange(of: search) { _, value in
@@ -1311,7 +1313,7 @@ struct MoodleScreen: View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 9) {
-                    Text(model.courseTitle ?? (showHidden ? "Hidden courses" : "My courses")).font(.largeTitle.bold())
+                    Text(model.courseTitle ?? (showDownloaded ? "Downloaded courses" : showHidden ? "Hidden courses" : "My courses")).font(.largeTitle.bold())
                     Text(model.courseTitle == nil ? (showHidden ? "Personally hidden courses across all semesters" : "Your visible enrolled courses and study materials") : model.title)
                         .font(.subheadline).foregroundStyle(.secondary)
                 }.padding(.vertical, 8)

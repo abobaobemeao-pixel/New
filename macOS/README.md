@@ -45,3 +45,6 @@ Start a lecture and choose Browse Moodle in PiP. If system Picture in Picture is
 
 ## 0.5.6 Moodle folder navigation cleanup
 Course section links appear at the course root only. Previous/next chapter links and navigation controls are excluded from the DOM index, folder worker and expanded rows, preventing adjacent chapters from appearing recursively inside one another. Real Moodle folder activities, files and text remain available. Mac offline snapshots and flat search manifests filter legacy section-navigation links at display time; downloaded bytes and marks are retained. Re-sync a saved course to refresh its stored page hierarchy. This intentionally treats course/section.php as top-level chapters, not nested subsection activities; real mod/folder links still expand. Authenticated Moodle testing is still needed.
+
+## 0.5.7 compact lecture list
+The Mac lecture sidebar uses a play icon, actual available lecture name, course, date, and duration/live status instead of decorative video previews. The iPad and iPhone now share the Mac Moodle offline sync and progress functionality. Course downloads and marks remain local to each device.

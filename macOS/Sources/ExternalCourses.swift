@@ -66,12 +66,20 @@ private enum ExternalZIP {
         var count = 0
         var items: [String: Bool] = [:]
         var explicit = Set<String>()
+        var normalizedPaths: [String: String] = [:]
         for entry in archive {
             count += 1
             guard count <= 20_000 else { throw ExternalImportError.tooLarge }
             let parts = try components(entry.path)
             if parts.contains(where: { $0 == "__MACOSX" || $0 == ".DS_Store" || $0.hasPrefix("._") }) { continue }
             guard entry.type != .symlink else { throw ExternalImportError.unsafe }
+            // Reject case-insensitive collisions, including implicit parent directories.
+            for n in 1...parts.count {
+                let name = parts.prefix(n).joined(separator: "/")
+                let folded = name.folding(options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX"))
+                if let old = normalizedPaths[folded], old != name { throw ExternalImportError.unsafe }
+                normalizedPaths[folded] = name
+            }
             let path = parts.joined(separator: "/")
             let key = path.lowercased()
             guard explicit.insert(key).inserted else { throw ExternalImportError.unsafe }
@@ -93,7 +101,8 @@ private enum ExternalZIP {
                 guard entry.uncompressedSize <= limit - total else { throw ExternalImportError.tooLarge }
                 total += entry.uncompressedSize
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-                guard fm.createFile(atPath: target.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw ExternalImportError.unsafe }
+                guard !fm.fileExists(atPath: target.path),
+                      fm.createFile(atPath: target.path, contents: nil, attributes: [.posixPermissions: 0o600]) else { throw ExternalImportError.unsafe }
                 let handle = try FileHandle(forWritingTo: target)
                 defer { try? handle.close() }
                 var written: UInt64 = 0
@@ -145,11 +154,13 @@ private enum ExternalZIP {
         return course.base.isEmpty ? folder : folder.appendingPathComponent(course.base, isDirectory: true)
     }
     func file(_ item: ExternalMaterial, course: ExternalCourse) -> URL? {
-        guard !item.folder, let parts = try? ExternalZIP.components(item.path) else { return nil }
+        guard !item.folder, let parts = try? ExternalZIP.components(item.path),
+              course.base.isEmpty || ((try? ExternalZIP.components(course.base))?.count == 1) else { return nil }
         let folder = directory(course).standardizedFileURL
         let url = parts.reduce(folder) { $0.appendingPathComponent($1) }.standardizedFileURL
         guard url.path.hasPrefix(folder.path + "/"),
-              (try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]).isRegularFile) == true else { return nil }
+              let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              info.isRegularFile == true, info.isSymbolicLink != true else { return nil }
         return url
     }
     func importZIP(_ url: URL, category: UUID?) async -> UUID? {

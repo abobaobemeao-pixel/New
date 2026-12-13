@@ -17,7 +17,7 @@ import SwiftUI
     private var generation = 0
     private var loaded = false
     private var libraryKey: String { "library.\(account.map { String($0.id) } ?? "guest")" }
-    func start() async { guard !loaded else { return }; loaded = true; await refresh() }
+    func start() async { guard !loading else { return }; loaded = true; await refresh() }
     func refresh() async {
         generation += 1; let ticket = generation
         loading = true; error = nil

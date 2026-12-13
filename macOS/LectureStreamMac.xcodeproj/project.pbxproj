@@ -237,7 +237,8 @@
 				ALWAYS_SEARCH_USER_PATHS = "NO";
 				CLANG_ENABLE_MODULES = "YES";
 				CLANG_ENABLE_OBJC_ARC = "YES";
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				MACOSX_DEPLOYMENT_TARGET = "14.5";
+				ARCHS = arm64;
 				SDKROOT = "macosx";
 				SWIFT_VERSION = "5.0";
 				GCC_C_LANGUAGE_STANDARD = "gnu17";
@@ -255,7 +256,8 @@
 				ALWAYS_SEARCH_USER_PATHS = "NO";
 				CLANG_ENABLE_MODULES = "YES";
 				CLANG_ENABLE_OBJC_ARC = "YES";
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				MACOSX_DEPLOYMENT_TARGET = "14.5";
+				ARCHS = arm64;
 				SDKROOT = "macosx";
 				SWIFT_VERSION = "5.0";
 				GCC_C_LANGUAGE_STANDARD = "gnu17";
@@ -271,7 +273,8 @@
 			buildSettings = {
 				PRODUCT_NAME = "CampusStream";
 				PRODUCT_BUNDLE_IDENTIFIER = "de.lecturestream.mac";
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				MACOSX_DEPLOYMENT_TARGET = "14.5";
+				ARCHS = arm64;
 				SUPPORTED_PLATFORMS = "macosx";
 				GENERATE_INFOPLIST_FILE = "YES";
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
@@ -293,7 +296,8 @@
 			buildSettings = {
 				PRODUCT_NAME = "CampusStream";
 				PRODUCT_BUNDLE_IDENTIFIER = "de.lecturestream.mac";
-				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				MACOSX_DEPLOYMENT_TARGET = "14.5";
+				ARCHS = arm64;
 				SUPPORTED_PLATFORMS = "macosx";
 				GENERATE_INFOPLIST_FILE = "YES";
 				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";

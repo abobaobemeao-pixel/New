@@ -123,7 +123,11 @@ struct DesktopRoot: View {
                     .keyboardShortcut("r", modifiers: .command).disabled(store.loading)
             }
         }
-        .task { await store.start(); syncPlayback() }
+        .task {
+            await store.start()
+            if store.account == nil && CampusUniversityAccount.shared.remembered { store.showLogin = true }
+            syncPlayback()
+        }
         .onChange(of: destination) { _, _ in resetCourse(); search = "" }
         .onChange(of: store.player?.id) { _, _ in syncPlayback() }
         .onChange(of: downloads.scope) { _, _ in resetCourse(); syncPlayback() }
@@ -542,6 +546,7 @@ private struct MacCampusRoot: View {
                     VStack(spacing: 22) {
                         Text("CampusStream").font(.system(size: 38, weight: .bold))
                         Text("Choose a university service").font(.title3).foregroundStyle(.secondary)
+                        CampusUniversityAccountCard().frame(maxWidth: 560)
                         HStack(spacing: 20) {
                             service(.live, detail: "Live lectures, recordings, offline videos and native playback", color: .blue)
                             service(.moodle, detail: "Courses, folders, documents, PDF search and study materials", color: .orange)

@@ -109,8 +109,15 @@ private struct MoodlePageIndex: Decodable {
 struct MoodleFile: Identifiable {
     let url: URL
     let source: URL?
-    init(url: URL, source: URL? = nil) { self.url = url; self.source = source }
+    let studyID: String?
+    let isAnnotation: Bool
+    init(url: URL, source: URL? = nil, studyID: String? = nil, isAnnotation: Bool = false) {
+        self.url = url; self.source = source; self.studyID = studyID; self.isAnnotation = isAnnotation
+    }
     var id: URL { url }
+    var readerTitle: String {
+        url.lastPathComponent + (isAnnotation ? " · Annotated" : "")
+    }
 }
 
 @MainActor final class MoodleBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
@@ -1183,7 +1190,12 @@ struct MacMoodleWorkspace: View {
         .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
             Button("OK") { materialError = nil }
         } message: { Text(materialError ?? "") }
-        .sheet(isPresented: $showNoteLibrary) { CampusNotesPanel(file: notesContext).frame(minWidth: 680, minHeight: 540) }
+        .sheet(isPresented: $showNoteLibrary) {
+            CampusNotesPanel(file: notesContext, onViewPDF: { chosen in
+                model.preview = chosen
+                showNoteLibrary = false
+            }).frame(minWidth: 680, minHeight: 540)
+        }
         .confirmationDialog("Clear Moodle sign-in and all local Moodle downloads?", isPresented: $confirmReset) {
             Button("Clear Moodle session", role: .destructive) {
                 offline.clear(); offlineCourseID = nil; offlineMode = false
@@ -1519,7 +1531,7 @@ struct MacMoodleWorkspace: View {
             if let file = model.preview {
                 HStack {
                     Image(systemName: "doc.richtext").foregroundStyle(.secondary)
-                    Text(file.url.lastPathComponent).font(.headline).lineLimit(1).textSelection(.enabled)
+                    Text(file.readerTitle).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()
                     if file.url.pathExtension.lowercased() == "pdf" {
                         Button { notesContext = file; showNoteLibrary = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }

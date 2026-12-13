@@ -92,8 +92,15 @@ private struct MoodlePageIndex: Decodable {
 struct MoodleFile: Identifiable {
     let url: URL
     let source: URL?
-    init(url: URL, source: URL? = nil) { self.url = url; self.source = source }
+    let studyID: String?
+    let isAnnotation: Bool
+    init(url: URL, source: URL? = nil, studyID: String? = nil, isAnnotation: Bool = false) {
+        self.url = url; self.source = source; self.studyID = studyID; self.isAnnotation = isAnnotation
+    }
     var id: URL { url }
+    var readerTitle: String {
+        url.lastPathComponent + (isAnnotation ? " · Annotated" : "")
+    }
 }
 
 @MainActor final class MoodleBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
@@ -901,6 +908,7 @@ struct MoodleScreen: View {
     @State private var search = ""
     @State private var confirmReset = false
     @State private var showNoteLibrary = false
+    @State private var pendingStudyPDF: MoodleFile?
     @State private var showHidden = false
 
     private var filtered: [MoodleLink] {
@@ -991,7 +999,12 @@ struct MoodleScreen: View {
             .confirmationDialog("Clear Moodle sign-in and temporary files?", isPresented: $confirmReset) {
                 Button("Clear Moodle session", role: .destructive) { Task { await model.resetSession() } }
             }
-            .sheet(isPresented: $showNoteLibrary) { CampusNotesPanel(file: nil) }
+            .sheet(isPresented: $showNoteLibrary, onDismiss: {
+                if let pendingStudyPDF {
+                    model.preview = pendingStudyPDF
+                    self.pendingStudyPDF = nil
+                }
+            }) { CampusNotesPanel(file: nil, onViewPDF: { pendingStudyPDF = $0; showNoteLibrary = false }) }
             .fullScreenCover(item: $model.preview) { file in
                 MoodleFileSheet(file: file).interactiveDismissDisabled(true)
             }
@@ -1149,32 +1162,37 @@ private struct MoodleFileSheet: View {
     let file: MoodleFile
     @Environment(\.dismiss) private var dismiss
     @State private var showNotes = false
+    @State private var replacement: MoodleFile?
+    private var current: MoodleFile { replacement ?? file }
     var body: some View {
         NavigationStack {
             Group {
-                if file.url.pathExtension.lowercased() == "pdf" {
-                    MoodlePDFReader(url: file.url)
-                } else if QLPreviewController.canPreview(file.url as NSURL) {
-                    MoodleQuickLook(url: file.url)
+                if current.url.pathExtension.lowercased() == "pdf" {
+                    MoodlePDFReader(url: current.url).id(current.url)
+                } else if QLPreviewController.canPreview(current.url as NSURL) {
+                    MoodleQuickLook(url: current.url)
                 } else {
                     VStack(spacing: 16) {
                         Image(systemName: "doc.fill").font(.system(size: 54)).foregroundStyle(.secondary)
-                        Text(file.url.lastPathComponent).font(.headline).multilineTextAlignment(.center)
+                        Text(current.url.lastPathComponent).font(.headline).multilineTextAlignment(.center)
                         Text("Use Share to save this file to Files or open it in a compatible app.").font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
-                        ShareLink(item: file.url) { Label("Share file", systemImage: "square.and.arrow.up") }.buttonStyle(.borderedProminent)
+                        ShareLink(item: current.url) { Label("Share file", systemImage: "square.and.arrow.up") }.buttonStyle(.borderedProminent)
                     }.padding(24)
                 }
-            }.navigationTitle(file.url.lastPathComponent).navigationBarTitleDisplayMode(.inline)
+            }.navigationTitle(current.readerTitle).navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                     ToolbarItemGroup(placement: .primaryAction) {
-                        if file.url.pathExtension.lowercased() == "pdf" {
+                        if current.url.pathExtension.lowercased() == "pdf" {
                             Button { showNotes = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                         }
-                        ShareLink(item: file.url)
+                        ShareLink(item: current.url)
                     }
                 }
-                .sheet(isPresented: $showNotes) { CampusNotesPanel(file: file) }
+                .sheet(isPresented: $showNotes) { CampusNotesPanel(file: current, onViewPDF: { chosen in
+                        replacement = chosen
+                        showNotes = false
+                    }) }
         }
     }
 }

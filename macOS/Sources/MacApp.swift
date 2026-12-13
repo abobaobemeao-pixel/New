@@ -6,8 +6,8 @@ import AVFoundation
 @main struct LectureStreamMacApp: App {
     @StateObject private var store = Store()
     var body: some Scene {
-        Window("LectureStream", id: "main") {
-            DesktopRoot().environmentObject(store).environmentObject(store.downloads)
+        Window("CampusStream", id: "main") {
+            MacCampusRoot().environmentObject(store).environmentObject(store.downloads)
                 .frame(minWidth: 850, minHeight: 540)
                 .tint(Color(red: 0.13, green: 0.46, blue: 0.94))
         }.defaultSize(width: 1280, height: 800)
@@ -281,6 +281,7 @@ private struct DesktopPlayer: View {
     let video: Video
     @ObservedObject var playback: NativePlayback
     @State private var showDownload = false
+    @State private var showCustomSpeed = false
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -323,6 +324,8 @@ private struct DesktopPlayer: View {
                                     else { Text(speedLabel(speed)) }
                                 }
                             }
+                            Divider()
+                            Button("Custom speed…") { showCustomSpeed = true }
                         } label: { Label(speedLabel(playback.speed), systemImage: "speedometer") }
                         if playback.selected?.url.isFileURL == false {
                             Menu {
@@ -363,6 +366,19 @@ private struct DesktopPlayer: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
             }.frame(minHeight: 150, idealHeight: 210, maxHeight: 270)
         }.sheet(isPresented: $showDownload) { MacDownloadDialog(video: video).frame(width: 460, height: 330) }
+        .sheet(isPresented: $showCustomSpeed) {
+            VStack(spacing: 16) {
+                Text("Custom playback speed").font(.title2.bold())
+                Text(speedLabel(playback.speed)).font(.system(size: 38, weight: .semibold)).monospacedDigit()
+                HStack {
+                    Button { playback.changeSpeed(playback.speed - 0.05) } label: { Image(systemName: "minus.circle") }
+                    Slider(value: Binding(get: { Double(playback.speed) }, set: { playback.changeSpeed(Float($0)) }), in: 0.5...2, step: 0.05)
+                    Button { playback.changeSpeed(playback.speed + 0.05) } label: { Image(systemName: "plus.circle") }
+                }
+                Button("Reset to 1.00×") { playback.changeSpeed(1) }
+                Button("Done") { showCustomSpeed = false }.keyboardShortcut(.defaultAction)
+            }.padding(24).frame(width: 390)
+        }
     }
     private func speedLabel(_ value: Float) -> String { "\(value.formatted(.number.precision(.fractionLength(0...2))))×" }
 }
@@ -407,5 +423,88 @@ private struct MacDownloadDialog: View {
         do { choices = try await downloads.options(for: video, api: store.api) }
         catch is CancellationError { return }
         catch { self.error = "No authorized download is available, or TUM Live could not be reached. Sign in if needed and retry." }
+    }
+}
+
+
+private struct MacCampusRoot: View {
+    private enum Area: String, CaseIterable, Identifiable {
+        case home = "Campus", live = "TUM Live", moodle = "TUM Moodle"
+        var id: String { rawValue }
+        var icon: String {
+            switch self {
+            case .home: return "square.grid.2x2"
+            case .live: return "play.rectangle.fill"
+            case .moodle: return "books.vertical.fill"
+            }
+        }
+    }
+    @State private var area: Area = .home
+    @State private var openedLive = false
+    @State private var openedMoodle = false
+    @StateObject private var moodle = MoodleBrowserModel()
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("CampusStream", systemImage: "graduationcap.fill").font(.headline)
+                Spacer()
+                Picker("Service", selection: $area) {
+                    ForEach(Area.allCases) { item in
+                        Label(item.rawValue, systemImage: item.icon).tag(item)
+                    }
+                }.pickerStyle(.segmented).labelsHidden().frame(maxWidth: 380)
+                Spacer()
+                Text("TUM").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            }.padding(12).background(.regularMaterial)
+            Divider()
+            ZStack {
+                if openedLive {
+                    DesktopRoot()
+                        .opacity(area == .live ? 1 : 0)
+                        .allowsHitTesting(area == .live)
+                        .accessibilityHidden(area != .live)
+                }
+                if openedMoodle {
+                    MacMoodleWorkspace(model: moodle)
+                        .opacity(area == .moodle ? 1 : 0)
+                        .allowsHitTesting(area == .moodle)
+                        .accessibilityHidden(area != .moodle)
+                }
+                if area == .home {
+                    VStack(spacing: 22) {
+                        Text("CampusStream").font(.system(size: 38, weight: .bold))
+                        Text("Choose a university service").font(.title3).foregroundStyle(.secondary)
+                        HStack(spacing: 20) {
+                            service(.live, detail: "Live lectures, recordings, offline videos and native playback", color: .blue)
+                            service(.moodle, detail: "Courses, folders, documents, PDF search and study materials", color: .orange)
+                        }.frame(maxWidth: 820)
+                        Text("Independent student app · Official university sign-in").font(.caption).foregroundStyle(.secondary)
+                    }.padding(30).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                }
+            }
+        }
+        .onChange(of: area) { _, value in
+            if value == .live { openedLive = true }
+            if value == .moodle { openedMoodle = true }
+        }
+    }
+    private func service(_ service: Area, detail: String, color: Color) -> some View {
+        Button {
+            if service == .live { openedLive = true }
+            if service == .moodle { openedMoodle = true }
+            area = service
+        } label: {
+            VStack(alignment: .leading, spacing: 12) {
+                Image(systemName: service.icon).font(.system(size: 34, weight: .semibold))
+                    .foregroundStyle(.white).frame(width: 64, height: 64)
+                    .background(color.gradient, in: RoundedRectangle(cornerRadius: 14))
+                Text(service.rawValue).font(.title2.bold()).foregroundStyle(.primary)
+                Text(detail).font(.callout).foregroundStyle(.secondary)
+                HStack { Spacer(); Image(systemName: "arrow.right").foregroundStyle(color) }
+            }.padding(24).frame(maxWidth: .infinity, minHeight: 180, alignment: .leading)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 18))
+        }.buttonStyle(.plain)
     }
 }

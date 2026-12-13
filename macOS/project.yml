@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "0.4.4"
+    CURRENT_PROJECT_VERSION: "2"
 targets:
   LectureStreamMac:
     type: application
@@ -14,11 +14,11 @@ targets:
     sources: [Sources]
     settings:
       base:
-        PRODUCT_NAME: LectureStream
+        PRODUCT_NAME: CampusStream
         PRODUCT_BUNDLE_IDENTIFIER: de.lecturestream.mac
         MACOSX_DEPLOYMENT_TARGET: "14.0"
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: LectureStream
+        INFOPLIST_KEY_CFBundleDisplayName: CampusStream
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.education
         INFOPLIST_KEY_CFBundleIconFile: AppIcon
         ENABLE_HARDENED_RUNTIME: YES

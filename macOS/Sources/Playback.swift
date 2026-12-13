@@ -58,7 +58,10 @@ enum StreamQuality: String, CaseIterable, Identifiable {
     @Published var selected: PlaybackSource?
     @Published var loading = false
     @Published var error: String?
-    @Published var speed: Float = 1
+    @Published private(set) var speed: Float = {
+        let saved = UserDefaults.standard.integer(forKey: "player.speedTicks")
+        return (10...40).contains(saved) ? Float(saved) / 20 : 1
+    }()
     // AVKit draws its own timeline. These values must not invalidate the entire
     // SwiftUI hierarchy on each playback tick.
     private var elapsed: Double = 0
@@ -261,8 +264,11 @@ enum StreamQuality: String, CaseIterable, Identifiable {
         seek((now.isFinite && now >= 0 ? now : elapsed) + delta)
     }
     func changeSpeed(_ value: Float) {
-        speed = value
-        player.defaultRate = value
+        guard value.isFinite else { return }
+        let ticks = Int((min(2, max(0.5, value)) * 20).rounded())
+        speed = Float(ticks) / 20
+        UserDefaults.standard.set(ticks, forKey: "player.speedTicks")
+        player.defaultRate = speed
         if player.timeControlStatus != .paused && !resuming { player.play() }
     }
     func persist() {

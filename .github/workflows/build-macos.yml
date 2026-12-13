@@ -1,4 +1,4 @@
-name: Build LectureStream macOS
+name: Build CampusStream macOS
 on:
   push:
     branches: [main]
@@ -22,8 +22,8 @@ jobs:
       - name: Upload Mac installer
         uses: actions/upload-artifact@v4
         with:
-          name: LectureStream-macOS
+          name: CampusStream-macOS
           path: |
-            macOS/build/LectureStream-macOS.dmg
-            macOS/build/LectureStream-macOS.zip
+            macOS/build/CampusStream-macOS.dmg
+            macOS/build/CampusStream-macOS.zip
           if-no-files-found: error

@@ -187,6 +187,23 @@ struct MoodleFile: Identifiable {
         open(semesterDashboard ?? Self.home)
     }
     func dashboard() { homePage() }
+    var currentCourse: MoodleLink? {
+        guard let url = selectedCourseURL else { return nil }
+        return courseCatalog.first(where: { courseID($0.url) == courseID(url) }) ??
+            MoodleLink(title: courseTitle ?? "Course", url: url, section: "My courses")
+    }
+    func syncOffline(_ course: MoodleLink, library: MoodleOfflineLibrary, includeLarge: Bool) {
+        guard !resetting, !signingIn else { notice = "Finish your Moodle sign-in before synchronizing."; return }
+        let worker = MoodleFolderWorker(dataStore: dataStore, fresh: true)
+        library.begin(course: course, includeLarge: includeLarge, cookies: {
+            await self.dataStore.httpCookieStore.allCookies()
+        }, readPage: { url in
+            await worker.read(url)
+        }, cancelPage: { worker.cancel() })
+    }
+    func openOfflineFile(_ url: URL) {
+        preview = MoodleFile(url: url)
+    }
     // Strict local filtering is independent of the site's asynchronous select widgets.
     // Unknown-term courses are visible only in All semesters.
     var semesterCourses: [MoodleLink] {
@@ -886,6 +903,12 @@ struct MacMoodleWorkspace: View {
     @State private var search = ""
     @State private var showHidden = false
     @State private var confirmReset = false
+    @StateObject private var offline = MoodleOfflineLibrary()
+    @State private var offlineMode = false
+    @State private var offlineCourseID: String?
+    @State private var syncChoice: MoodleLink?
+    @State private var includeLarge = false
+    @State private var removeCourse: OfflineMoodleCourse?
     @FocusState private var searchFocused: Bool
 
     private var filtered: [MoodleLink] {
@@ -914,11 +937,20 @@ struct MacMoodleWorkspace: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                Button { search = ""; model.homePage(); showHidden = false } label: { Label("My courses", systemImage: "books.vertical") }
-                if model.courseTitle != nil || !model.nativeMode {
+                Button { search = ""; offlineMode = false; offlineCourseID = nil; model.homePage(); showHidden = false } label: { Label("My courses", systemImage: "books.vertical") }
+                Button {
+                    search = ""; offlineMode.toggle(); offlineCourseID = nil
+                    if offlineMode { model.preview = nil }
+                } label: { Label("Offline courses", systemImage: "arrow.down.circle") }
+                if !offlineMode, let course = model.currentCourse {
+                    Button { configureSync(course) } label: {
+                        Label(offline.course(for: course.url) == nil ? "Download course" : "Sync course", systemImage: "arrow.triangle.2.circlepath")
+                    }.disabled(offline.busy || !offline.online)
+                }
+                if !offlineMode && (model.courseTitle != nil || !model.nativeMode) {
                     Button { search = ""; if model.nativeMode { model.back() } else { model.showList() } } label: { Label("Back", systemImage: "chevron.left") }
                 }
-                if model.courseTitle == nil && model.nativeMode {
+                if !offlineMode && model.courseTitle == nil && model.nativeMode {
                     Menu {
                         Button("All semesters") { model.selectSemester(nil) }
                         ForEach(model.semesterChoices, id: \.self) { semester in
@@ -937,7 +969,11 @@ struct MacMoodleWorkspace: View {
                 }
                 Spacer()
                 if model.loading || model.visibilityBusy || model.downloading { ProgressView().controlSize(.small) }
-                Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                Button {
+                    if offlineMode, let saved = offline.selected(offlineCourseID) { startSync(saved) }
+                    else if !offlineMode { model.refresh() }
+                } label: { Image(systemName: "arrow.clockwise") }
+                    .disabled(offlineMode && (offlineCourseID == nil || offline.busy || !offline.online))
                     .keyboardShortcut("r", modifiers: .command).help("Refresh Moodle")
                 Menu {
                     Button("Official Moodle page") { model.showPage() }
@@ -951,17 +987,20 @@ struct MacMoodleWorkspace: View {
             Divider()
             ZStack {
                 MoodleWebSurface(model: model)
-                    .opacity(model.nativeMode ? 0 : 1)
-                    .allowsHitTesting(!model.nativeMode)
-                    .accessibilityHidden(model.nativeMode)
-                if model.nativeMode {
+                    .opacity(model.nativeMode || offlineMode ? 0 : 1)
+                    .allowsHitTesting(!model.nativeMode && !offlineMode)
+                    .accessibilityHidden(model.nativeMode || offlineMode)
+                if model.nativeMode || offlineMode {
                     HSplitView {
-                        browser.frame(minWidth: 310, idealWidth: 430)
+                        Group {
+                            if offlineMode { offlineBrowser }
+                            else { browser }
+                        }.frame(minWidth: 310, idealWidth: 430)
                         reader.frame(minWidth: 420)
                     }.background(Color(nsColor: .windowBackgroundColor))
                 }
             }
-            if !model.nativeMode {
+            if !model.nativeMode && !offlineMode {
                 HStack {
                     Label(model.host, systemImage: "lock.fill").foregroundStyle(.secondary)
                     Spacer()
@@ -971,14 +1010,141 @@ struct MacMoodleWorkspace: View {
         }
         .task { model.start() }
         .onChange(of: search) { _, value in
-            if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.searchCourse() }
+            if !offlineMode && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.searchCourse() }
         }
         .onChange(of: model.indexReady) { _, ready in
-            if ready && !search.isEmpty { model.searchCourse() }
+            if ready && !offlineMode && !search.isEmpty { model.searchCourse() }
         }
-        .confirmationDialog("Clear Moodle sign-in and temporary files?", isPresented: $confirmReset) {
-            Button("Clear Moodle session", role: .destructive) { Task { await model.resetSession() } }
+        .confirmationDialog("Clear Moodle sign-in and all local Moodle downloads?", isPresented: $confirmReset) {
+            Button("Clear Moodle session", role: .destructive) {
+                offline.clear(); offlineCourseID = nil; offlineMode = false
+                Task { await model.resetSession() }
+            }
         }
+        .sheet(item: $syncChoice) { course in
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Synchronize course").font(.title2.bold())
+                Text(course.title).foregroundStyle(.secondary)
+                Toggle("Include files larger than 20 MB", isOn: $includeLarge)
+                Text("When disabled, large files stay listed as online-only placeholders. Files already downloaded are retained. Moodle activities that are not downloadable files also remain online-only.")
+                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Spacer()
+                    Button("Cancel") { syncChoice = nil }
+                    Button("Synchronize") {
+                        let large = includeLarge
+                        syncChoice = nil
+                        model.syncOffline(course, library: offline, includeLarge: large)
+                        offlineMode = true
+                        offlineCourseID = offline.id(for: course.url)
+                        search = ""
+                    }.buttonStyle(.borderedProminent).disabled(offline.busy || !offline.online)
+                }
+            }.padding(24).frame(width: 470)
+        }
+        .confirmationDialog("Remove this downloaded course and its local files?", isPresented: Binding(get: { removeCourse != nil }, set: { if !$0 { removeCourse = nil } })) {
+            Button("Remove offline course", role: .destructive) {
+                if let removeCourse {
+                    model.preview = nil
+                    offline.remove(removeCourse)
+                    if offlineCourseID == removeCourse.id { offlineCourseID = nil }
+                }
+                removeCourse = nil
+            }
+        }
+    }
+    private func configureSync(_ course: MoodleLink) {
+        includeLarge = offline.course(for: course.url)?.includeLarge ?? false
+        syncChoice = course
+    }
+    private func startSync(_ saved: OfflineMoodleCourse) {
+        model.syncOffline(MoodleLink(title: saved.title, url: saved.url, section: "My courses"),
+                          library: offline, includeLarge: saved.includeLarge)
+    }
+    private var offlineBrowser: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    if offlineCourseID != nil {
+                        Button { offlineCourseID = nil; search = "" } label: { Image(systemName: "chevron.left") }
+                    }
+                    Text(offline.selected(offlineCourseID)?.title ?? "Offline courses").font(.title2.bold())
+                    Spacer()
+                    Image(systemName: offline.online ? "wifi" : "wifi.slash").foregroundStyle(offline.online ? Color.secondary : Color.orange)
+                }
+                if let saved = offline.selected(offlineCourseID) {
+                    Text("Version \(saved.version) · \(saved.entries.filter { $0.viewed }.count)/\(saved.entries.count) viewed")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if let checked = saved.lastChecked { Text("Last checked: \(checked.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary) }
+                    HStack {
+                        Button("Check for updates") { startSync(saved) }.disabled(offline.busy || !offline.online)
+                        Button("Sync settings") {
+                            configureSync(MoodleLink(title: saved.title, url: saved.url, section: "My courses"))
+                        }.disabled(offline.busy || !offline.online)
+                    }
+                }
+                HStack {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search offline materials", text: $search).textFieldStyle(.plain)
+                }.padding(9).background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                if offline.busy {
+                    ProgressView(value: offline.progress)
+                    Text(offline.status).font(.caption).foregroundStyle(.secondary)
+                    Button("Cancel sync", role: .destructive) { offline.cancel() }
+                } else if !offline.status.isEmpty {
+                    Text(offline.status).font(.caption).foregroundStyle(.secondary)
+                }
+            }.padding(16)
+            Divider()
+            if let saved = offline.selected(offlineCourseID) {
+                List {
+                    let tokens = MoodleSearch.words(search)
+                    ForEach(saved.entries.filter { item in tokens.allSatisfy { MoodleSearch.normalized(item.title + " " + item.section).contains($0) } }) { item in
+                        HStack(spacing: 10) {
+                            Button {
+                                if let local = offline.localURL(item, course: saved) {
+                                    model.openOfflineFile(local)
+                                } else if offline.online {
+                                    offlineMode = false; model.open(item.url)
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.title).foregroundStyle(.primary)
+                                    Text(item.section).font(.caption).foregroundStyle(.secondary)
+                                    HStack {
+                                        Image(systemName: item.filename == nil ? "icloud" : "arrow.down.circle.fill")
+                                            .foregroundStyle(item.filename == nil ? Color.secondary : Color.green)
+                                        Text(item.filename == nil ? (item.large ? "Large file · online only" : "Online only") : "Downloaded")
+                                        if let bytes = item.bytes { Text(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) }
+                                    }.font(.caption).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }.buttonStyle(.plain).disabled(offline.localURL(item, course: saved) == nil && !offline.online)
+                            Button { offline.toggleViewed(item, in: saved) } label: {
+                                Image(systemName: item.viewed ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3).foregroundStyle(item.viewed ? Color.green : Color.secondary)
+                            }.buttonStyle(.borderless).help(item.viewed ? "Mark as not viewed" : "Mark as viewed")
+                        }.padding(.vertical, 5)
+                    }
+                }.listStyle(.inset)
+            } else if offline.courses.isEmpty {
+                ContentUnavailableView("No downloaded courses", systemImage: "arrow.down.circle",
+                    description: Text("Open a Moodle course and choose Download course."))
+            } else {
+                List {
+                    ForEach(offline.courses.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }) { saved in
+                        HStack {
+                            Button { offlineCourseID = saved.id; search = "" } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(saved.title).font(.headline)
+                                    Text("Version \(saved.version) · \(saved.entries.filter { $0.filename != nil }.count) downloaded").font(.caption).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading)
+                            }.buttonStyle(.plain)
+                            Button { removeCourse = saved } label: { Image(systemName: "trash") }.buttonStyle(.borderless).disabled(offline.busy)
+                        }.padding(.vertical, 5)
+                    }
+                }.listStyle(.inset)
+            }
+        }.frame(maxHeight: .infinity)
     }
 
     private var browser: some View {
@@ -1051,6 +1217,10 @@ struct MacMoodleWorkspace: View {
                                     }
                                 }
                                 .contextMenu {
+                                    if item.isCourse {
+                                        Button(offline.course(for: item.url) == nil ? "Download course" : "Synchronize course") { configureSync(item) }
+                                            .disabled(offline.busy || !offline.online)
+                                    }
                                     if item.isCourse, let hidden = item.hidden, item.visibilityAction != nil {
                                         Button(hidden ? "Show course" : "Hide course") { model.setHidden(item, hidden: !hidden) }
                                             .disabled(model.visibilityBusy || model.loading)
@@ -1100,10 +1270,12 @@ struct MacMoodleWorkspace: View {
 // It never replaces the visible course page or opens files, submits forms or signs in.
 @MainActor private final class MoodleFolderWorker: NSObject, WKNavigationDelegate {
     private let web: WKWebView
+    private let fresh: Bool
     private var pending: CheckedContinuation<Bool, Never>?
     private var timeout: Task<Void, Never>?
     private var expected: WKNavigation?
-    init(dataStore: WKWebsiteDataStore) {
+    init(dataStore: WKWebsiteDataStore, fresh: Bool = false) {
+        self.fresh = fresh
         let config = WKWebViewConfiguration()
         config.websiteDataStore = dataStore
         config.mediaTypesRequiringUserActionForPlayback = .all
@@ -1115,7 +1287,7 @@ struct MacMoodleWorkspace: View {
         guard let url, url.scheme == "https", url.user == nil, url.password == nil,
               url.port == nil || url.port == 443,
               ["moodle.tum.de", "www.moodle.tum.de"].contains(url.host?.lowercased() ?? "") else { return false }
-        let allowedPaths = ["/mod/folder/view.php", "/course/section.php"]
+        let allowedPaths = fresh ? ["/course/view.php", "/mod/folder/view.php", "/course/section.php", "/mod/resource/view.php"] : ["/mod/folder/view.php", "/course/section.php"]
         guard allowedPaths.contains(url.path),
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               items.contains(where: { $0.name == "id" && Int($0.value ?? "") != nil }),
@@ -1126,13 +1298,18 @@ struct MacMoodleWorkspace: View {
         guard allowed(url), !Task.isCancelled else { return nil }
         let loaded = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             pending = continuation
-            expected = web.load(URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15))
+            expected = web.load(URLRequest(url: url, cachePolicy: fresh ? .reloadIgnoringLocalCacheData : .returnCacheDataElseLoad, timeoutInterval: 20))
             timeout = Task { [weak self] in
                 do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
                 self?.cancel()
             }
         }
         guard loaded, !Task.isCancelled, allowed(web.url) else { return nil }
+        if fresh {
+            // Avoid treating a sign-in or permission error page as an empty course.
+            let valid = try? await web.evaluateJavaScript("!document.querySelector('form#login, input[type=password], .errorbox, [data-rel=fatalerror]') && !!document.querySelector('#region-main, main')") as? Bool
+            guard valid == true else { return nil }
+        }
         // Moodle folder trees can be created shortly after navigation completes.
         for delay: UInt64 in [0, 350_000_000] {
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }

@@ -33,6 +33,7 @@ struct DesktopRoot: View {
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var downloads: DownloadStore
     @StateObject private var playback = NativePlayback()
+    var active = true
     @State private var destination: Destination? = .home
     @State private var search = ""
     @State private var course: Course?
@@ -90,7 +91,7 @@ struct DesktopRoot: View {
             HSplitView {
                 browser.frame(minWidth: 270, idealWidth: 380)
                 if let video = store.player {
-                    DesktopPlayer(video: video, playback: playback).frame(minWidth: 440)
+                    DesktopPlayer(video: video, playback: playback, active: active).frame(minWidth: 440)
                 } else {
                     VStack(spacing: 14) {
                         Image(systemName: "play.rectangle").font(.system(size: 62, weight: .light)).foregroundStyle(.secondary)
@@ -280,6 +281,7 @@ private struct DesktopPlayer: View {
     @EnvironmentObject private var downloads: DownloadStore
     let video: Video
     @ObservedObject var playback: NativePlayback
+    var active = true
     @State private var showDownload = false
     @State private var showCustomSpeed = false
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
@@ -293,6 +295,18 @@ private struct DesktopPlayer: View {
             ZStack {
                 Color.black
                 MacVideoSurface(player: playback.player)
+                if !playback.isLive && playback.selected != nil && playback.error == nil {
+                    VStack {
+                        HStack {
+                            Button { playback.skip(-10) } label: { Image(systemName: "gobackward.10").font(.title2) }
+                                .help("Back 10 seconds (←)").keyboardShortcut(.leftArrow, modifiers: [])
+                            Button { playback.skip(10) } label: { Image(systemName: "goforward.10").font(.title2) }
+                                .help("Forward 10 seconds (→)").keyboardShortcut(.rightArrow, modifiers: [])
+                            Spacer()
+                        }
+                        Spacer()
+                    }.buttonStyle(.bordered).environment(\.colorScheme, .dark).padding(10).disabled(!active)
+                }
                 if playback.loading || playback.buffering {
                     ProgressView(playback.loading ? "Loading lecture…" : "Buffering…").padding(14)
                         .background(.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
@@ -460,7 +474,7 @@ private struct MacCampusRoot: View {
             Divider()
             ZStack {
                 if openedLive {
-                    DesktopRoot()
+                    DesktopRoot(active: area == .live)
                         .opacity(area == .live ? 1 : 0)
                         .allowsHitTesting(area == .live)
                         .accessibilityHidden(area != .live)

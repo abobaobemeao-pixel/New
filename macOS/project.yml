@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.4"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.4.5"
+    CURRENT_PROJECT_VERSION: "3"
 targets:
   LectureStreamMac:
     type: application

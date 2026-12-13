@@ -1,0 +1,324 @@
+import SwiftUI
+import Foundation
+import WebKit
+import Network
+import CryptoKit
+
+struct OfflineMoodleEntry: Codable, Identifiable {
+    let url: URL
+    var title: String
+    var section: String
+    var filename: String?
+    var bytes: Int64?
+    var etag: String?
+    var modified: String?
+    var digest: String?
+    var viewed = false
+    var large = false
+    var id: String { url.absoluteString }
+}
+struct OfflineMoodleCourse: Codable, Identifiable {
+    let id: String
+    let url: URL
+    var title: String
+    var includeLarge: Bool
+    var version = 0
+    var lastChecked: Date?
+    var entries: [OfflineMoodleEntry] = []
+}
+private enum OfflineSyncError: Error { case invalid, unavailable, large, webPage }
+private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let limit: Int64?
+    private let lock = NSLock()
+    private var exceeded = false
+    private var length: Int64?
+    init(limit: Int64?) { self.limit = limit }
+    var sizeExceeded: Bool { lock.lock(); defer { lock.unlock() }; return exceeded }
+    var knownLength: Int64? { lock.lock(); defer { lock.unlock() }; return length }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        lock.lock()
+        if totalBytesExpectedToWrite > 0 { length = totalBytesExpectedToWrite }
+        let stop = limit.map { totalBytesWritten > $0 || totalBytesExpectedToWrite > $0 } ?? false
+        if stop { exceeded = true }
+        lock.unlock()
+        if stop { downloadTask.cancel() }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let url = request.url, Self.fileURL(url), request.httpMethod == "GET" else { completionHandler(nil); return }
+        var safe = request
+        if response.url?.host != url.host {
+            safe.setValue(nil, forHTTPHeaderField: "Cookie")
+            safe.setValue(nil, forHTTPHeaderField: "Authorization")
+            safe.setValue(nil, forHTTPHeaderField: "If-None-Match")
+            safe.setValue(nil, forHTTPHeaderField: "If-Modified-Since")
+        }
+        completionHandler(safe)
+    }
+    static func fileURL(_ url: URL) -> Bool {
+        guard url.scheme == "https", url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+              ["moodle.tum.de", "www.moodle.tum.de"].contains(url.host?.lowercased() ?? "") else { return false }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        guard !query.contains(where: { ["sesskey", "action", "edit", "delete"].contains($0.name.lowercased()) }) else { return false }
+        return url.path.hasPrefix("/pluginfile.php/") || url.path == "/mod/resource/view.php"
+    }
+}
+
+@MainActor final class MoodleOfflineLibrary: ObservableObject {
+    @Published private(set) var courses: [OfflineMoodleCourse] = []
+    @Published private(set) var online = true
+    @Published private(set) var busy = false
+    @Published private(set) var progress = 0.0
+    @Published private(set) var status = ""
+    private let monitor = NWPathMonitor()
+    private var task: Task<Void, Never>?
+    private var cancelPage: (() -> Void)?
+    private var ticket = UUID()
+    private let limit: Int64 = 20_000_000
+    private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CampusStream/MoodleOffline", isDirectory: true)
+    private var manifest: URL { root.appendingPathComponent("manifest.json") }
+    init() {
+        if let data = try? Data(contentsOf: manifest),
+           let saved = try? JSONDecoder().decode([OfflineMoodleCourse].self, from: data) { courses = saved }
+        monitor.pathUpdateHandler = { [weak self] path in
+            let connected = path.status == .satisfied
+            Task { @MainActor in self?.online = connected }
+        }
+        monitor.start(queue: DispatchQueue(label: "CampusStream.MoodleNetwork"))
+    }
+    deinit { monitor.cancel() }
+    func id(for url: URL) -> String {
+        if let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+           let value = Int(raw), value > 0 { return String(value) }
+        return "invalid"
+    }
+    func course(for url: URL) -> OfflineMoodleCourse? { selected(id(for: url)) }
+    func selected(_ id: String?) -> OfflineMoodleCourse? { courses.first { $0.id == id } }
+    private func folder(_ course: OfflineMoodleCourse) -> URL { root.appendingPathComponent(course.id, isDirectory: true) }
+    func localURL(_ item: OfflineMoodleEntry, course: OfflineMoodleCourse) -> URL? {
+        guard let name = item.filename, !name.contains(".."), !name.hasPrefix("/") else { return nil }
+        let url = folder(course).appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+    private func save() throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let data = try JSONEncoder().encode(courses)
+        try data.write(to: manifest, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifest.path)
+    }
+    private func commit(_ course: OfflineMoodleCourse) throws {
+        let previous = courses
+        if let i = courses.firstIndex(where: { $0.id == course.id }) { courses[i] = course }
+        else { courses.append(course) }
+        do { try save() } catch { courses = previous; throw error }
+    }
+    func toggleViewed(_ item: OfflineMoodleEntry, in course: OfflineMoodleCourse) {
+        guard var current = selected(course.id), let i = current.entries.firstIndex(where: { $0.id == item.id }) else { return }
+        current.entries[i].viewed.toggle()
+        do { try commit(current) } catch { status = "Could not save reading progress." }
+    }
+    func remove(_ course: OfflineMoodleCourse) {
+        guard !busy else { return }
+        let previous = courses
+        courses.removeAll { $0.id == course.id }
+        do { try save(); try? FileManager.default.removeItem(at: folder(course)) }
+        catch { courses = previous; status = "Could not remove offline course." }
+    }
+    func clear() {
+        cancel()
+        courses = []
+        try? FileManager.default.removeItem(at: root)
+        status = ""
+    }
+    func cancel() {
+        ticket = UUID()
+        task?.cancel(); task = nil
+        cancelPage?(); cancelPage = nil
+        busy = false
+        status = "Synchronization cancelled. Existing downloads retained."
+    }
+
+    func begin(course: MoodleLink, includeLarge: Bool, cookies: @escaping () async -> [HTTPCookie],
+               readPage: @escaping (URL) async -> [MoodleLink]?, cancelPage: @escaping () -> Void) {
+        guard !busy, online, course.isCourse, id(for: course.url) != "invalid" else { return }
+        busy = true; progress = 0; status = "Reading current Moodle course…"
+        let currentTicket = UUID(); ticket = currentTicket
+        self.cancelPage = cancelPage
+        task = Task { [weak self] in
+            guard let self else { return }
+            await self.sync(course: course, includeLarge: includeLarge, cookies: cookies, readPage: readPage, ticket: currentTicket)
+        }
+    }
+    private func valid(_ t: UUID) throws {
+        guard t == ticket, !Task.isCancelled else { throw CancellationError() }
+    }
+    private func folderLink(_ link: MoodleLink) -> Bool {
+        ["/mod/folder/view.php", "/course/section.php"].contains(link.url.path)
+    }
+    private func sync(course: MoodleLink, includeLarge: Bool, cookies: () async -> [HTTPCookie],
+                      readPage: (URL) async -> [MoodleLink]?, ticket t: UUID) async {
+        defer { if ticket == t { busy = false; task = nil; cancelPage = nil } }
+        var saved = self.course(for: course.url) ?? OfflineMoodleCourse(id: id(for: course.url), url: course.url, title: course.title, includeLarge: includeLarge)
+        saved.includeLarge = includeLarge
+        var changed = 0, failed = 0, skipped = 0
+        do {
+            guard let roots = await readPage(course.url) else { throw OfflineSyncError.unavailable }
+            try valid(t)
+            var queue = roots
+            var seen = Set<URL>()
+            var material: [MoodleLink] = []
+            var traversed = 0
+            // Discover a fresh course tree, independent of the browsing cache.
+            while !queue.isEmpty && seen.count < 5000 && traversed < 120 {
+                try valid(t)
+                let link = queue.removeFirst()
+                guard seen.insert(link.url).inserted else { continue }
+                if folderLink(link) {
+                    traversed += 1
+                    status = "Reading course folders (\(traversed))…"
+                    if let children = await readPage(link.url) {
+                        for child in children {
+                            queue.append(MoodleLink(title: child.title, url: child.url,
+                                section: link.section + " / " + link.title))
+                        }
+                    } else { failed += 1 }
+                    try valid(t)
+                } else if !link.isCourse { material.append(link) }
+            }
+            if !queue.isEmpty { failed += 1 }
+            try valid(t)
+            let config = URLSessionConfiguration.ephemeral
+            config.urlCache = nil
+            config.requestCachePolicy = .reloadIgnoringLocalCacheData
+            config.timeoutIntervalForRequest = 45
+            config.timeoutIntervalForResource = 3600
+            for cookie in await cookies() {
+                let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                if domain == "moodle.tum.de" || domain == "www.moodle.tum.de" || domain == "tum.de" {
+                    config.httpCookieStorage?.setCookie(cookie)
+                }
+            }
+            try valid(t)
+            let session = URLSession(configuration: config)
+            defer { session.invalidateAndCancel() }
+            var completed = 0
+            var processed = Set<URL>()
+            var i = 0
+            while i < material.count && i < 5000 {
+                try valid(t)
+                let link = material[i]; i += 1
+                guard processed.insert(link.url).inserted else { continue }
+                // Read the latest manifest to preserve checkmarks changed during sync.
+                if let latest = selected(saved.id) { saved.entries = latest.entries }
+                let old = saved.entries.first { $0.url == link.url }
+                var item = old ?? OfflineMoodleEntry(url: link.url, title: link.title, section: link.section)
+                item.title = link.title; item.section = link.section
+                status = "Checking \(link.title)"
+                var newFile: URL?
+                var oldFileToRemove: URL?
+                var changedThis = old == nil || old?.title != item.title || old?.section != item.section
+                if MoodleTransferDelegate.fileURL(link.url) {
+                    let delegate = MoodleTransferDelegate(limit: includeLarge ? nil : limit)
+                    do {
+                        var request = URLRequest(url: link.url, cachePolicy: .reloadIgnoringLocalCacheData)
+                        if let old, localURL(old, course: saved) != nil {
+                            if let tag = old.etag { request.setValue(tag, forHTTPHeaderField: "If-None-Match") }
+                            if let date = old.modified { request.setValue(date, forHTTPHeaderField: "If-Modified-Since") }
+                        }
+                        let (temporary, raw) = try await session.download(for: request, delegate: delegate)
+                        defer { try? FileManager.default.removeItem(at: temporary) }
+                        try valid(t)
+                        guard let response = raw as? HTTPURLResponse, let final = response.url,
+                              MoodleTransferDelegate.fileURL(final) else { throw OfflineSyncError.unavailable }
+                        if response.statusCode == 304, let old, localURL(old, course: saved) != nil {
+                            // Existing bytes are current.
+                        } else {
+                            guard response.statusCode == 200 else { throw OfflineSyncError.unavailable }
+                            let mime = (response.mimeType ?? "").lowercased()
+                            if mime == "text/html" || mime == "application/xhtml+xml" {
+                                if link.url.path == "/mod/resource/view.php", let children = await readPage(link.url) {
+                                    for child in children where MoodleTransferDelegate.fileURL(child.url) && child.url != link.url {
+                                        material.append(MoodleLink(title: child.title, url: child.url, section: link.section))
+                                    }
+                                    try valid(t)
+                                }
+                                throw OfflineSyncError.webPage
+                            }
+                            let attributes = try FileManager.default.attributesOfItem(atPath: temporary.path)
+                            let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+                            guard bytes > 0 else { throw OfflineSyncError.invalid }
+                            if !includeLarge && bytes > limit { item.bytes = bytes; throw OfflineSyncError.large }
+                            // Fingerprint in a detached task so large files do not stall the UI.
+                            let hash = try await Task.detached(priority: .utility) { try Self.hash(temporary) }.value
+                            try valid(t)
+                            if item.digest != hash || localURL(item, course: saved) == nil {
+                                let name = URL(fileURLWithPath: response.suggestedFilename ?? final.lastPathComponent).lastPathComponent
+                                let safeName = name.isEmpty || name == "." || name == ".." ? "document" : name
+                                let relative = UUID().uuidString + "/" + safeName
+                                let destination = folder(saved).appendingPathComponent(relative)
+                                try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                                try FileManager.default.moveItem(at: temporary, to: destination)
+                                newFile = destination
+                                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+                                if let old { oldFileToRemove = localURL(old, course: saved) }
+                                item.filename = relative
+                                if item.digest != hash { item.viewed = false; changedThis = true }
+                                item.digest = hash
+                            }
+                            item.bytes = bytes
+                            item.large = bytes > limit
+                            item.etag = response.value(forHTTPHeaderField: "ETag")
+                            item.modified = response.value(forHTTPHeaderField: "Last-Modified")
+                        }
+                    } catch {
+                        try valid(t)
+                        if delegate.sizeExceeded || (error as? OfflineSyncError) == .large {
+                            skipped += 1; item.large = true
+                            if item.filename == nil { item.bytes = delegate.knownLength ?? item.bytes }
+                        } else if (error as? OfflineSyncError) == .webPage {
+                            // HTML activities and resource wrappers remain online-only.
+                        } else {
+                            failed += 1
+                            if let newFile { try? FileManager.default.removeItem(at: newFile); item = old ?? OfflineMoodleEntry(url: link.url, title: link.title, section: link.section) }
+                            newFile = nil; oldFileToRemove = nil
+                        }
+                    }
+                }
+                try valid(t)
+                if let latest = selected(saved.id)?.entries.first(where: { $0.id == item.id }), latest.digest == item.digest {
+                    item.viewed = latest.viewed
+                }
+                saved.entries.removeAll { $0.id == item.id }; saved.entries.append(item)
+                if changedThis { changed += 1 }
+                saved.entries.sort { a,b in a.section == b.section ? a.title.localizedStandardCompare(b.title) == .orderedAscending : a.section < b.section }
+                do { try commit(saved) } catch {
+                    if let newFile { try? FileManager.default.removeItem(at: newFile) }
+                    throw error
+                }
+                if let oldFileToRemove { try? FileManager.default.removeItem(at: oldFileToRemove) }
+                completed += 1
+                progress = min(0.99, Double(completed) / Double(max(1, material.count)))
+                await Task.yield()
+            }
+            try valid(t)
+            if let latest = selected(saved.id) { saved.entries = latest.entries }
+            if changed > 0 || saved.version == 0 { saved.version += 1 }
+            saved.lastChecked = Date()
+            try commit(saved)
+            progress = 1
+            status = "\(changed) new/changed · \(skipped) large skipped" + (failed > 0 ? " · \(failed) items or folders could not be checked. Existing copies retained." : " · Up to date.")
+        } catch is CancellationError {
+            return
+        } catch {
+            if ticket == t { status = "Sync incomplete. Check your connection, Moodle sign-in and disk space. Existing copies retained." }
+        }
+    }
+    nonisolated private static func hash(_ url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hash = SHA256()
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty { hash.update(data: chunk) }
+        return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}

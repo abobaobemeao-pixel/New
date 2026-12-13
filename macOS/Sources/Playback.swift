@@ -74,6 +74,8 @@ enum StreamQuality: String, CaseIterable, Identifiable {
     private var pendingSeek: Double?
     private var savedSecond: Int = -1
     private var generation = 0
+    private var skipTarget: Double?
+    private var skipDate = Date.distantPast
     private var sessionKey: String?
     private var loadTask: Task<Void, Never>?
     private var monitorTask: Task<Void, Never>?
@@ -260,8 +262,16 @@ enum StreamQuality: String, CaseIterable, Identifiable {
         player.seek(to: CMTime(seconds: target, preferredTimescale: 600))
     }
     func skip(_ delta: Double) {
+        guard !isLive, player.currentItem?.status == .readyToPlay else { return }
         let now = player.currentTime().seconds
-        seek((now.isFinite && now >= 0 ? now : elapsed) + delta)
+        let base = Date().timeIntervalSince(skipDate) < 0.55 ? (skipTarget ?? now) : now
+        let target = min(max(0, (base.isFinite ? base : elapsed) + delta), duration > 0 ? duration : .greatestFiniteMagnitude)
+        skipTarget = target
+        skipDate = Date()
+        player.currentItem?.cancelPendingSeeks()
+        player.seek(to: CMTime(seconds: target, preferredTimescale: 600),
+                    toleranceBefore: CMTime(seconds: 0.25, preferredTimescale: 600),
+                    toleranceAfter: CMTime(seconds: 0.25, preferredTimescale: 600))
     }
     func changeSpeed(_ value: Float) {
         guard value.isFinite else { return }

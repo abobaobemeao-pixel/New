@@ -1,7 +1,7 @@
 name: Build CampusStream macOS
 on:
   push:
-    branches: [main]
+    branches: [campusstream-apple]
     paths:
       - 'macOS/**'
       - '.github/workflows/build-macos.yml'
@@ -12,7 +12,7 @@ permissions:
 jobs:
   mac:
     runs-on: macos-15-intel
-    timeout-minutes: 25
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version

@@ -18,3 +18,6 @@ A separate native macOS 14+ desktop app lives in [macOS/](macOS/README.md). Its 
 
 ## iOS background playback (0.3.3)
 The iOS target declares UIBackgroundModes audio and the IPA build checks the resulting Info.plist. AVPlayer uses continuesIfPossible background playback policy and the existing playback audio session. AVKit allows manual and automatic picture in picture where supported and manages system Now Playing from the lecture title and course metadata. The retained playback session continues across background transitions; explicitly closing the lecture stops it. To test on iPhone, play a lecture, leave the app, use the native PiP button, return to the lecture, lock the screen, and check audio plus system media controls. Device settings, interruptions and supported streams may affect playback. Force quitting the app stops playback. Mac source is unchanged.
+
+## iOS custom playback speed (0.3.4)
+The speed menu includes a Custom speed sheet with a slider and +/- buttons for 0.50×–2.00× in 0.05× increments. The chosen value applies immediately without rebuilding the player item and is saved locally for future lectures. Native system controls can independently change the current playback rate. Actual playback at nonstandard speeds depends on the stream and needs device testing. macOS remains unchanged.

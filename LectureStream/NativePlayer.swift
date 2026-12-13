@@ -58,7 +58,10 @@ enum StreamQuality: String, CaseIterable, Identifiable {
     @Published var selected: PlaybackSource?
     @Published var loading = false
     @Published var error: String?
-    @Published var speed: Float = 1
+    @Published private(set) var speed: Float = {
+        let saved = UserDefaults.standard.integer(forKey: "player.speedTicks")
+        return (10...40).contains(saved) ? Float(saved) / 20 : 1
+    }()
     // AVKit draws its own timeline. These values must not invalidate the entire
     // SwiftUI hierarchy on each playback tick.
     private var elapsed: Double = 0
@@ -281,8 +284,13 @@ enum StreamQuality: String, CaseIterable, Identifiable {
         seek((now.isFinite && now >= 0 ? now : elapsed) + delta)
     }
     func changeSpeed(_ value: Float) {
-        speed = value
-        player.defaultRate = value
+        guard value.isFinite else { return }
+        // Integer ticks eliminate accumulated rounding errors from repeated +/-.
+        let ticks = Int((min(2, max(0.5, value)) * 20).rounded())
+        let rate = Float(ticks) / 20
+        speed = rate
+        UserDefaults.standard.set(ticks, forKey: "player.speedTicks")
+        player.defaultRate = rate
         if player.timeControlStatus != .paused && !resuming { player.play() }
     }
     func persist() {
@@ -371,6 +379,7 @@ struct PlayerScreen: View {
     @ObservedObject var playback: NativePlayback
     @EnvironmentObject private var downloads: DownloadStore
     @State private var showDownloads = false
+    @State private var showCustomSpeed = false
     let video: Video
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
@@ -416,6 +425,10 @@ struct PlayerScreen: View {
                                             if value == playback.speed { Label(speedText(value), systemImage: "checkmark") }
                                             else { Text(speedText(value)) }
                                         }
+                                    }
+                                    Divider()
+                                    Button { showCustomSpeed = true } label: {
+                                        Label("Custom speed…", systemImage: "slider.horizontal.3")
                                     }
                                 } label: { Label(speedText(playback.speed), systemImage: "speedometer") }
                             }.buttonStyle(.bordered).disabled(playback.selected == nil || playback.error != nil)
@@ -491,11 +504,62 @@ struct PlayerScreen: View {
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
         .sheet(isPresented: $showDownloads) { DownloadOptionsView(video: video) }
+        .sheet(isPresented: $showCustomSpeed) {
+            CustomSpeedSheet(playback: playback)
+                .presentationDetents([.medium])
+                .presentationDragIndicator(.visible)
+        }
         .onAppear { load() }
     }
 
     private func load(force: Bool = false) {
         playback.begin(video: video, api: store.api, scope: downloads.scope, localURL: downloads.localURL(for: video), force: force)
     }
-    private func speedText(_ value: Float) -> String { "\(value.formatted(.number.precision(.fractionLength(0...2))))×" }
+    private func speedText(_ value: Float) -> String { "\(value.formatted(.number.precision(.fractionLength(2))))×" }
+}
+
+
+private struct CustomSpeedSheet: View {
+    @ObservedObject var playback: NativePlayback
+    @Environment(\.dismiss) private var dismiss
+    private var ticks: Int { Int((playback.speed * 20).rounded()) }
+    private var speedLabel: String {
+        "\(playback.speed.formatted(.number.precision(.fractionLength(2))))×"
+    }
+    private func setTicks(_ value: Int) {
+        playback.changeSpeed(Float(min(40, max(10, value))) / 20)
+    }
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 22) {
+                Text(speedLabel)
+                    .font(.system(size: 48, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                    .accessibilityLabel("Playback speed \(speedLabel)")
+                HStack(spacing: 20) {
+                    Button { setTicks(ticks - 1) } label: {
+                        Image(systemName: "minus.circle.fill").font(.title)
+                    }.disabled(ticks <= 10).accessibilityLabel("Decrease speed by 0.05")
+                    Slider(value: Binding(get: { Double(ticks) }, set: { setTicks(Int($0.rounded())) }), in: 10...40, step: 1)
+                        .accessibilityLabel("Playback speed")
+                        .accessibilityValue(speedLabel)
+                    Button { setTicks(ticks + 1) } label: {
+                        Image(systemName: "plus.circle.fill").font(.title)
+                    }.disabled(ticks >= 40).accessibilityLabel("Increase speed by 0.05")
+                }
+                HStack {
+                    Text("0.50×")
+                    Spacer()
+                    Text("2.00×")
+                }.font(.caption).foregroundStyle(.secondary)
+                Text("Adjust by 0.05×. Changes apply immediately and your speed is remembered.")
+                    .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                Button("Reset to 1.00×") { setTicks(20) }.buttonStyle(.bordered)
+                Spacer(minLength: 0)
+            }.padding(24)
+                .navigationTitle("Custom playback speed")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+    }
 }

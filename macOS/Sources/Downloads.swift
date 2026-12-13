@@ -11,7 +11,7 @@ struct DownloadOption: Decodable, Identifiable {
 }
 private struct DownloadDetails: Decodable {
     struct Permissions: Decodable { let downloadsEnabled: Bool? }
-    struct Stream: Decodable { let id: Int?; let liveNow: Bool?; let downloads: [DownloadOption]?; let hlsUrl: String?; let playlistUrl: String? }
+    struct Stream: Decodable { let id: Int?; let liveNow: Bool?; let downloads: [DownloadOption]?; let hlsUrl: String?; let playlistUrl: String?; let playlistUrlCam: String?; let playlistUrlPres: String? }
     let course: Permissions
     let stream: Stream
 }
@@ -96,9 +96,21 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         guard result.course.downloadsEnabled == true, result.stream.liveNow != true,
               result.stream.id == nil || result.stream.id == video.id else { throw OfflineError.unavailable }
         var options = (result.stream.downloads ?? []).filter { safeURL($0.downloadUrl) != nil }
-        if let stream = [result.stream.hlsUrl, result.stream.playlistUrl].compactMap({ $0 }).first(where: { safeURL($0) != nil }) {
-            options.insert(DownloadOption(friendlyName: "Assemble stream (MP4)", downloadUrl: stream, streamAssembly: true), at: 0)
+        let fields: [(String, [String?])] = [
+            ("Combined", [result.stream.hlsUrl, result.stream.playlistUrl]),
+            ("Presentation", [result.stream.playlistUrlPres]),
+            ("Camera", [result.stream.playlistUrlCam])
+        ]
+        var seen = Set<URL>()
+        var assemblyOptions: [DownloadOption] = []
+        for (name, values) in fields {
+            for value in values {
+                guard let value, let url = safeURL(value.replacingOccurrences(of: "quality", with: "")), seen.insert(url).inserted else { continue }
+                assemblyOptions.append(DownloadOption(friendlyName: "Assemble stream (MP4) — " + name, downloadUrl: url.absoluteString, streamAssembly: true))
+                break
+            }
         }
+        options = assemblyOptions + options
         guard !options.isEmpty else { throw OfflineError.unavailable }
         return options
     }
@@ -210,7 +222,8 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         } catch {
             if token == ticket {
                 // Avoid leaking signed URLs in error messages.
-                message = (error as? OfflineError)?.localizedDescription ?? "Download failed. Check your internet connection, available storage, and TUM sign-in."
+                let diagnostic = error as NSError
+                message = (error as? OfflineError)?.localizedDescription ?? "Download failed (\(diagnostic.domain), code \(diagnostic.code)). Check internet, storage and sign-in."
             }
         }
     }

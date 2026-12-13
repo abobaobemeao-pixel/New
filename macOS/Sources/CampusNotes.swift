@@ -10,7 +10,7 @@ import AppKit
 #endif
 
 // Explicit export/import only. Never read or modify another app's private library.
-// All note versions are immutable and content-addressed; imports are additive.
+// One current copy per representation; newer transfers replace older copies only after a successful index write.
 private struct CampusNoteVersion: Codable, Identifiable, Equatable {
     let digest: String
     let kind: String
@@ -57,6 +57,44 @@ private enum CampusNotesError: LocalizedError {
         if let data = try? Data(contentsOf: indexURL),
            let saved = try? JSONDecoder().decode([CampusNoteRecord].self, from: data) {
             records = saved.filter { Self.isDigest($0.id) && $0.versions.allSatisfy(Self.validVersion) }
+            // Migrate old history on launch. Prefer an existing readable copy, and
+            // never delete any prior data until the compacted index is durable.
+            let previous = records
+            let compact = previous.map { record -> CampusNoteRecord in
+                var item = record
+                var kept: [CampusNoteVersion] = []
+                for group in Dictionary(grouping: record.versions, by: Self.slot).values {
+                    let sorted = group.sorted(by: Self.newer)
+                    if let best = sorted.first(where: { url($0, in: record) != nil }) ?? sorted.first {
+                        kept.append(best)
+                    }
+                }
+                item.versions = kept.sorted(by: Self.newer)
+                return item
+            }
+            if compact != previous {
+                do {
+                    try saveIndex(compact)
+                    for old in previous {
+                        if let current = record(old.id) { prune(old, keeping: current) }
+                    }
+                } catch { records = previous }
+            }
+        }
+    }
+    private static func slot(_ v: CampusNoteVersion) -> String { v.kind + ":" + v.ext }
+    private static func newer(_ a: CampusNoteVersion, _ b: CampusNoteVersion) -> Bool {
+        if a.date != b.date { return a.date > b.date }
+        // Stable ordering on both devices for equal timestamps.
+        return a.id > b.id
+    }
+    private func prune(_ old: CampusNoteRecord, keeping current: CampusNoteRecord) {
+        let retained = Set(current.versions.map(\.id))
+        for v in old.versions where !retained.contains(v.id) {
+            guard Self.validVersion(v), Self.isDigest(old.id) else { continue }
+            let directory = root.appendingPathComponent(old.id, isDirectory: true)
+                .appendingPathComponent(v.id, isDirectory: true)
+            try? FileManager.default.removeItem(at: directory)
         }
     }
     private static func hash(_ data: Data) -> String {
@@ -133,17 +171,26 @@ private enum CampusNotesError: LocalizedError {
         try validate(payload.data, version: payload.version)
         var next = records
         var item = record(payload.documentID) ?? CampusNoteRecord(id: payload.documentID, title: Self.safeTitle(payload.title), versions: [])
-        if item.versions.contains(where: { $0.id == payload.version.id }), url(payload.version, in: item) != nil { return false }
+        let previous = item
+        let slot = Self.slot(payload.version)
+        if let latest = item.versions.filter({ Self.slot($0) == slot }).sorted(by: Self.newer).first,
+           url(latest, in: item) != nil {
+            if latest.id == payload.version.id { return false }
+            // Archive timestamps describe the original export/import, not the USB copy date.
+            guard Self.newer(payload.version, latest) else { return false }
+        }
         let directory = root.appendingPathComponent(item.id, isDirectory: true)
             .appendingPathComponent(payload.version.id, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let target = directory.appendingPathComponent(Self.safeTitle(item.title) + "." + payload.version.ext)
         try payload.data.write(to: target, options: .atomic)
-        if !item.versions.contains(where: { $0.id == payload.version.id }) { item.versions.append(payload.version) }
-        item.versions.sort { $0.date > $1.date }
+        item.versions.removeAll { Self.slot($0) == slot }
+        item.versions.append(payload.version)
+        item.versions.sort(by: Self.newer)
         if let i = next.firstIndex(where: { $0.id == item.id }) { next[i] = item } else { next.append(item) }
         next.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         try saveIndex(next)
+        prune(previous, keeping: item)
         return true
     }
     func register(_ file: MoodleFile) throws -> String {
@@ -159,7 +206,13 @@ private enum CampusNotesError: LocalizedError {
         let ext = file.pathExtension.lowercased()
         guard ["pdf", "goodnotes"].contains(ext) else { throw CampusNotesError.unsupported }
         let data = try read(file, maximum: maxBytes)
-        let v = CampusNoteVersion(digest: Self.hash(data), kind: "annotated", ext: ext, date: Date(), device: Self.device)
+        // Use the export file's modification time where available, so manually
+        // importing an older export doesn't normally supersede a newer one.
+        let access = file.startAccessingSecurityScopedResource()
+        defer { if access { file.stopAccessingSecurityScopedResource() } }
+        let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let stamp = min(modified ?? Date(), Date())
+        let v = CampusNoteVersion(digest: Self.hash(data), kind: "annotated", ext: ext, date: stamp, device: Self.device)
         return try add(CampusNotePayload(documentID: item.id, title: item.title, version: v, data: data))
     }
     func archive(documentID: String?) throws -> Data {
@@ -189,7 +242,10 @@ private enum CampusNotesError: LocalizedError {
             try validate(payload.data, version: payload.version)
         }
         var count = 0
-        for payload in archive.files { if try add(payload) { count += 1 } }
+        // Old archives can contain multiple revisions. Process newest first.
+        for payload in archive.files.sorted(by: { Self.newer($0.version, $1.version) }) {
+            if try add(payload) { count += 1 }
+        }
         return count
     }
     func remove(_ item: CampusNoteRecord) throws {
@@ -228,7 +284,7 @@ private struct CampusNoteTransfer: FileDocument {
             VStack(spacing: 0) {
                 if let preview {
                     HStack {
-                        Button { self.preview = nil } label: { Label("Back to versions", systemImage: "chevron.left") }
+                        Button { self.preview = nil } label: { Label("Back to documents", systemImage: "chevron.left") }
                         Spacer()
                         ShareLink(item: preview)
                     }.padding()
@@ -236,7 +292,7 @@ private struct CampusNoteTransfer: FileDocument {
                 } else {
                     List {
                         Section {
-                            Text("Open a copy in GoodNotes 5. When finished, export it as PDF or .goodnotes to Files, then import that export here. Moodle originals are never overwritten.")
+                            Text("Open a copy in GoodNotes 5. When finished, export it as PDF or .goodnotes to Files, then import that export here. The current Moodle original is kept separately from your notes. Only the newest PDF and editable GoodNotes export are retained.")
                                 .font(.callout).foregroundStyle(.secondary)
                             if !message.isEmpty { Text(message).font(.callout) }
                         }
@@ -248,7 +304,7 @@ private struct CampusNoteTransfer: FileDocument {
                                     HStack {
                                         Label(record.title, systemImage: "doc.richtext")
                                         Spacer()
-                                        Text("\(record.versions.filter { $0.kind == "annotated" }.count) notes").font(.caption).foregroundStyle(.secondary)
+                                        Text(record.versions.contains(where: { $0.kind == "annotated" }) ? "Annotated" : "Original").font(.caption).foregroundStyle(.secondary)
                                         if selection == record.id { Image(systemName: "checkmark") }
                                     }
                                 }.buttonStyle(.plain)
@@ -298,7 +354,7 @@ private struct CampusNoteTransfer: FileDocument {
                             #else
                             Text("Use Finder → connected iPad → Files → CampusStream to copy the archive in either direction. Import the received archive here. No internet is required.").font(.caption).foregroundStyle(.secondary)
                             #endif
-                            Text("Transfers keep every distinct version, including simultaneous edits; they never overwrite another revision. Archives contain your private course PDFs and notes. Store them securely. The library is local to this device/user and persists independently of Moodle sign-out.").font(.caption).foregroundStyle(.secondary)
+                            Text("Only the newest original, annotated PDF and editable GoodNotes file are kept per document. Older transfers are ignored. Edits on both devices are not merged; the newer export wins for that file type. Keep device clocks correct and transfer before editing on another device. Archives contain private PDFs and notes; store them securely. The local library persists independently of Moodle sign-out.").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }
@@ -318,10 +374,10 @@ private struct CampusNoteTransfer: FileDocument {
                 if importTransfer {
                     let count = try library.importArchive(url)
                     selection = selection ?? library.records.first?.id
-                    message = "Imported \(count) new versions. Existing versions retained."
+                    message = "Applied \(count) new or newer files. Older and identical copies ignored."
                 } else if let id = importingID {
                     let added = try library.importAnnotation(url, documentID: id)
-                    message = added ? "Annotated version saved." : "This exact version is already saved."
+                    message = added ? "Latest annotated file saved. Previous copy replaced." : "This file is identical to or older than the saved copy."
                 }
             } catch { message = error.localizedDescription }
         }

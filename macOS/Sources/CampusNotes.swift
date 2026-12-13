@@ -53,6 +53,7 @@ private enum CampusNotesError: LocalizedError {
     @Published private(set) var usbStatus = "Automatic USB sync is off."
     private var usbPrepared = false
     private var usbFailures = Set<String>()
+    private var lastUSBPublish = Date.distantPast
     private var usbRoot: URL {
         #if os(iOS)
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -190,7 +191,19 @@ private enum CampusNotesError: LocalizedError {
         let slot = Self.slot(payload.version)
         if let latest = item.versions.filter({ Self.slot($0) == slot }).sorted(by: Self.newer).first,
            url(latest, in: item) != nil {
-            if latest.id == payload.version.id { return false }
+            if latest.id == payload.version.id {
+                // A re-export of identical bytes need not duplicate the file.
+                // Converge metadata so the USB helper does not resend it forever.
+                if Self.newer(payload.version, latest) {
+                    item.versions.removeAll { Self.slot($0) == slot }
+                    item.versions.append(payload.version)
+                    item.versions.sort(by: Self.newer)
+                    if let i = next.firstIndex(where: { $0.id == item.id }) { next[i] = item }
+                    try saveIndex(next)
+                    if usbEnabled { do { try publishUSB(item, version: payload.version) } catch { usbStatus = "USB staging failed: " + error.localizedDescription } }
+                }
+                return false
+            }
             // Archive timestamps describe the original export/import, not the USB copy date.
             guard Self.newer(payload.version, latest) else { return false }
         }
@@ -283,6 +296,8 @@ private enum CampusNotesError: LocalizedError {
             do {
                 try prepareUSB()
                 usbEnabled = true
+                lastUSBPublish = .distantPast
+                usbFailures.removeAll()
                 UserDefaults.standard.set(true, forKey: "CampusNotes.usbEnabled")
                 usbTick()
             } catch { usbStatus = error.localizedDescription }
@@ -345,8 +360,11 @@ private enum CampusNotesError: LocalizedError {
                 }
             }
             // Also publishes notes created before upgrading or enabling the feature.
-            for item in records {
-                for version in item.versions { try publishUSB(item, version: version) }
+            if Date().timeIntervalSince(lastUSBPublish) > 60 {
+                for item in records {
+                    for version in item.versions { try publishUSB(item, version: version) }
+                }
+                lastUSBPublish = Date()
             }
             if applied > 0 { usbStatus = "Imported \(applied) updated note files over USB." }
             else if usbFailures.isEmpty { usbStatus = "Notes ready for automatic USB exchange." }
@@ -601,7 +619,6 @@ private struct CampusNotesPDFView: NSViewRepresentable {
 #if os(macOS)
 @MainActor private struct CampusUSBSetupView: View {
     @State private var status = "Helper not configured"
-    @State private var running = false
     private var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("CampusStream/USBHelper", isDirectory: true)

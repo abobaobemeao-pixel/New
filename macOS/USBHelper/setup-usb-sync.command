@@ -27,5 +27,7 @@ if "$DIR/venv/bin/python" "$DIR/campus_usb.py" --setup; then
   echo "Setup completed."
 else
   echo "Setup did not complete. Check Finder trust and app settings, then rerun."
+  read -r -p "Press Return to close." _ || true
+  exit 1
 fi
 read -r -p "Press Return to close." _ || true

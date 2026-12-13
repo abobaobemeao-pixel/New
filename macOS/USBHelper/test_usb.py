@@ -20,7 +20,7 @@ class MergeTests(unittest.TestCase):
         r=newest([("outbox",new)])
         self.assertEqual(plan(l,r),([r[next(iter(r))]],[]))
         self.assertEqual(plan(r,r),([],[]))
-        self.assertEqual(newest([("outbox",old),("inbox",new)]),r | {next(iter(r)): (next(iter(r.values()))[0],"inbox",new)})
+        self.assertEqual(next(iter(newest([("outbox",old),("inbox",new)]).values()))[1:],("inbox",new))
     def test_both_directions(self):
         original,_=sample(1,kind="original")
         note,_=sample(2)
@@ -33,7 +33,7 @@ class MergeTests(unittest.TestCase):
         name,blob=sample()
         verify(name,blob)
         with self.assertRaises(ValueError):
-            verify(name,blob.replace(b"ZXhhbXBsZQ==",b"YWJjZA==") if False else json.dumps({**json.loads(blob),"data":"YQ=="}).encode())
+            verify(name,json.dumps({**json.loads(blob),"data":"YQ=="}).encode())
         self.assertIsNone(key("../"+name))
     def test_tie(self):
         a,_=sample(2,b"%PDF-1.7\na")

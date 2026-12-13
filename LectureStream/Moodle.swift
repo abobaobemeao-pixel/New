@@ -1938,14 +1938,48 @@ private struct MoodleFileSheet: View {
     @StateObject private var markup = CampusInlineMarkup()
     @State private var markupError: String?
     @State private var discardMarkup = false
-    @State private var showCheckboxEditor = false
+    @State private var checkboxSession: CampusMarkupSession?
+    @State private var checkboxDocument: PDFDocument?
+    @State private var checkboxMarkMode = true
+    @State private var checkboxSize = 12.0
+    private var checkboxEditing: Bool { checkboxSession != nil }
     @State private var deletePage = false
     private var current: MoodleFile { replacement ?? file }
+    private func beginCheckboxEditing() {
+        do {
+            let session = try CampusMarkupSession.begin(current)
+            guard let doc = PDFDocument(url: session.url), !doc.isLocked, doc.pageCount > 0 else {
+                session.cleanUp()
+                throw NSError(domain: "CampusStream.PDFForm", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not open the working PDF."])
+            }
+            checkboxDocument = doc
+            checkboxSession = session
+            checkboxMarkMode = true
+        } catch { markupError = error.localizedDescription }
+    }
+    private func endCheckboxEditing() {
+        checkboxDocument = nil
+        checkboxSession?.cleanUp()
+        checkboxSession = nil
+    }
+    private func saveCheckboxEditing() {
+        guard let session = checkboxSession, let doc = checkboxDocument else { return }
+        do {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            let edited = session.url.deletingLastPathComponent().appendingPathComponent("Filled.pdf")
+            guard doc.write(to: edited) else {
+                throw NSError(domain: "CampusStream.PDFForm", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not write the edited PDF."])
+            }
+            replacement = try session.save(edited)
+            endCheckboxEditing()
+        } catch { markupError = error.localizedDescription }
+    }
     var body: some View {
         NavigationStack {
             Group {
                 if current.url.pathExtension.lowercased() == "pdf" {
-                    MoodlePDFReader(url: current.url, markup: markup)
+                    MoodlePDFReader(url: current.url, markup: markup, checkboxDocument: checkboxDocument,
+                                    markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize))
                 } else if QLPreviewController.canPreview(current.url as NSURL) {
                     MoodleQuickLook(url: current.url)
                 } else {
@@ -1959,15 +1993,28 @@ private struct MoodleFileSheet: View {
             }.navigationTitle(current.readerTitle).navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(markup.editing ? "Cancel" : "Done") {
-                            if markup.editing {
+                        Button(markup.editing || checkboxEditing ? "Cancel" : "Done") {
+                            if checkboxEditing { discardMarkup = true }
+                            else if markup.editing {
                                 markup.suspendTools()
                                 discardMarkup = true
                             } else { dismiss() }
                         }
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
-                        if markup.editing {
+                        if checkboxEditing {
+                            Picker("Mode", selection: $checkboxMarkMode) {
+                                Text("PDF form").tag(false)
+                                Text("Checkmarks").tag(true)
+                            }.pickerStyle(.segmented).frame(maxWidth: 200)
+                            if checkboxMarkMode {
+                                Menu {
+                                    Button("Smaller") { checkboxSize = max(8, checkboxSize - 2) }
+                                    Button("Larger") { checkboxSize = min(30, checkboxSize + 2) }
+                                } label: { Label("Checkmark size", systemImage: "textformat.size") }
+                            }
+                            Button("Save") { saveCheckboxEditing() }.fontWeight(.semibold)
+                        } else if markup.editing {
                             Button { markup.undoPageEdit() } label: { Label("Undo page change", systemImage: "arrow.uturn.backward") }
                                 .disabled(!markup.canUndoPage)
                             Button { markup.redoPageEdit() } label: { Label("Redo page change", systemImage: "arrow.uturn.forward") }
@@ -2013,17 +2060,19 @@ private struct MoodleFileSheet: View {
                                 do { try markup.begin(current) }
                                 catch { markupError = error.localizedDescription }
                             } label: { Label("Markup", systemImage: "pencil.tip.crop.circle") }
-                            Button { showCheckboxEditor = true } label: { Label("Fill / tick", systemImage: "checkmark.square") }
+                            Button { beginCheckboxEditing() } label: { Label("Fill / tick", systemImage: "checkmark.square") }
                             Button { showNotes = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                         }
-                        if !markup.editing { ShareLink(item: current.url) }
+                        if !markup.editing && !checkboxEditing { ShareLink(item: current.url) }
                     }
                 }
                 .alert("Discard unsaved PDF edits?", isPresented: $discardMarkup) {
                     Button("Keep editing", role: .cancel) { markup.resumeTools() }
-                    Button("Discard changes", role: .destructive) { markup.end() }
+                    Button("Discard changes", role: .destructive) {
+                        if checkboxEditing { endCheckboxEditing() } else { markup.end() }
+                    }
                 } message: {
-                    Text("Unsaved handwriting, inserted pages and images will be discarded. Your last saved PDF will remain unchanged.")
+                    Text("Unsaved PDF changes will be discarded. Your last saved PDF will remain unchanged.")
                 }
                 .alert("Delete current page?", isPresented: $deletePage) {
                     Button("Cancel", role: .cancel) { markup.resumeTools() }
@@ -2032,16 +2081,13 @@ private struct MoodleFileSheet: View {
                         markup.resumeTools()
                     }
                 } message: { Text("You can undo this page deletion until you save. The original PDF is unchanged.") }
-                .onDisappear { markup.end() }
+                .onDisappear { markup.end(); endCheckboxEditing() }
                 .alert("Markup", isPresented: Binding(get: { markupError != nil || markup.insertionError != nil }, set: {
                     if !$0 { markupError = nil; markup.insertionError = nil }
                 })) {
                     Button("OK") { markupError = nil; markup.insertionError = nil }
                 } message: { Text(markupError ?? markup.insertionError ?? "") }
-                .fullScreenCover(isPresented: $showCheckboxEditor) {
-                    CampusPDFCheckEditor(file: current, onSave: { replacement = $0 })
-                }
-                .sheet(isPresented: $showNotes) { CampusNotesPanel(file: current, onViewPDF: { chosen in
+                 .sheet(isPresented: $showNotes) { CampusNotesPanel(file: current, onViewPDF: { chosen in
                         replacement = chosen
                         showNotes = false
                     }) }
@@ -2166,6 +2212,9 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
 private struct MoodlePDFReader: View {
     let url: URL
     @ObservedObject var markup: CampusInlineMarkup
+    let checkboxDocument: PDFDocument?
+    let markMode: Bool
+    let markSize: CGFloat
     @State private var document: PDFDocument?
     @State private var page = 1
     @State private var count = 0
@@ -2181,8 +2230,8 @@ private struct MoodlePDFReader: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let document = markup.document ?? document, document.pageCount > 0 {
-                if showSearch && !markup.editing {
+            if let document = checkboxDocument ?? markup.document ?? document, document.pageCount > 0 {
+                if showSearch && !markup.editing && checkboxDocument == nil {
                     HStack(spacing: 10) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField("Find in document", text: $query)
@@ -2200,10 +2249,15 @@ private struct MoodlePDFReader: View {
                         }
                     }.padding(12).background(.bar)
                 }
-                MoodlePDFSurface(document: document, page: $page, selection: markup.editing ? nil : target, revision: targetRevision, markup: markup)
+                MoodlePDFSurface(document: document, page: $page, selection: markup.editing || checkboxDocument != nil ? nil : target,
+                                 revision: targetRevision, markup: markup, markMode: markMode, markSize: markSize)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 HStack(spacing: 16) {
-                    if markup.editing {
+                    if checkboxDocument != nil {
+                        Text("Page \(page) of \(document.pageCount)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                        Spacer()
+                        Text(markMode ? "Tap to add or remove a checkmark" : "Tap interactive PDF fields").font(.caption).foregroundStyle(.secondary)
+                    } else if markup.editing {
                         Text("Page \(page) of \(document.pageCount)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
                         Text("Draw with Apple Pencil · long-press to insert").font(.caption).foregroundStyle(.secondary)
@@ -2291,6 +2345,8 @@ private struct MoodlePDFSurface: UIViewRepresentable {
     let selection: PDFSelection?
     let revision: Int
     let markup: CampusInlineMarkup
+    let markMode: Bool
+    let markSize: CGFloat
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
@@ -2320,18 +2376,22 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         context.coordinator.parent = self
         if view.document !== document {
             let oldPage = view.currentPage.flatMap { view.document?.index(for: $0) } ?? max(0, page - 1)
+            let position = view.currentDestination?.point
             let zoom = view.scaleFactor
             let wasAuto = view.autoScales
             view.document = document
             view.autoScales = wasAuto
             if !wasAuto && zoom.isFinite { view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, zoom)) }
             if document.pageCount > 0, let destination = document.page(at: min(max(0, oldPage), document.pageCount - 1)) {
-                view.go(to: destination)
+                if let position, position.x.isFinite, position.y.isFinite {
+                    view.go(to: PDFDestination(page: destination, at: position))
+                } else { view.go(to: destination) }
             }
             context.coordinator.appliedRevision = -1
         }
         view.isInMarkupMode = markup.editing
         context.coordinator.longPress?.isEnabled = markup.editing
+        context.coordinator.tickGesture?.isEnabled = markMode
         if markup.editing {
             markup.attach(view)
             if let current = view.currentPage { markup.focus(page: current) }
@@ -2359,6 +2419,7 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         var appliedRevision = -1
         weak var pdfView: PDFView?
         weak var longPress: UILongPressGestureRecognizer?
+        weak var tickGesture: UITapGestureRecognizer?
         private var menu: UIEditMenuInteraction?
         private weak var menuPage: PDFPage?
         private var menuPoint = CGPoint.zero
@@ -2376,9 +2437,19 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             press.isEnabled = parent.markup.editing
             view.addGestureRecognizer(press)
             longPress = press
+            let tick = UITapGestureRecognizer(target: self, action: #selector(tapped(_:)))
+            tick.cancelsTouchesInView = true
+            tick.isEnabled = parent.markMode
+            view.addGestureRecognizer(tick)
+            tickGesture = tick
+        }
+        @objc private func tapped(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, parent.markMode, let view = pdfView else { return }
+            CampusPDFCheckInk.toggle(in: view, at: gesture.location(in: view), size: parent.markSize)
         }
         func uninstallMenu(from view: PDFView) {
             if let longPress { view.removeGestureRecognizer(longPress) }
+            if let tickGesture { view.removeGestureRecognizer(tickGesture) }
             if let menu { view.removeInteraction(menu) }
             menu = nil; pdfView = nil; menuPage = nil
         }
@@ -2809,94 +2880,6 @@ private struct MoodleNativeTable: View {
 }
 
 
-// The form editor works on a private copy of the latest study PDF.
-// Native widgets retain their PDF field values; printed boxes use portable vector ink.
-@MainActor private struct CampusPDFCheckEditor: View {
-    let file: MoodleFile
-    let onSave: (MoodleFile) -> Void
-    @Environment(\.dismiss) private var dismiss
-    @State private var session: CampusMarkupSession?
-    @State private var document: PDFDocument?
-    @State private var markMode = false
-    @State private var markSize = 12.0
-    @State private var error: String?
-    @State private var confirmDiscard = false
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Button("Cancel") { confirmDiscard = true }
-                Spacer()
-                Text("Fill / tick PDF").font(.headline)
-                Spacer()
-                Button("Save") { save() }.fontWeight(.semibold).disabled(document == nil)
-            }.padding(12)
-            Divider()
-            HStack(spacing: 12) {
-                Picker("Mode", selection: $markMode) {
-                    Text("PDF form").tag(false)
-                    Text("Checkmarks").tag(true)
-                }.pickerStyle(.segmented).frame(maxWidth: 350)
-                if markMode {
-                    Text("Size").font(.caption)
-                    Slider(value: $markSize, in: 8...30, step: 1).frame(maxWidth: 130)
-                }
-            }.padding(10)
-            Text(markMode ? "Tap or click a printed box to add a blue checkmark. Select it again to remove it." :
-                "Select the PDF's interactive fields and checkboxes, then Save.")
-                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.bottom, 8)
-            Divider()
-            if let document {
-                CampusPDFCheckSurface(document: document, markMode: markMode, markSize: CGFloat(markSize))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-        .task {
-            guard session == nil else { return }
-            do {
-                let working = try CampusMarkupSession.begin(file)
-                guard let loaded = PDFDocument(url: working.url), !loaded.isLocked, loaded.pageCount > 0 else {
-                    working.cleanUp()
-                    throw NSError(domain: "CampusStream.PDFForm", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not open the working PDF."])
-                }
-                session = working
-                document = loaded
-            } catch { self.error = error.localizedDescription }
-        }
-        .interactiveDismissDisabled()
-        .onDisappear { session?.cleanUp() }
-        .alert("Discard PDF edits?", isPresented: $confirmDiscard) {
-            Button("Discard", role: .destructive) { dismiss() }
-            Button("Keep editing", role: .cancel) {}
-        } message: { Text("Your last saved PDF will remain unchanged.") }
-        .alert("PDF editing", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
-            Button("OK") { error = nil }
-        } message: { Text(error ?? "") }
-    }
-
-    private func save() {
-        guard let session, let document else { return }
-        do {
-            // End editing of any focused native form field before serialization.
-            #if os(macOS)
-            NSApp.keyWindow?.makeFirstResponder(nil)
-            #else
-            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-            #endif
-            let edited = session.url.deletingLastPathComponent().appendingPathComponent("Filled.pdf")
-            guard document.write(to: edited) else {
-                throw NSError(domain: "CampusStream.PDFForm", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not write the edited PDF."])
-            }
-            // Uses the same conflict detection and USB staging as Apple Pencil markup.
-            let saved = try session.save(edited)
-            onSave(saved)
-            dismiss()
-        } catch { self.error = error.localizedDescription }
-    }
-}
-
 @MainActor private enum CampusPDFCheckInk {
     static let marker = "CampusStream vector checkmark v1"
     static func toggle(in view: PDFView, at point: CGPoint, size: CGFloat) {
@@ -2940,71 +2923,3 @@ private struct MoodleNativeTable: View {
     }
 }
 
-#if os(macOS)
-private struct CampusPDFCheckSurface: NSViewRepresentable {
-    let document: PDFDocument
-    let markMode: Bool
-    let markSize: CGFloat
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
-        view.document = document
-        view.displayMode = .singlePageContinuous
-        view.autoScales = true
-        let gesture = NSClickGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.clicked(_:)))
-        gesture.isEnabled = markMode
-        view.addGestureRecognizer(gesture)
-        context.coordinator.view = view
-        context.coordinator.gesture = gesture
-        context.coordinator.size = markSize
-        return view
-    }
-    func updateNSView(_ view: PDFView, context: Context) {
-        context.coordinator.gesture?.isEnabled = markMode
-        context.coordinator.size = markSize
-    }
-    @MainActor final class Coordinator: NSObject {
-        weak var view: PDFView?
-        weak var gesture: NSClickGestureRecognizer?
-        var size: CGFloat = 12
-        @objc func clicked(_ gesture: NSClickGestureRecognizer) {
-            guard gesture.state == .ended, let view else { return }
-            CampusPDFCheckInk.toggle(in: view, at: gesture.location(in: view), size: size)
-        }
-    }
-}
-#else
-private struct CampusPDFCheckSurface: UIViewRepresentable {
-    let document: PDFDocument
-    let markMode: Bool
-    let markSize: CGFloat
-    func makeCoordinator() -> Coordinator { Coordinator() }
-    func makeUIView(context: Context) -> PDFView {
-        let view = PDFView()
-        view.document = document
-        view.displayMode = .singlePageContinuous
-        view.autoScales = true
-        let gesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
-        gesture.isEnabled = markMode
-        gesture.cancelsTouchesInView = true
-        view.addGestureRecognizer(gesture)
-        context.coordinator.view = view
-        context.coordinator.gesture = gesture
-        context.coordinator.size = markSize
-        return view
-    }
-    func updateUIView(_ view: PDFView, context: Context) {
-        context.coordinator.gesture?.isEnabled = markMode
-        context.coordinator.size = markSize
-    }
-    @MainActor final class Coordinator: NSObject {
-        weak var view: PDFView?
-        weak var gesture: UITapGestureRecognizer?
-        var size: CGFloat = 12
-        @objc func tapped(_ gesture: UITapGestureRecognizer) {
-            guard gesture.state == .ended, let view else { return }
-            CampusPDFCheckInk.toggle(in: view, at: gesture.location(in: view), size: size)
-        }
-    }
-}
-#endif

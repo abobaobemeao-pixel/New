@@ -530,6 +530,15 @@ struct MoodleFile: Identifiable {
                 u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
             if (inCourse ? !material : !course) return;
             if (inCourse && !u.pathname.startsWith('/pluginfile.php/') && !u.searchParams.get('id')) return;
+            // Course sections belong at the course root; previous/next
+            // chapter links on section pages are not folder children.
+            if (u.pathname === '/course/section.php') {
+              if (path !== '/course/view.php') return;
+              if (a.closest('nav, [role=navigation], .section-navigation, .sectionnavigation, .activity-navigation, #course-index, #courseindex, .courseindex, .drawer, .breadcrumb, .pagination')) return;
+              const caption = clean(a.innerText || a.textContent || '');
+              if (/^[◀◄‹«←]|[▶►›»→]$/.test(caption)) return;
+            }
+            if (inCourse && a.closest('.section-navigation, .sectionnavigation, .activity-navigation, .breadcrumb, .pagination')) return;
             // Do not surface navigation/sidebar copies, edit actions, or session-key links.
             if (u.searchParams.has('sesskey') || u.searchParams.has('edit')) return;
             const activity = a.querySelector('.instancename, .activityname, .aalink, .coursename');
@@ -628,6 +637,7 @@ struct MoodleFile: Identifiable {
         var seen = Set<URL>()
         let parsed = index.links.compactMap { entry -> MoodleLink? in
             guard let url = URL(string: entry.url), isMoodle(url), seen.insert(url).inserted else { return nil }
+            if url.path == "/course/section.php", url.fragment?.hasPrefix("campus-note-") != true, page.path != "/course/view.php" { return nil }
             let action = entry.visibilityAction.flatMap { URL(string: $0) }.flatMap { isMoodle($0) ? $0 : nil }
             return MoodleLink(title: entry.title, url: url, section: entry.section, hidden: entry.hidden, visibilityAction: action)
         }
@@ -982,6 +992,8 @@ struct MoodleScreen: View {
                   let children = folderChildren(item) else { return }
             var seen = Set<URL>()
             for child in children where seen.insert(child.url).inserted {
+                // Older cached indexes can still contain sibling section links.
+                if child.isFolder && child.url.path == "/course/section.php" { continue }
                 visit(child, depth: depth + 1, route: route + "|" + child.id, ancestors: ancestors.union([item.url]))
             }
         }
@@ -1383,6 +1395,7 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
                     guard let u = URL(string: link.url), u.scheme == "https",
                           ["moodle.tum.de", "www.moodle.tum.de"].contains(u.host?.lowercased() ?? ""),
                           u.user == nil, u.password == nil, u.port == nil || u.port == 443 else { return nil }
+                    if u.path == "/course/section.php", u.fragment?.hasPrefix("campus-note-") != true, url.path != "/course/view.php" { return nil }
                     return MoodleLink(title: link.title, url: u, section: link.section)
                 }
                 if !children.isEmpty || delay > 0 { return children }

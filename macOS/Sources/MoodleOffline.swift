@@ -112,8 +112,25 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         return url.path + "?" + (url.query ?? "")
     }
     private func markKey(_ url: URL, course: URL) -> String { id(for: course) + "|" + materialKey(url) }
+    private func navigationCaption(_ title: String) -> Bool {
+        let s = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return s.first.map { "◀◄‹«←".contains($0) } == true ||
+               s.last.map { "▶►›»→".contains($0) } == true
+    }
     func page(_ url: URL, in course: OfflineMoodleCourse) -> [MoodleLink]? {
-        course.pages?[materialKey(url)]?.map { $0.link }
+        course.pages?[materialKey(url)]?.map { $0.link }.filter { link in
+            guard link.isFolder, link.url.path == "/course/section.php" else { return true }
+            return url.path == "/course/view.php" && !navigationCaption(link.title)
+        }
+    }
+    // Hide legacy navigation in flat search results without removing files.
+    func materialsForDisplay(in course: OfflineMoodleCourse) -> [MoodleLink] {
+        let rootKeys = page(course.url, in: course).map { Set($0.map { materialKey($0.url) }) }
+        return course.entries.map { $0.link }.filter { link in
+            guard link.isFolder, link.url.path == "/course/section.php" else { return true }
+            if let rootKeys { return rootKeys.contains(materialKey(link.url)) && !navigationCaption(link.title) }
+            return !navigationCaption(link.title)
+        }
     }
     private func snapshot(_ links: [MoodleLink]) -> [OfflineMoodleEntry] {
         links.map { link in

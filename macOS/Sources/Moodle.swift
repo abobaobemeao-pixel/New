@@ -596,6 +596,15 @@ struct MoodleFile: Identifiable {
                 u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
             if (inCourse ? !material : !course) return;
             if (inCourse && !u.pathname.startsWith('/pluginfile.php/') && !u.searchParams.get('id')) return;
+            // Course sections belong at the course root; previous/next
+            // chapter links on section pages are not folder children.
+            if (u.pathname === '/course/section.php') {
+              if (path !== '/course/view.php') return;
+              if (a.closest('nav, [role=navigation], .section-navigation, .sectionnavigation, .activity-navigation, #course-index, #courseindex, .courseindex, .drawer, .breadcrumb, .pagination')) return;
+              const caption = clean(a.innerText || a.textContent || '');
+              if (/^[◀◄‹«←]|[▶►›»→]$/.test(caption)) return;
+            }
+            if (inCourse && a.closest('.section-navigation, .sectionnavigation, .activity-navigation, .breadcrumb, .pagination')) return;
             // Do not surface navigation/sidebar copies, edit actions, or session-key links.
             if (u.searchParams.has('sesskey') || u.searchParams.has('edit')) return;
             const activity = a.querySelector('.instancename, .activityname, .aalink, .coursename');
@@ -688,6 +697,9 @@ struct MoodleFile: Identifiable {
                 if (u.protocol !== 'https:' || u.username || u.password ||
                     [...u.searchParams.keys()].some(k=>/^(sesskey|token|wstoken|password|auth|code)$/i.test(k)) ||
                     refSeen.has(u.href)) continue;
+                if (['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname) &&
+                    u.pathname === '/course/section.php' &&
+                    (path !== '/course/view.php' || a.closest('.section-navigation, .sectionnavigation, nav, [role=navigation]'))) continue;
                 const label = clean(a.innerText || a.getAttribute('title') || u.hostname);
                 if (!label) continue;
                 refSeen.add(u.href); references.push({title:label.slice(0,500),url:u.href});
@@ -739,6 +751,7 @@ struct MoodleFile: Identifiable {
         var seen = Set<URL>()
         let parsed = index.links.compactMap { entry -> MoodleLink? in
             guard let url = URL(string: entry.url), isMoodle(url), seen.insert(url).inserted else { return nil }
+            if url.path == "/course/section.php", url.fragment?.hasPrefix("campus-note-") != true, page.path != "/course/view.php" { return nil }
             let action = entry.visibilityAction.flatMap { URL(string: $0) }.flatMap { isMoodle($0) ? $0 : nil }
             return MoodleLink(title: entry.title, url: url, section: entry.section, hidden: entry.hidden, visibilityAction: action, note: entry.note)
         }
@@ -1094,7 +1107,7 @@ struct MacMoodleWorkspace: View {
                 }
             }
         } else {
-            let saved = currentSaved?.entries.map { $0.link } ?? []
+            let saved = currentSaved.map { offline.materialsForDisplay(in: $0) } ?? []
             var seen = Set<String>()
             let candidates: [MoodleLink]
             if !tokens.isEmpty { candidates = model.links + model.indexedMaterials + saved }
@@ -1128,6 +1141,8 @@ struct MacMoodleWorkspace: View {
                   let children = folderChildren(item) else { return }
             var seen = Set<URL>()
             for child in children where seen.insert(child.url).inserted {
+                // Older cached indexes can still contain sibling section links.
+                if child.isFolder && child.url.path == "/course/section.php" { continue }
                 visit(child, depth: depth + 1, route: route + "|" + child.id, ancestors: ancestors.union([item.url]))
             }
         }
@@ -1182,7 +1197,7 @@ struct MacMoodleWorkspace: View {
                         search = ""
                         if !offline.online {
                             if model.title != model.courseTitle, let course = model.currentCourse, let saved = currentSaved {
-                                model.showCachedCourse(course, materials: offline.page(course.url, in: saved) ?? saved.entries.map { $0.link }, loadOnline: false)
+                                model.showCachedCourse(course, materials: offline.page(course.url, in: saved) ?? offline.materialsForDisplay(in: saved), loadOnline: false)
                             } else { model.showCachedHome() }
                         } else if model.nativeMode { model.back() } else { model.showList() }
                     } label: { Label("Back", systemImage: "chevron.left") }
@@ -1316,7 +1331,7 @@ struct MacMoodleWorkspace: View {
         if item.isCourse {
             search = ""; expandedNotes = []; expandedFolders = []; offlineMode = false; offlineCourseID = nil
             if let saved = offline.course(for: item.url) {
-                model.showCachedCourse(item, materials: offline.page(item.url, in: saved) ?? saved.entries.map { $0.link }, loadOnline: offline.online)
+                model.showCachedCourse(item, materials: offline.page(item.url, in: saved) ?? offline.materialsForDisplay(in: saved), loadOnline: offline.online)
             } else if offline.online { model.open(item.url) }
             else { materialError = "This course has not been downloaded. Connect to the internet to open it." }
             return
@@ -1712,6 +1727,7 @@ struct MacMoodleWorkspace: View {
                     guard let u = URL(string: link.url), u.scheme == "https",
                           ["moodle.tum.de", "www.moodle.tum.de"].contains(u.host?.lowercased() ?? ""),
                           u.user == nil, u.password == nil, u.port == nil || u.port == 443 else { return nil }
+                    if u.path == "/course/section.php", u.fragment?.hasPrefix("campus-note-") != true, url.path != "/course/view.php" { return nil }
                     return MoodleLink(title: link.title, url: u, section: link.section, note: link.note)
                 }
                 if !children.isEmpty || delay > 0 { return children }

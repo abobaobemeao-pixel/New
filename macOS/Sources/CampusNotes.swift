@@ -637,9 +637,17 @@ private enum CampusNotesError: LocalizedError {
         }
         let prefix = record.id + "-" + version.kind + "-" + version.ext + "-"
         for file in try fm.contentsOfDirectory(at: outgoing, includingPropertiesForKeys: nil)
-            where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" && file != target {
+            where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" && file.lastPathComponent != name {
             try? fm.removeItem(at: file)
         }
+        // Directory enumeration can return a relative file URL with a base URL.
+        // Compare filenames, never URL object identity, and verify the winner survives.
+        guard fm.fileExists(atPath: target.path) else { throw CampusNotesError.missing }
+    }
+    func syncNow() {
+        lastUSBPublish = .distantPast
+        usbFailures.removeAll()
+        usbTick()
     }
     func usbTick() {
         guard usbEnabled else { return }
@@ -673,22 +681,27 @@ private enum CampusNotesError: LocalizedError {
                 }
             }
             // Also publishes notes created before upgrading or enabling the feature.
-            var stagingFailures = 0
-            if Date().timeIntervalSince(lastUSBPublish) > 60 {
+            var stagingFailures: [String] = []
+            let expected = records.flatMap { item in item.versions.map { usbName(item.id, $0) } }
+            let missing = expected.contains { !fm.fileExists(atPath: outgoing.appendingPathComponent($0).path) }
+            if Date().timeIntervalSince(lastUSBPublish) > 60 || missing {
                 for item in records {
                     for version in item.versions {
                         do { try publishUSB(item, version: version) }
-                        catch { stagingFailures += 1 }
+                        catch { stagingFailures.append(item.title + ": " + error.localizedDescription) }
                     }
                 }
                 lastUSBPublish = Date()
             }
-            if stagingFailures > 0 {
-                usbStatus = "USB staging: \(stagingFailures) files could not be prepared; remaining files were staged."
+            if !stagingFailures.isEmpty {
+                usbStatus = "USB staging failed (\(stagingFailures.count)): " + stagingFailures[0]
             } else if !usbFailures.isEmpty {
                 usbStatus = "USB: \(usbFailures.count) received files could not be imported."
             } else if applied > 0 { usbStatus = "Imported \(applied) updated note files over USB." }
-            else if files.isEmpty { usbStatus = "Notes ready for automatic USB exchange." }
+            else if files.isEmpty {
+                let staged = expected.filter { fm.fileExists(atPath: outgoing.appendingPathComponent($0).path) }.count
+                usbStatus = "USB: \(staged) of \(expected.count) study files staged for exchange."
+            }
         } catch { usbStatus = "USB staging: " + error.localizedDescription }
     }
     func remove(_ item: CampusNoteRecord) throws {
@@ -891,6 +904,7 @@ private struct CampusNoteTransfer: FileDocument {
                             Toggle("Automatically sync study notes and reading progress over USB", isOn: Binding(
                                 get: { library.usbEnabled }, set: { library.setUSB($0) }))
                             Text(library.usbStatus).font(.caption).foregroundStyle(.secondary)
+                            Button("Sync now") { library.syncNow() }.disabled(!library.usbEnabled)
                             #if os(macOS)
                             CampusUSBSetupView()
                             #else

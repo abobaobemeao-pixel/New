@@ -1255,6 +1255,16 @@ struct MoodleScreen: View {
     @State private var importTarget: MoodleLink?
     @State private var importCourseURL: URL?
     @State private var pickingPDFs = false
+    @State private var importingDirectory = false
+    private struct MaterialRename: Identifiable {
+        let id = UUID()
+        let item: MoodleLink
+        let course: URL
+    }
+    @State private var renameRequest: MaterialRename?
+    @State private var renameText = ""
+    @State private var renameError: String?
+    @State private var originalName: String?
     @State private var confirmReset = false
     @State private var showNoteLibrary = false
     @State private var pendingStudyPDF: MoodleFile?
@@ -1297,7 +1307,10 @@ struct MoodleScreen: View {
             source = (candidates + personalRoots).filter { seen.insert(offline.materialKey($0.url)).inserted }
         }
         guard !tokens.isEmpty else { return source }
-        return source.filter { item in tokens.allSatisfy { item.searchKey.contains($0) } }
+        return source.filter { item in
+            let alias = MoodleSearch.normalized(displayName(item))
+            return tokens.allSatisfy { item.searchKey.contains($0) || alias.contains($0) }
+        }
             .sorted { a, b in
                 let aScore = tokens.reduce(0) { $0 + (a.titleKey.contains($1) ? 1 : 0) }
                 let bScore = tokens.reduce(0) { $0 + (b.titleKey.contains($1) ? 1 : 0) }
@@ -1379,6 +1392,34 @@ struct MoodleScreen: View {
         guard !name.isEmpty else { return [] }
         return courseRoots.filter { item in
             !(item.isFolder && item.url.path == "/course/section.php") && sectionKey(item.section) == name
+        }
+    }
+    private func renameKey(_ item: MoodleLink) -> String {
+        item.url.scheme == "campus-local" ? item.url.absoluteString : offline.materialKey(item.url)
+    }
+    private func displayName(_ item: MoodleLink, course: URL? = nil) -> String {
+        guard let course = course ?? model.currentCourse?.url, !item.isCourse, item.note == nil else { return item.title }
+        return CampusMaterialNames.shared.name(renameKey(item), course: course) ?? item.title
+    }
+    private func requestRename(_ item: MoodleLink, course: URL) {
+        renameText = displayName(item, course: course)
+        renameError = nil
+        renameRequest = MaterialRename(item: item, course: course)
+    }
+    private func saveRename(_ request: MaterialRename, reset: Bool = false) {
+        do {
+            try CampusMaterialNames.shared.rename(renameKey(request.item), course: request.course, name: reset ? nil : renameText)
+            renameRequest = nil
+        } catch { renameError = error.localizedDescription }
+    }
+    @ViewBuilder private func renameActions(_ item: MoodleLink, course: URL) -> some View {
+        Button { requestRename(item, course: course) } label: { Label("Rename", systemImage: "pencil") }
+        if displayName(item, course: course) != item.title {
+            Button { originalName = item.title } label: { Label("Show original name", systemImage: "info.circle") }
+            Button {
+                do { try CampusMaterialNames.shared.rename(renameKey(item), course: course, name: nil) }
+                catch { materialError = error.localizedDescription }
+            } label: { Label("Restore original name", systemImage: "arrow.uturn.backward") }
         }
     }
     private func presentationKey(_ item: MoodleLink) -> String {
@@ -1545,18 +1586,45 @@ struct MoodleScreen: View {
             Button("Create") { createFolder() }.disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) { newFolderParent = nil; newFolderCourse = nil }
         } message: { Text("This folder is private to CampusStream.") }
-        .fileImporter(isPresented: $pickingPDFs, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
-            defer { importTarget = nil; importCourseURL = nil }
+        .fileImporter(isPresented: $pickingPDFs, allowedContentTypes: importingDirectory ? [.folder] : [.item], allowsMultipleSelection: true) { result in
+            defer { importTarget = nil; importCourseURL = nil; importingDirectory = false }
             do {
-                guard let target = importTarget, let course = importCourseURL else { return }
+                guard let course = importCourseURL else { return }
                 let files = try result.get()
-                try importedPDFs.add(files, course: course, folder: target)
+                if importingDirectory {
+                    try importedPDFs.importDirectories(files, course: course, parent: importTarget?.url)
+                } else if let target = importTarget {
+                    try importedPDFs.add(files, course: course, folder: target)
+                }
                 if model.currentCourse?.url == course {
                     search = ""
-                    expandedFolders.insert(target.url)
+                    if let target = importTarget { expandedFolders.insert(target.url) }
                 }
-            } catch { materialError = error.localizedDescription }
+            } catch { materialError = "Import stopped: " + error.localizedDescription + " Previously imported items are retained." }
         }
+        .sheet(item: $renameRequest) { request in
+            VStack(alignment: .leading, spacing: 16) {
+                Label(request.item.isFolder ? "Rename folder" : "Rename file", systemImage: "pencil").font(.title2.bold())
+                TextField("Display name", text: $renameText).textFieldStyle(.roundedBorder)
+                Text("Original name: " + request.item.title).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                if request.item.url.scheme != "campus-local" {
+                    Text("This changes only your personal display name. The Moodle resource and its original name remain unchanged.").font(.caption).foregroundStyle(.secondary)
+                }
+                if let renameError { Text(renameError).foregroundStyle(.red).font(.callout) }
+                HStack {
+                    Button("Cancel") { renameRequest = nil }
+                    if displayName(request.item, course: request.course) != request.item.title {
+                        Button("Restore original") { saveRename(request, reset: true) }
+                    }
+                    Spacer()
+                    Button("Save") { saveRename(request) }.buttonStyle(.borderedProminent)
+                        .disabled(renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }.padding(24).presentationDetents([.medium, .large])
+        }
+        .alert("Original name", isPresented: Binding(get: { originalName != nil }, set: { if !$0 { originalName = nil } })) {
+            Button("OK") { originalName = nil }
+        } message: { Text(originalName ?? "") }
         .sheet(item: $materialDeletion) { request in
             VStack(alignment: .leading, spacing: 16) {
                 Label(request.personal ? "Delete permanently?" : "Remove local downloads?", systemImage: "trash")
@@ -1670,6 +1738,8 @@ struct MoodleScreen: View {
                 }
                 if let course = model.currentCourse {
                     Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                    
+                    Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
                     if let saved = currentSaved {
                         let materials = saved.entries.filter { !$0.link.isFolder }
                         Text("Version \(saved.version) · \(materials.filter { offline.isViewed($0.url, course: saved.url) }.count)/\(materials.count) viewed")
@@ -1743,7 +1813,10 @@ struct MoodleScreen: View {
                                     .frame(width: 44, height: 44)
                                     .background((item.isCourse ? Color.blue : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
+                                    Text(displayName(item)).font(.body.weight(.medium)).foregroundStyle(.primary)
+                                    if displayName(item) != item.title && item.url.scheme != "campus-local" {
+                                        Label("Renamed Moodle item", systemImage: "pencil").font(.caption).foregroundStyle(.secondary)
+                                    }
                                     Text(item.isCourse ? (item.hidden == true ? "Hidden course" : "Course") : materialKind(item))
                                         .font(.caption).foregroundStyle(.secondary)
                                     if let saved = currentSaved, let entry = offline.entry(item.url, in: saved), !item.isFolder {
@@ -1765,7 +1838,10 @@ struct MoodleScreen: View {
                         }
                         }
                             .contextMenu {
-                                    if item.url.scheme == "campus-local" && (item.url.host == "pdf" || item.isPersonalFolder) {
+                                    if !item.isCourse, item.note == nil, let course = model.currentCourse {
+                                        renameActions(item, course: course.url)
+                                    }
+                                    if item.url.scheme == "campus-local" && (["pdf", "file"].contains(item.url.host ?? "") || item.isPersonalFolder) {
                                         Button(role: .destructive) {
                                             requestMaterialDeletion(item, course: nil)
                                         } label: { Label(item.isFolder ? "Delete personal folder" : "Delete personal PDF", systemImage: "trash") }
@@ -1781,7 +1857,8 @@ struct MoodleScreen: View {
                                         Button("Open activity on Moodle") { model.open(item.url) }.disabled(!offline.online)
                                     } else {
                                         Button { requestFolder(in: item) } label: { Label("New folder here", systemImage: "folder.badge.plus") }
-                                        Button { importPDFs(into: item) } label: { Label("Import PDFs into folder", systemImage: "doc.badge.plus") }
+                                        Button { importPDFs(into: item) } label: { Label("Import files into folder", systemImage: "doc.badge.plus") }
+                                        Button { importDirectory(into: item) } label: { Label("Import folder here", systemImage: "folder.badge.plus") }
                                     }
                                 }
                                 if item.isCourse {
@@ -1799,7 +1876,7 @@ struct MoodleScreen: View {
                                 }
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                if item.url.scheme == "campus-local" && (item.url.host == "pdf" || item.isPersonalFolder) {
+                                if item.url.scheme == "campus-local" && (["pdf", "file"].contains(item.url.host ?? "") || item.isPersonalFolder) {
                                     Button { requestMaterialDeletion(item, course: nil) } label: { Label("Delete", systemImage: "trash") }.tint(.red)
                                 } else if !item.isCourse, item.note == nil, let saved = currentSaved, item.url.scheme == "https",
                                           item.isFolder || offline.entry(item.url, in: saved).flatMap({ offline.localURL($0, course: saved) }) != nil {
@@ -1822,7 +1899,7 @@ struct MoodleScreen: View {
                                 Label("New folder here", systemImage: "folder.badge.plus").font(.caption)
                             }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
                             Button { importPDFs(into: item) } label: {
-                                    Label("Import PDFs here", systemImage: "doc.badge.plus").font(.caption)
+                                    Label("Import files here", systemImage: "doc.badge.plus").font(.caption)
                                 }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
                                                             }
                             if let children = folderChildren(item) {
@@ -1869,10 +1946,18 @@ struct MoodleScreen: View {
         } catch { materialError = error.localizedDescription }
         newFolderParent = nil; newFolderCourse = nil
     }
+    private func importDirectory(into folder: MoodleLink?) {
+        guard let course = model.currentCourse else { return }
+        importTarget = folder
+        importCourseURL = course.url
+        importingDirectory = true
+        pickingPDFs = true
+    }
     private func importPDFs(into folder: MoodleLink) {
         guard folder.isFolder, let course = model.currentCourse else { return }
         importTarget = folder
         importCourseURL = course.url
+        importingDirectory = false
         pickingPDFs = true
     }
     private func requestMaterialDeletion(_ item: MoodleLink, course: OfflineMoodleCourse?) {
@@ -1882,7 +1967,7 @@ struct MoodleScreen: View {
     private func openItem(_ item: MoodleLink) {
         if item.url.scheme == "campus-local" {
             if let file = importedPDFs.file(item.url) { model.preview = file }
-            else { materialError = "This imported PDF is not available on this device." }
+            else { materialError = "This imported file is not available on this device." }
             return
         }
         if item.isCourse {
@@ -1980,7 +2065,7 @@ struct MoodleScreen: View {
         let path = item.url.path
         if item.isPersonalFolder { return "Personal folder · Available offline" }
         if item.isPageActivity { return "Moodle page · Text and materials" }
-        if item.url.scheme == "campus-local" { return "Personal PDF · Available offline" }
+        if item.url.scheme == "campus-local" { return "Personal file · Available offline" }
         if path.hasPrefix("/pluginfile.php/") || path.contains("/mod/resource/") { return "Document" }
         if path.contains("/mod/folder/") || path == "/course/section.php" { return "Folder / section" }
         if path.contains("/mod/assign/") { return "Assignment" }

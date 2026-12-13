@@ -132,7 +132,9 @@ struct LoginScreen: View {
                 Text("CampusStream uses the official university sign-in. Saved credentials remain in Apple Keychain; manual verification may be required.")
                     .font(.footnote).foregroundStyle(.secondary).padding()
                 WebPanel(url: URL(string: "https://tum.live/login")!, state: web, onLoaded: {
-                    guard web.host == "tum.live" else { return }
+                    // Manual sign-in stays open until the user presses Continue.
+                    guard web.automaticPending, web.host == "tum.live",
+                          let url = web.webView?.url, !url.path.hasPrefix("/login") else { return }
                     Task { await verify(automatic: true) }
                 })
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary).padding(8) }
@@ -140,8 +142,7 @@ struct LoginScreen: View {
                     HStack { if checking { ProgressView().tint(.white) }; Text("I've signed in — continue").bold() }.frame(maxWidth: .infinity)
                 }.buttonStyle(.borderedProminent).disabled(checking).padding()
             }.navigationTitle("TUM sign in")
-                .task { await verify(automatic: true) }
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { store.showLogin = false } } }
         }
     }
     private func verify(automatic: Bool = false) async {
@@ -152,7 +153,15 @@ struct LoginScreen: View {
                 if !automatic { web.showManualLogin(); message = "No active TUM Live session yet. Finish signing in above." }
                 return
             }
-            dismiss(); await store.refresh()
+            // Refresh before dismissing. A SwiftUI .task can be cancelled when
+            // the sheet disappears, leaving account/course data half loaded.
+            await store.refresh()
+            guard !Task.isCancelled, store.account != nil, store.error == nil else {
+                web.showManualLogin()
+                message = store.error ?? "Could not finish loading your courses. Try Continue again."
+                return
+            }
+            store.showLogin = false
         } catch { if !automatic { web.showManualLogin(); message = "Sign-in could not be verified. \(error.localizedDescription)" } }
     }
 }

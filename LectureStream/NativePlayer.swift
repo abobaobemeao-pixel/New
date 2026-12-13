@@ -570,6 +570,9 @@ struct PlayerScreen: View {
                             }
                         }.padding(.horizontal)
                         Divider().padding(.horizontal)
+                        CampusPlayerLectureNotes(video: video, playback: playback, scope: downloads.scope)
+                            .padding(.horizontal)
+                        Divider().padding(.horizontal)
                         Text("More lectures").font(.headline).padding(.horizontal)
                         ForEach(Array(store.videos.filter { $0.courseSlug == video.courseSlug && $0.id != video.id }.prefix(8))) { next in
                             VStack(alignment: .leading, spacing: 6) {
@@ -662,5 +665,50 @@ private struct CustomSpeedSheet: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
         }
+    }
+}
+
+
+@MainActor private struct CampusPlayerLectureNotes: View {
+    let video: Video
+    @ObservedObject var playback: NativePlayback
+    let scope: String
+    @ObservedObject private var notes = CampusLectureTextStore.shared
+    @State private var expanded = true
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Lecture notes", systemImage: "note.text").font(.headline)
+                Spacer()
+                Button {
+                    expanded.toggle()
+                } label: { Image(systemName: expanded ? "chevron.up" : "chevron.down") }
+                    .accessibilityLabel(expanded ? "Hide lecture notes" : "Show lecture notes")
+            }
+            if expanded {
+                HStack {
+                    Button {
+                        let time = playback.player.currentTime().seconds
+                        guard time.isFinite, time >= 0, time < Double(Int.max) else { return }
+                        let n = Int(time)
+                        let stamp = String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60)
+                        let old = notes.text(video.id, scope: scope)
+                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", lectureID: video.id, scope: scope)
+                    } label: { Label("Timestamp", systemImage: "clock") }
+                    .buttonStyle(.bordered)
+                    Spacer()
+                    CampusLectureNoteHistory(lectureID: video.id, scope: scope)
+                }
+                TextEditor(text: notes.binding(video.id, scope: scope))
+                    .frame(minHeight: 180)
+                    .padding(5)
+                    .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.25)))
+                if let warning = notes.warning {
+                    Text(warning).font(.caption).foregroundStyle(.red)
+                } else {
+                    Text("Saved automatically · USB sync when enabled").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        }.padding(.vertical, 8)
     }
 }

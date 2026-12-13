@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.4.9"
-    CURRENT_PROJECT_VERSION: "15"
+    MARKETING_VERSION: "0.5.0"
+    CURRENT_PROJECT_VERSION: "16"
 targets:
   LectureStream:
     type: application
@@ -20,6 +20,21 @@ targets:
         UIBackgroundModes: [audio]
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: PDF
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [com.adobe.pdf]
+          - CFBundleTypeName: GoodNotes export
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Alternate
+            LSItemContentTypes: [de.lecturestream.goodnotes-export]
+        UTImportedTypeDeclarations:
+          - UTTypeIdentifier: de.lecturestream.goodnotes-export
+            UTTypeDescription: GoodNotes export
+            UTTypeConformsTo: [public.data, public.content]
+            UTTypeTagSpecification:
+              public.filename-extension: [goodnotes]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: de.lecturestream.app

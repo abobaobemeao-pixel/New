@@ -51,6 +51,23 @@ private enum CampusNotesError: LocalizedError {
     @Published private(set) var records: [CampusNoteRecord] = []
     @Published private(set) var usbEnabled = UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled")
     @Published private(set) var usbStatus = "Automatic USB sync is off."
+    @Published private(set) var returnNotice = ""
+    @Published private(set) var pendingReturns: [URL] = []
+    private var returnSamples: [URL: ReturnSample] = [:]
+    private struct ReturnSample: Equatable {
+        let size: Int
+        let date: Date
+    }
+    private var pendingDirectory: URL { root.appendingPathComponent("PendingReturns", isDirectory: true) }
+    private var handoffDirectory: URL { root.appendingPathComponent("GoodNotesHandoff", isDirectory: true) }
+    private var returnDirectory: URL {
+        #if os(iOS)
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("GoodNotes Return", isDirectory: true)
+        #else
+        return root.deletingLastPathComponent().appendingPathComponent("GoodNotes Return", isDirectory: true)
+        #endif
+    }
     private var usbPrepared = false
     private var usbFailures = Set<String>()
     private var lastUSBPublish = Date.distantPast
@@ -111,6 +128,7 @@ private enum CampusNotesError: LocalizedError {
             let directory = root.appendingPathComponent(old.id, isDirectory: true)
                 .appendingPathComponent(v.id, isDirectory: true)
             try? FileManager.default.removeItem(at: directory)
+            try? FileManager.default.removeItem(at: handoffDirectory.appendingPathComponent(old.id, isDirectory: true).appendingPathComponent(v.id, isDirectory: true))
         }
     }
     private static func hash(_ data: Data) -> String {
@@ -153,6 +171,136 @@ private enum CampusNotesError: LocalizedError {
         return name.isEmpty || name == "." || name == ".." ? "Document" : name
     }
     func record(_ id: String?) -> CampusNoteRecord? { records.first { $0.id == id } }
+    // A readable title plus a stable full document identifier. Preserve the
+    // prefix in GoodNotes; the title can be edited without losing association.
+    private func taggedName(_ record: CampusNoteRecord, ext: String) -> String {
+        let scalars = Self.safeTitle(record.title).unicodeScalars.prefix(32)
+        let short = String(String.UnicodeScalarView(scalars))
+        return "CS-" + record.id + " - " + short + "." + ext
+    }
+    func returnID(_ filename: String) -> String? {
+        guard filename.count >= 67, filename.prefix(3).lowercased() == "cs-" else { return nil }
+        let id = String(filename.dropFirst(3).prefix(64)).lowercased()
+        return Self.isDigest(id) && record(id) != nil ? id : nil
+    }
+    func handoff(_ version: CampusNoteVersion, in record: CampusNoteRecord) -> URL? {
+        guard let source = url(version, in: record) else { return nil }
+        do {
+            // Share a separate tagged copy, not the current library file.
+            let folder = handoffDirectory.appendingPathComponent(record.id, isDirectory: true)
+                .appendingPathComponent(version.id, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let target = folder.appendingPathComponent(taggedName(record, ext: version.ext))
+            if !FileManager.default.fileExists(atPath: target.path) {
+                let data = try read(source, maximum: maxBytes)
+                try validate(data, version: version)
+                try data.write(to: target, options: .atomic)
+            }
+            return target
+        } catch { returnNotice = "Could not prepare GoodNotes copy: " + error.localizedDescription; return nil }
+    }
+    func dismissReturnNotice() { returnNotice = "" }
+    private func ensureReturnFolders() throws {
+        for folder in [returnDirectory, pendingDirectory] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+    }
+    private func refreshPendingReturns() {
+        let fm = FileManager.default
+        let folders = (try? fm.contentsOfDirectory(at: pendingDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        let files = folders.flatMap { folder -> [URL] in
+            guard UUID(uuidString: folder.lastPathComponent) != nil,
+                  (try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory) == true else { return [] }
+            return (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles])) ?? []
+        }.filter { ["pdf", "goodnotes"].contains($0.pathExtension.lowercased()) }
+        if pendingReturns != files { pendingReturns = files.sorted { $0.path < $1.path } }
+    }
+    private func stageReturn(_ source: URL) throws -> URL {
+        guard source.isFileURL, ["pdf", "goodnotes"].contains(source.pathExtension.lowercased()) else { throw CampusNotesError.unsupported }
+        let access = source.startAccessingSecurityScopedResource()
+        defer { if access { source.stopAccessingSecurityScopedResource() } }
+        let info = try source.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true else { throw CampusNotesError.invalid }
+        let bytes = try read(source, maximum: maxBytes)
+        let ext = source.pathExtension.lowercased()
+        if ext == "pdf", bytes.prefix(1024).range(of: Data("%PDF-".utf8)) == nil { throw CampusNotesError.invalid }
+        try ensureReturnFolders()
+        let folder = pendingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let target = folder.appendingPathComponent(source.lastPathComponent)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            try bytes.write(to: target, options: .atomic)
+            if let date = info.contentModificationDate {
+                try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: target.path)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+        refreshPendingReturns()
+        return target
+    }
+    func acceptReturn(_ source: URL) {
+        do {
+            let staged = try stageReturn(source)
+            if let id = returnID(staged.lastPathComponent) { try assignReturn(staged, to: id) }
+            else { returnNotice = "Export received. Open GoodNotes & study notes and assign the file to its lecture." }
+        } catch { returnNotice = "GoodNotes return: " + error.localizedDescription }
+    }
+    func assignReturn(_ file: URL, to id: String) throws {
+        guard pendingReturns.contains(file), let item = record(id) else { throw CampusNotesError.missing }
+        let changed = try importAnnotation(file, documentID: id)
+        try FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        refreshPendingReturns()
+        returnNotice = changed ? "Saved latest notes for \(item.title)." : "Identical or older notes ignored for \(item.title)."
+        if usbEnabled { returnNotice += " Ready for USB sync." }
+    }
+    func discardReturn(_ file: URL) throws {
+        guard pendingReturns.contains(file) else { throw CampusNotesError.missing }
+        try FileManager.default.removeItem(at: file.deletingLastPathComponent())
+        refreshPendingReturns()
+    }
+    func returnTick() {
+        do {
+            try ensureReturnFolders()
+            refreshPendingReturns()
+            // Retry matched files from an interrupted import; keep unknown
+            // filenames for explicit assignment instead of guessing.
+            for file in pendingReturns.prefix(20) {
+                if let id = returnID(file.lastPathComponent) {
+                    do { try assignReturn(file, to: id) }
+                    catch { returnNotice = "A return could not be saved: " + error.localizedDescription }
+                }
+            }
+            let fm = FileManager.default
+            let files = try fm.contentsOfDirectory(at: returnDirectory, includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+            var next: [URL: ReturnSample] = [:]
+            for file in files.prefix(100) where ["pdf", "goodnotes"].contains(file.pathExtension.lowercased()) {
+                let values = try file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true,
+                      let size = values.fileSize, size > 0, let date = values.contentModificationDate else { continue }
+                let sample = ReturnSample(size: size, date: date)
+                next[file] = sample
+                // Wait for two matching foreground samples. Never consume a
+                // partially written export or delete it before staging succeeds.
+                guard returnSamples[file] == sample else { continue }
+                do {
+                    let staged = try stageReturn(file)
+                    let after = try file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                    guard after.fileSize == size, after.contentModificationDate == date else {
+                        try discardReturn(staged)
+                        next.removeValue(forKey: file)
+                        continue
+                    }
+                    try fm.removeItem(at: file)
+                    next.removeValue(forKey: file)
+                    if let id = returnID(staged.lastPathComponent) { try assignReturn(staged, to: id) }
+                    else { returnNotice = "Export received. Choose its lecture in GoodNotes & study notes." }
+                } catch { returnNotice = "GoodNotes return: " + error.localizedDescription }
+            }
+            returnSamples = next
+        } catch { returnNotice = "GoodNotes return folder: " + error.localizedDescription }
+    }
     private func read(_ url: URL, maximum: Int) throws -> Data {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -373,6 +521,7 @@ private enum CampusNotesError: LocalizedError {
     func remove(_ item: CampusNoteRecord) throws {
         try saveIndex(records.filter { $0.id != item.id })
         try? FileManager.default.removeItem(at: root.appendingPathComponent(item.id, isDirectory: true))
+        try? FileManager.default.removeItem(at: handoffDirectory.appendingPathComponent(item.id, isDirectory: true))
         // Deletions are local only; a still-present copy on the peer can return.
         if let files = try? FileManager.default.contentsOfDirectory(at: outgoing, includingPropertiesForKeys: nil) {
             for file in files where file.lastPathComponent.hasPrefix(item.id + "-") && file.pathExtension == "json" {
@@ -397,12 +546,28 @@ private struct CampusNoteTransfer: FileDocument {
 // automatically when it becomes active again.
 @MainActor struct CampusUSBObserver: ViewModifier {
     @Environment(\.scenePhase) private var phase
+    @StateObject private var library = CampusNoteLibrary.shared
     func body(content: Content) -> some View {
         content.task(id: phase) {
             guard phase == .active else { return }
             while !Task.isCancelled {
-                CampusNoteLibrary.shared.usbTick()
+                library.returnTick()
+                library.usbTick()
                 do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { break }
+            }
+        }
+        .onOpenURL { url in
+            guard url.isFileURL else { return }
+            library.acceptReturn(url)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !library.returnNotice.isEmpty {
+                HStack(spacing: 10) {
+                    Image(systemName: "square.and.arrow.down")
+                    Text(library.returnNotice).font(.caption).frame(maxWidth: .infinity, alignment: .leading)
+                    Button { library.dismissReturnNotice() } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(.plain).accessibilityLabel("Dismiss import message")
+                }.padding(10).background(.regularMaterial)
             }
         }
     }
@@ -421,6 +586,8 @@ private struct CampusNoteTransfer: FileDocument {
     @State private var exportDocument: CampusNoteTransfer?
     @State private var message = ""
     @State private var removing: CampusNoteRecord?
+    @State private var assigningReturn: URL?
+    @State private var deletingReturn: URL?
     private var item: CampusNoteRecord? { library.record(selection) }
 
     var body: some View {
@@ -436,9 +603,29 @@ private struct CampusNoteTransfer: FileDocument {
                 } else {
                     List {
                         Section {
-                            Text("Open a copy in GoodNotes 5. When finished, export it as PDF or .goodnotes to Files, then import that export here. The current Moodle original is kept separately from your notes. Only the newest PDF and editable GoodNotes export are retained.")
+                            Text("Open a tagged copy in GoodNotes 5 and keep its CS- identifier at the start of the notebook name. Export all pages as PDF or .goodnotes. CampusStream matches the identifier, keeps only the newest export, and prepares it for USB sync.")
                                 .font(.callout).foregroundStyle(.secondary)
                             if !message.isEmpty { Text(message).font(.callout) }
+                            if !library.returnNotice.isEmpty { Text(library.returnNotice).font(.callout) }
+                        }
+                        Section("Quick return from GoodNotes") {
+                            #if os(iOS)
+                            Text("In GoodNotes, export all pages, select PDF, then choose CampusStream in the share menu if offered. Otherwise use Save to Files → On My iPad → CampusStream → GoodNotes Return. The folder is created automatically. For editable .goodnotes exports, use the same folder if direct sharing is unavailable.")
+                            #else
+                            Text("Export the tagged notebook to the GoodNotes Return folder, or import it manually below. Use the same tagged filename.")
+                            #endif
+                            Text("Files saved to this dedicated folder are consumed after safe staging. Matching and import run while CampusStream is active; unmatched exports stay in the assignment queue. The original Moodle PDF is never replaced by annotations.").font(.caption).foregroundStyle(.secondary)
+                            Button("Check return folder now") { library.returnTick() }
+                            ForEach(library.pendingReturns, id: \.self) { pending in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(pending.lastPathComponent).font(.callout).lineLimit(2)
+                                    HStack {
+                                        Button("Assign to lecture…") { assigningReturn = pending }
+                                            .disabled(library.records.isEmpty)
+                                        Button("Discard", role: .destructive) { deletingReturn = pending }
+                                    }.buttonStyle(.borderless)
+                                }
+                            }
                         }
                         Section("Study documents") {
                             ForEach(library.records) { record in
@@ -458,7 +645,7 @@ private struct CampusNoteTransfer: FileDocument {
                         if let item {
                             Section(item.title) {
                                 if let original = item.versions.first(where: { $0.kind == "original" }),
-                                   let url = library.url(original, in: item) {
+                                   let url = library.handoff(original, in: item) {
                                     goodNotesButton(url, title: "Open original in GoodNotes")
                                 }
                                 Button {
@@ -476,7 +663,9 @@ private struct CampusNoteTransfer: FileDocument {
                                             Text(version.date.formatted(date: .abbreviated, time: .shortened)).font(.caption).foregroundStyle(.secondary)
                                             HStack {
                                                 if version.ext == "pdf" { Button("View PDF") { preview = url }.buttonStyle(.borderless) }
-                                                goodNotesButton(url, title: "Open in GoodNotes")
+                                                if let tagged = library.handoff(version, in: item) {
+                                                    goodNotesButton(tagged, title: "Open in GoodNotes")
+                                                }
                                                 Spacer()
                                                 ShareLink(item: url)
                                             }
@@ -518,6 +707,7 @@ private struct CampusNoteTransfer: FileDocument {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
         }
         .task {
+            library.returnTick()
             if let file {
                 do { selection = try library.register(file) }
                 catch { message = error.localizedDescription }
@@ -540,6 +730,27 @@ private struct CampusNoteTransfer: FileDocument {
             switch result {
             case .success: message = "Transfer saved. Copy it through Finder or Files."
             case .failure(let error): message = error.localizedDescription
+            }
+        }
+        .confirmationDialog("Choose the original lecture", isPresented: Binding(get: { assigningReturn != nil }, set: { if !$0 { assigningReturn = nil } })) {
+            ForEach(library.records) { record in
+                Button(record.title) {
+                    if let file = assigningReturn {
+                        do { try library.assignReturn(file, to: record.id); selection = record.id }
+                        catch { message = error.localizedDescription }
+                    }
+                    assigningReturn = nil
+                }
+            }
+            Button("Cancel", role: .cancel) { assigningReturn = nil }
+        }
+        .confirmationDialog("Discard this unassigned export?", isPresented: Binding(get: { deletingReturn != nil }, set: { if !$0 { deletingReturn = nil } })) {
+            Button("Discard", role: .destructive) {
+                if let file = deletingReturn {
+                    do { try library.discardReturn(file) }
+                    catch { message = error.localizedDescription }
+                }
+                deletingReturn = nil
             }
         }
         .confirmationDialog("Remove this local study document and all its versions?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {

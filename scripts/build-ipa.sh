@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+bash scripts/build-av.sh iphoneos
 swift scripts/create-icon.swift LectureStream/Assets.xcassets/AppIcon.appiconset/AppIcon.png
 xcodegen generate
 build_dir="$PWD/build"
@@ -15,6 +16,8 @@ test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:0' "$app/Info.plist")"
 test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:1' "$app/Info.plist")" = 2
 echo "Verified iPhone and iPad support"
 xcrun lipo "$app/LectureStream" -verify_arch arm64
+cp build/av-iphoneos/COPYING.LGPLv2.1 "$app/FFmpeg-LICENSE.txt"
+echo 'Includes unmodified FFmpeg libraries under LGPL 2.1 or later. See the accompanying source and rebuild files.' > "$app/FFmpeg.txt"
 rm -rf "$build_dir/Payload"
 mkdir -p "$build_dir/Payload"
 ditto "$app" "$build_dir/Payload/LectureStream.app"

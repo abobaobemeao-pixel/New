@@ -6,7 +6,7 @@ settings:
   base:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.6.7"
-    CURRENT_PROJECT_VERSION: "33"
+    CURRENT_PROJECT_VERSION: "34"
 packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git
@@ -44,6 +44,10 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: de.lecturestream.app
+        SWIFT_OBJC_BRIDGING_HEADER: LectureStream/Remux.h
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/build/av-iphoneos/include"
+        LIBRARY_SEARCH_PATHS: "$(inherited) $(SRCROOT)/build/av-iphoneos/lib"
+        OTHER_LDFLAGS: "$(inherited) -lavformat -lavcodec -lavutil -lz -liconv -lbz2 -framework CoreFoundation -framework CoreVideo -framework CoreMedia -framework VideoToolbox -framework AudioToolbox -framework Security"
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: CampusStream

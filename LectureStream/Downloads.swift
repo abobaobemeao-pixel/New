@@ -36,14 +36,24 @@ struct OfflineLecture: Codable, Identifiable {
     var id: Int { video.id }
 }
 private enum OfflineError: LocalizedError {
-    case unavailable, invalidMedia, badResponse, busy, http(Int)
+    case busy, unavailable, invalidMedia, badResponse, unsupportedStream, assemblyFailed, presentationUnavailable, liveLecture, streamMismatch
+    case remuxFailed(Int32), http(Int), invalidPlaylist, incompletePlaylist
     var errorDescription: String? {
         switch self {
-        case .unavailable: return "Downloads are not available for this lecture or your current TUM session."
-        case .invalidMedia: return "The server did not return a playable video file."
-        case .badResponse: return "The download was refused or interrupted. Try signing in again or retry later."
         case .busy: return "Finish or cancel the current download first."
-        case .http(let code): return "TUM Live download returned HTTP \(code). Check sign-in or retry."
+        case .remuxFailed(let code): return "MP4 conversion failed (FFmpeg code \(code)). The recording may be incomplete or unsupported."
+        case .http(let code):
+            return code == 401 || code == 403 ? "Access denied (HTTP \(code)). Sign in again and retry." : "Media server returned HTTP \(code)."
+        case .invalidPlaylist: return "Expected a video playlist. Check your sign-in and retry."
+        case .incompletePlaylist: return "This recording is still being processed. Try again later."
+        case .liveLecture: return "The lecture is still live. Only completed recordings can be saved."
+        case .streamMismatch: return "TUM Live returned a different lecture ID."
+        case .presentationUnavailable: return "No presentation stream is available for this lecture."
+        case .unavailable: return "This lecture is not available for offline viewing."
+        case .invalidMedia: return "The server did not return a playable video file."
+        case .badResponse: return "The download was refused or interrupted."
+        case .unsupportedStream: return "This stream uses an unsupported playlist format."
+        case .assemblyFailed: return "The downloaded segments could not be assembled into an MP4."
         }
     }
 }
@@ -63,58 +73,6 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             safe.setValue(nil, forHTTPHeaderField: "Authorization")
         }
         completionHandler(safe)
-    }
-}
-
-// Delegate callbacks and continuation setup run on the main queue.
-private final class OfflineHLS: NSObject, AVAssetDownloadDelegate, @unchecked Sendable {
-    private var location: URL?
-    private var completion: CheckedContinuation<URL, Error>?
-    private let report: @Sendable (Double?) -> Void
-
-    init(report: @escaping @Sendable (Double?) -> Void) { self.report = report }
-
-    @MainActor func save(url: URL, title: String, cookies: [HTTPCookie]) async throws -> URL {
-        try Task.checkCancellation()
-        let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPCookiesKey: cookies])
-        let configuration = URLSessionConfiguration.background(withIdentifier: "de.lecturestream.hls." + UUID().uuidString)
-        configuration.isDiscretionary = false
-        configuration.sessionSendsLaunchEvents = false
-        let session = AVAssetDownloadURLSession(configuration: configuration, assetDownloadDelegate: self, delegateQueue: .main)
-        defer { session.finishTasksAndInvalidate() }
-        let task = session.makeAssetDownloadTask(downloadConfiguration: AVAssetDownloadConfiguration(asset: asset, title: title))
-        return try await withTaskCancellationHandler(operation: {
-            try await withCheckedThrowingContinuation { continuation in
-                completion = continuation
-                task.resume()
-                if Task.isCancelled { task.cancel() }
-            }
-        }, onCancel: { task.cancel() })
-    }
-
-    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, willDownloadTo location: URL) {
-        self.location = location
-    }
-    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didFinishDownloadingTo location: URL) {
-        self.location = location
-    }
-    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange,
-                    totalTimeRangesLoaded loadedTimeRanges: [NSValue], timeRangeExpectedToLoad: CMTimeRange) {
-        let total = timeRangeExpectedToLoad.duration.seconds
-        let loaded = loadedTimeRanges.reduce(0.0) { $0 + $1.timeRangeValue.duration.seconds }
-        if total.isFinite, total > 0, loaded.isFinite { report(min(0.99, max(0, loaded / total))) }
-    }
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let completion else { return }
-        self.completion = nil
-        if let error {
-            if let location { try? FileManager.default.removeItem(at: location) }
-            completion.resume(throwing: error)
-        } else if let location {
-            completion.resume(returning: location)
-        } else {
-            completion.resume(throwing: OfflineError.invalidMedia)
-        }
     }
 }
 
@@ -168,15 +126,6 @@ private final class OfflineHLS: NSObject, AVAssetDownloadDelegate, @unchecked Se
         let url = home.appendingPathComponent(path).resolvingSymlinksInPath()
         guard url.path.hasPrefix(home.path + "/"), url.pathExtension == "movpkg" else { return nil }
         return url
-    }
-    private nonisolated static func packageSize(_ url: URL) throws -> Int64 {
-        guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { throw OfflineError.invalidMedia }
-        var bytes: Int64 = 0
-        for case let file as URL in files {
-            let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-            if info.isRegularFile == true { bytes += Int64(info.fileSize ?? 0) }
-        }
-        return bytes
     }
     func localURL(for video: Video) -> URL? {
         guard let item = items.first(where: { $0.id == video.id && $0.video.courseSlug == video.courseSlug }) else { return nil }
@@ -295,51 +244,32 @@ private final class OfflineHLS: NSObject, AVAssetDownloadDelegate, @unchecked Se
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             var exclude = URLResourceValues(); exclude.isExcludedFromBackup = true
             try folder.setResourceValues(exclude)
-            let destination: URL
-            var packagePath: String?
+            let filename = UUID().uuidString + ".mp4"
+            let destination = folder.appendingPathComponent(filename)
+            staged = destination
             if playlist {
-                guard let final = http.url, safeURL(final.absoluteString) != nil else { throw OfflineError.badResponse }
-                let eligible = session.configuration.httpCookieStorage?.cookies(for: final) ?? []
-                let downloader = OfflineHLS(report: delegate.report)
-                destination = try await downloader.save(url: final, title: video.lecture.title, cookies: eligible)
-                staged = destination
-                let path = destination.resolvingSymlinksInPath().path
-                guard path.hasPrefix(home.path + "/"), destination.pathExtension == "movpkg" else { throw OfflineError.invalidMedia }
-                packagePath = String(path.dropFirst(home.path.count + 1))
+                try await assemble(url: url, destination: destination, session: session, cookies: cookies, ticket: ticket, initial: (temporary, http))
             } else {
-                destination = folder.appendingPathComponent(UUID().uuidString + ".mp4")
-                staged = destination
                 try FileManager.default.moveItem(at: temporary, to: destination)
             }
             try Task.checkCancellation()
             guard token == ticket else { return }
-            if !playlist {
-                try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
-            }
+            #if os(iOS)
+            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
+            #endif
             let asset = AVURLAsset(url: destination)
             let playable = try await asset.load(.isPlayable)
-            if !playlist {
-                let tracks = try await asset.loadTracks(withMediaType: .video)
-                guard !tracks.isEmpty else { throw OfflineError.invalidMedia }
-            }
+            let tracks = try await asset.loadTracks(withMediaType: .video)
             let duration = try await asset.load(.duration)
-            guard playable, duration.seconds.isFinite, duration.seconds > 0 else { throw OfflineError.invalidMedia }
+            guard playable, !tracks.isEmpty, duration.seconds.isFinite, duration.seconds > 0 else { throw OfflineError.invalidMedia }
             try Task.checkCancellation()
             guard token == ticket else { return }
-            let bytes: Int64
-            if playlist {
-                guard asset.assetCache?.isPlayableOffline == true else { throw OfflineError.invalidMedia }
-                bytes = try await Task.detached(priority: .utility) { try Self.packageSize(destination) }.value
-                try Task.checkCancellation()
-                guard token == ticket else { return }
-            } else {
-                let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
-                bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
-            }
+            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+            let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
             guard bytes > 0 else { throw OfflineError.invalidMedia }
             if let previous = items.first(where: { $0.id == video.id }), let old = storedURL(previous), old != destination { try? FileManager.default.removeItem(at: old) }
             items.removeAll { $0.id == video.id }
-            items.insert(OfflineLecture(video: video.localCopy, variant: option.friendlyName, filename: destination.lastPathComponent, bytes: bytes, packagePath: packagePath), at: 0)
+            items.insert(OfflineLecture(video: video.localCopy, variant: option.friendlyName, filename: filename, bytes: bytes), at: 0)
             save()
             completed = true
             message = "Download complete."
@@ -353,6 +283,203 @@ private final class OfflineHLS: NSObject, AVAssetDownloadDelegate, @unchecked Se
             }
         }
     }
+    private func assemble(url: URL, destination: URL, session: URLSession, cookies: [HTTPCookie], ticket: UUID, initial: (URL, HTTPURLResponse)) async throws {
+        let work = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: work) }
+        
+        let redirect = TransferDelegate { _ in }
+        func request(_ url: URL) throws -> URLRequest {
+            guard safeURL(url.absoluteString) != nil else { throw OfflineError.unsupportedStream }
+            var request = URLRequest(url: url)
+            request.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+            request.setValue(TUMAPI.base.absoluteString + "/", forHTTPHeaderField: "Referer")
+            
+            let eligible = cookies.filter { cookie in
+                let domain = cookie.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+                let host = url.host?.lowercased() ?? ""
+                let path = url.path
+                return (host == domain || (cookie.domain.hasPrefix(".") && host.hasSuffix("." + domain))) &&
+                       (path == cookie.path || (path.hasPrefix(cookie.path) && (cookie.path.hasSuffix("/") || path.dropFirst(cookie.path.count).first == "/"))) &&
+                       (cookie.expiresDate.map { $0 > Date() } ?? true)
+            }
+            for (key, value) in HTTPCookie.requestHeaderFields(with: eligible) { request.setValue(value, forHTTPHeaderField: key) }
+            return request
+        }
+        
+        func checked(_ response: URLResponse) throws -> URL {
+            guard let http = response as? HTTPURLResponse, let final = http.url, safeURL(final.absoluteString) != nil else { throw OfflineError.badResponse }
+            guard http.statusCode == 200 else { throw OfflineError.http(http.statusCode) }
+            return final
+        }
+        
+        func resolve(_ value: String, _ base: URL) throws -> URL {
+            guard let result = URL(string: value, relativeTo: base)?.absoluteURL, safeURL(result.absoluteString) != nil else { throw OfflineError.unsupportedStream }
+            return result
+        }
+        
+        func attributes(_ line: String, _ name: String) -> String? {
+            let pattern = "(?:^|[:,])" + name + #"=(?:"([^"]*)"|([^,]*))"#
+            guard let regex = try? NSRegularExpression(pattern: pattern), let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else { return nil }
+            for index in 1...2 { if let range = Range(match.range(at: index), in: line) { return String(line[range]) } }
+            return nil
+        }
+        
+        func playlist(_ url: URL, first: (URL, HTTPURLResponse)? = nil) async throws -> ([String], URL) {
+            let data: Data
+            let response: URLResponse
+            if let first {
+                data = try Data(contentsOf: first.0, options: .mappedIfSafe)
+                response = first.1
+            } else {
+                (data, response) = try await session.data(for: request(url), delegate: redirect)
+            }
+            let final = try checked(response)
+            guard data.count <= 8_000_000, let text = String(data: data, encoding: .utf8) else { throw OfflineError.unsupportedStream }
+            let lines = text.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+            guard lines.first == "#EXTM3U" else { throw OfflineError.invalidPlaylist }
+            guard !lines.contains(where: { $0.hasPrefix("#EXT-X-SESSION-KEY") || ($0.hasPrefix("#EXT-X-KEY:") && attributes($0, "METHOD") != "NONE") }) else { throw OfflineError.unsupportedStream }
+            return (lines, final)
+        }
+        
+        var media = try await playlist(url, first: initial)
+        var audio: ([String], URL)?
+        if media.0.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") }) {
+            let variants = media.0.indices.filter { media.0[$0].hasPrefix("#EXT-X-STREAM-INF:") && $0 + 1 < media.0.count && !media.0[$0 + 1].hasPrefix("#") }
+            guard let best = variants.max(by: { (Int(attributes(media.0[$0], "BANDWIDTH") ?? "0") ?? 0) < (Int(attributes(media.0[$1], "BANDWIDTH") ?? "0") ?? 0) }) else { throw OfflineError.unsupportedStream }
+            if let group = attributes(media.0[best], "AUDIO") {
+                let renditions = media.0.filter { $0.hasPrefix("#EXT-X-MEDIA:") && attributes($0, "TYPE") == "AUDIO" && attributes($0, "GROUP-ID") == group }
+                if let chosen = renditions.first(where: { attributes($0, "DEFAULT") == "YES" }) ?? renditions.first, let uri = attributes(chosen, "URI") {
+                    audio = try await playlist(resolve(uri, media.1))
+                }
+            }
+            media = try await playlist(resolve(media.0[best + 1], media.1))
+        }
+        
+        let playlists = [media] + (audio.map { [$0] } ?? [])
+        guard playlists.allSatisfy({ $0.0.contains("#EXT-X-ENDLIST") }) else { throw OfflineError.incompletePlaylist }
+        guard playlists.allSatisfy({ !$0.0.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") || $0.hasPrefix("#EXT-X-GAP") }) }) else { throw OfflineError.unsupportedStream }
+        let total = playlists.reduce(0) { $0 + $1.0.filter { !$0.hasPrefix("#") || $0.hasPrefix("#EXT-X-MAP:") }.count }
+        guard total > 0 else { throw OfflineError.unsupportedStream }
+        
+        var done = 0
+        var cached: [URL: String] = [:]
+        
+        func fetch(_ uri: String, base: URL) async throws -> String {
+            try Task.checkCancellation()
+            let remote = try resolve(uri, base)
+            let name: String
+            if let existing = cached[remote] {
+                name = existing
+            } else {
+                let ext = remote.pathExtension.lowercased()
+                name = UUID().uuidString + "." + (["ts", "m4s", "mp4", "aac", "mp3", "m4a"].contains(ext) ? ext : "ts")
+                for attempt in 0..<3 {
+                    do {
+                        let (temp, response) = try await session.download(for: request(remote), delegate: redirect)
+                        defer { try? FileManager.default.removeItem(at: temp) }
+                        _ = try checked(response)
+                        try Task.checkCancellation()
+                        try FileManager.default.moveItem(at: temp, to: work.appendingPathComponent(name))
+                        
+                        try await Task.sleep(nanoseconds: 50_000_000)
+                        
+                        break
+                    } catch {
+                        try Task.checkCancellation()
+                        if attempt == 2 { throw error }
+                        try await Task.sleep(nanoseconds: UInt64(attempt + 1) * 1_000_000_000)
+                    }
+                }
+                cached[remote] = name
+            }
+            done += 1
+            if token == ticket { progress = 0.95 * Double(done) / Double(total) }
+            return name
+        }
+        
+        var inputs: [URL] = []
+        for (index, item) in playlists.enumerated() {
+            guard item.0.filter({ $0.hasPrefix("#EXT-X-MAP:") }).count <= 1 else { throw OfflineError.unsupportedStream }
+            
+            let fragmented = item.0.contains { $0.hasPrefix("#EXT-X-MAP:") }
+            let firstURI = item.0.first { !$0.hasPrefix("#") } ?? ""
+            let firstURL = try resolve(firstURI, item.1)
+            let ext = fragmented ? "mp4" : (firstURL.pathExtension.lowercased() == "aac" ? "aac" : "ts")
+            let joined = work.appendingPathComponent("joined-\(index).\(ext)")
+            guard FileManager.default.createFile(atPath: joined.path, contents: nil) else { throw OfflineError.assemblyFailed }
+            
+            let writer = try FileHandle(forWritingTo: joined)
+            defer { try? writer.close() }
+            
+            var previous: (url: URL, end: UInt64)?
+            func append(_ uri: String, range: String?) async throws {
+                let remote = try resolve(uri, item.1)
+                let name = try await fetch(uri, base: item.1)
+                let reader = try FileHandle(forReadingFrom: work.appendingPathComponent(name))
+                defer { try? reader.close() }
+                let size = try reader.seekToEnd()
+                guard size > 0 else { throw OfflineError.invalidMedia }
+                var start: UInt64 = 0
+                var count = size
+                if let range {
+                    let fields = range.split(separator: "@", omittingEmptySubsequences: false)
+                    guard let first = fields.first, let length = UInt64(first), length > 0 else { throw OfflineError.unsupportedStream }
+                    if fields.count == 2, let offset = UInt64(fields[1]) { start = offset }
+                    else if fields.count == 1, let last = previous, last.url == remote { start = last.end }
+                    else { throw OfflineError.unsupportedStream }
+                    guard start <= size, length <= size - start else { throw OfflineError.invalidMedia }
+                    count = length
+                    previous = (remote, start + length)
+                } else { previous = nil }
+                try reader.seek(toOffset: start)
+                while count > 0 {
+                    try Task.checkCancellation()
+                    guard let bytes = try reader.read(upToCount: Int(min(count, 1_048_576))), !bytes.isEmpty else { throw OfflineError.invalidMedia }
+                    try writer.write(contentsOf: bytes)
+                    count -= UInt64(bytes.count)
+                }
+            }
+
+            var sawMedia = false
+            var pendingRange: String?
+            for line in item.0 {
+                if line == "#EXT-X-DISCONTINUITY" && sawMedia {
+                    throw OfflineError.unsupportedStream
+                } else if line.hasPrefix("#EXT-X-MAP:") {
+                    guard !sawMedia, let uri = attributes(line, "URI") else { throw OfflineError.unsupportedStream }
+                    try await append(uri, range: attributes(line, "BYTERANGE"))
+                } else if line.hasPrefix("#EXT-X-BYTERANGE:") {
+                    guard pendingRange == nil else { throw OfflineError.unsupportedStream }
+                    pendingRange = String(line.dropFirst("#EXT-X-BYTERANGE:".count))
+                } else if !line.hasPrefix("#") {
+                    sawMedia = true
+                    try await append(line, range: pendingRange)
+                    pendingRange = nil
+                }
+            }
+            guard sawMedia, pendingRange == nil else { throw OfflineError.unsupportedStream }
+            try writer.synchronize()
+            inputs.append(joined)
+        }
+        
+        try Task.checkCancellation()
+        try await Self.remux(inputs: inputs, destination: destination)
+        if token == ticket { progress = 1 }
+    }
+
+    // The local-only FFmpeg library runs off the UI actor. Calling it from the
+    // current task lets its packet loop observe cancellation before cleanup.
+    nonisolated static func remux(inputs: [URL], destination: URL) async throws {
+        guard (1...2).contains(inputs.count), inputs.allSatisfy({ $0.isFileURL }),
+              destination.isFileURL else { throw OfflineError.invalidMedia }
+        try Task.checkCancellation()
+        let audio: String? = inputs.count == 2 ? inputs[1].path : nil
+        let result = CSRemux(inputs[0].path, audio, destination.path) { Task.isCancelled ? 1 : 0 }
+        try Task.checkCancellation()
+        guard result >= 0 else { throw OfflineError.remuxFailed(result) }
+    }
+
     func remove(_ item: OfflineLecture) {
         if let url = storedURL(item) { try? FileManager.default.removeItem(at: url) }
         items.removeAll { $0.id == item.id }
@@ -425,7 +552,7 @@ struct DownloadProgressRow: View {
             Text(downloads.activeVideo?.lecture.title ?? "Downloading").font(.subheadline.bold())
             if let progress = downloads.progress {
                 ProgressView(value: progress)
-                Text(progress.formatted(.percent.precision(.fractionLength(0)))).font(.caption).foregroundStyle(.secondary)
+                Text(progress >= 0.95 && progress < 1 ? "Preparing MP4…" : progress.formatted(.percent.precision(.fractionLength(0)))).font(.caption).foregroundStyle(.secondary)
             } else { ProgressView("Downloading…") }
             Button("Cancel download", role: .destructive) { downloads.cancel() }.font(.footnote)
         }

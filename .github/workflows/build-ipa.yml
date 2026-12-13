@@ -7,18 +7,45 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  media:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        sdk: [iphoneos, macosx]
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version
-      - run: brew install xcodegen
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: build/av-${{ matrix.sdk }}
+          key: av8-${{ matrix.sdk }}-${{ hashFiles('scripts/build-av.sh') }}
+      - name: Compile local-only FFmpeg libraries
+        run: bash scripts/build-av.sh ${{ matrix.sdk }}
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: build/av-${{ matrix.sdk }}
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+      - name: Test mobile MP4 conversion with AVFoundation
+        if: matrix.sdk == 'macosx'
+        run: bash scripts/test-mobile-remux.sh
+      - if: matrix.sdk == 'iphoneos'
+        run: brew install xcodegen
       - name: Build unsigned iPhone and iPad IPA
-        run: bash scripts/build-ipa.sh
-      - name: Upload IPA
-        uses: actions/upload-artifact@v4
+        if: matrix.sdk == 'iphoneos'
+        run: |
+          bash scripts/build-ipa.sh
+          mkdir -p build/Source
+          git archive --format=zip -o build/Source/CampusStream.zip HEAD
+          cp build/av-iphoneos/{source.tar.gz,COPYING.LGPLv2.1} build/Source/
+      - uses: actions/upload-artifact@v4
+        if: matrix.sdk == 'iphoneos'
         with:
           name: LectureStream-IPA
-          path: build/LectureStream.ipa
+          path: |
+            build/LectureStream.ipa
+            build/Source/
           if-no-files-found: error

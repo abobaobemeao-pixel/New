@@ -78,7 +78,7 @@ import AVFoundation
                         let n = Int(time)
                         let stamp = String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60)
                         let old = notes.text(video.id, scope: scope)
-                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", lectureID: video.id, scope: scope)
+                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", lectureID: video.id, scope: scope, video: video)
                     } label: { Label("Timestamp", systemImage: "clock") }
                 }
                 if floating {
@@ -106,7 +106,7 @@ import AVFoundation
                     Button("Dock notes") { panels.dock() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                TextEditor(text: notes.binding(video.id, scope: scope))
+                TextEditor(text: notes.binding(video, scope: scope))
                     .font(.body).padding(5)
                     .frame(minHeight: 100)
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
@@ -118,6 +118,7 @@ import AVFoundation
                 Text("Saved automatically · USB sync when enabled").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }.padding(12)
+            .task(id: video.id) { notes.register([video], scope: scope) }
     }
 }
 

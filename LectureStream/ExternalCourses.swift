@@ -5,6 +5,8 @@ import ZIPFoundation
 import CryptoKit
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
 #endif
 
 private struct ExternalCategory: Codable, Identifiable {
@@ -467,16 +469,17 @@ private enum ExternalZIP {
             }
         }
         .task { await library.prepareProgress() }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.zip], allowsMultipleSelection: false) { result in
-            do {
-                guard let url = try result.get().first else { return }
+        .sheet(isPresented: $importing) {
+            ExternalCourseZIPPicker { url in
+                importing = false
+                guard let url else { return }
                 let targetCategory = category
                 Task {
                     if let id = await library.importZIP(url, category: targetCategory) {
                         selection = id; expanded = []; search = ""; exported = nil
                     }
                 }
-            } catch { library.error = error.localizedDescription }
+            }
         }
         .alert("Create category", isPresented: $addCategory) {
             TextField("Category name", text: $categoryName)
@@ -505,3 +508,38 @@ private enum ExternalZIP {
         } message: { Text(library.error ?? "") }
     }
 }
+
+
+#if os(iOS)
+// Use a dedicated UIKit document picker rather than competing with the
+// enclosing Moodle view's SwiftUI PDF fileImporter.
+private struct ExternalCourseZIPPicker: UIViewControllerRepresentable {
+    let onPick: (URL?) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onPick: onPick) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.zip], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {
+        context.coordinator.onPick = onPick
+    }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        var onPick: (URL?) -> Void
+        init(onPick: @escaping (URL?) -> Void) { self.onPick = onPick }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            onPick(urls.first)
+        }
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onPick(nil)
+        }
+    }
+}
+#endif

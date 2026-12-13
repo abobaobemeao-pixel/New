@@ -16,7 +16,7 @@ import AVFoundation
 }
 private enum Destination: String, CaseIterable, Identifiable {
     case home = "Home", live = "Live now", enrolled = "My courses", courses = "All courses"
-    case saved = "Watch later", history = "History", downloads = "Downloads"
+    case saved = "Watch later", history = "History", downloads = "Downloads", pinnedCourses = "Pinned courses", pinnedLectures = "Pinned lectures"
     var id: String { rawValue }
     var icon: String {
         switch self {
@@ -25,6 +25,8 @@ private enum Destination: String, CaseIterable, Identifiable {
         case .enrolled: return "graduationcap"
         case .courses: return "rectangle.stack"
         case .saved: return "bookmark"
+        case .pinnedCourses: return "pin.fill"
+        case .pinnedLectures: return "pin"
         case .history: return "clock.arrow.circlepath"
         case .downloads: return "arrow.down.circle"
         }
@@ -34,6 +36,8 @@ struct DesktopRoot: View {
     @EnvironmentObject private var store: Store
     @EnvironmentObject private var downloads: DownloadStore
     @StateObject private var playback = NativePlayback()
+    @ObservedObject private var workspace = LectureWorkspace.shared
+    @State private var showLectureSidebar = true
     var active = true
     var onBrowseMoodle: () -> Void = {}
     var onRestoreLecture: () -> Void = {}
@@ -46,9 +50,10 @@ struct DesktopRoot: View {
     @State private var confirmSignOut = false
     @State private var deleting: OfflineLecture?
     private var current: Destination { destination ?? .home }
-    private var browsingCourses: Bool { current == .enrolled || current == .courses }
+    private var browsingCourses: Bool { current == .enrolled || current == .courses || current == .pinnedCourses }
     private var courseList: [Course] {
-        (current == .enrolled ? store.enrolled : store.courses)
+        let source = current == .pinnedCourses ? workspace.courses(downloads.scope) : (current == .enrolled ? store.enrolled : store.courses)
+        return source
             .filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -57,15 +62,15 @@ struct DesktopRoot: View {
         switch current {
         case .home: base = store.videos
         case .live: base = store.liveVideos
-        case .enrolled, .courses: base = courseLectures
+        case .enrolled, .courses, .pinnedCourses: base = courseLectures
+        case .pinnedLectures: base = workspace.lectures(downloads.scope)
         case .saved: base = store.library.saved
         case .history: base = store.library.history
         case .downloads: base = downloads.items.map(\.video)
         }
         return base.filter { search.isEmpty || $0.lecture.title.localizedCaseInsensitiveContains(search) || $0.courseName.localizedCaseInsensitiveContains(search) }
     }
-    var body: some View {
-        NavigationSplitView {
+    private var navigationSidebar: some View {
             List(selection: $destination) {
                 Section("Discover") {
                     ForEach([Destination.home, .live, .enrolled, .courses]) { item in
@@ -73,7 +78,7 @@ struct DesktopRoot: View {
                     }
                 }
                 Section("Library") {
-                    ForEach([Destination.saved, .history, .downloads]) { item in
+                    ForEach([Destination.pinnedCourses, .pinnedLectures, .saved, .history, .downloads]) { item in
                         Label(item.rawValue, systemImage: item.icon).tag(item)
                     }
                 }
@@ -90,19 +95,42 @@ struct DesktopRoot: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading).padding(14)
                 }.navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 260)
-        } detail: {
-            HSplitView {
-                browser.frame(minWidth: 270, idealWidth: 380)
-                if let video = store.player {
-                    DesktopPlayer(video: video, playback: playback, active: active, onBrowseMoodle: onBrowseMoodle, onRestoreLecture: onRestoreLecture).frame(minWidth: 440)
-                } else {
-                    VStack(spacing: 14) {
-                        Image(systemName: "play.rectangle").font(.system(size: 62, weight: .light)).foregroundStyle(.secondary)
-                        Text("Your campus, on demand").font(.title2.bold())
-                        Text("Choose a lecture to start watching.").foregroundStyle(.secondary)
-                    }.frame(maxWidth: .infinity, maxHeight: .infinity).frame(minWidth: 440)
+    }
+    private var lectureDetail: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button { showLectureSidebar.toggle() } label: {
+                    Label(showLectureSidebar ? "Hide lecture list" : "Show lecture list", systemImage: "sidebar.left")
+                }.help("Toggle course and lecture list")
+                Spacer()
+            }.padding(.horizontal, 12).padding(.vertical, 6)
+            Divider()
+            HStack(spacing: 0) {
+                if showLectureSidebar || store.player == nil {
+                    browser.frame(width: 310)
+                    Divider()
                 }
+                playerPane.frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+    @ViewBuilder private var playerPane: some View {
+        if let video = store.player {
+            DesktopPlayer(video: video, playback: playback, active: active,
+                onBrowseMoodle: onBrowseMoodle, onRestoreLecture: onRestoreLecture)
+        } else {
+            VStack(spacing: 14) {
+                Image(systemName: "play.rectangle").font(.system(size: 62, weight: .light)).foregroundStyle(.secondary)
+                Text("Your campus, on demand").font(.title2.bold())
+                Text("Choose a lecture to start watching.").foregroundStyle(.secondary)
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+    var body: some View {
+        NavigationSplitView {
+            navigationSidebar
+        } detail: {
+            lectureDetail
         }
         .navigationSplitViewStyle(.balanced)
         .toolbar {
@@ -129,8 +157,8 @@ struct DesktopRoot: View {
             syncPlayback()
         }
         .onChange(of: destination) { _, _ in resetCourse(); search = "" }
-        .onChange(of: store.player?.id) { _, _ in syncPlayback() }
-        .onChange(of: downloads.scope) { _, _ in resetCourse(); syncPlayback() }
+        .onChange(of: store.player?.id) { _, _ in LectureNotesPanelController.shared.close(); syncPlayback() }
+        .onChange(of: downloads.scope) { _, scope in LectureNotesPanelController.shared.closeIfDifferentAccount(scope); resetCourse(); syncPlayback() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in playback.stop() }
         .sheet(isPresented: $store.showLogin) { LoginScreen().frame(width: 740, height: 660) }
         .confirmationDialog("Sign out and remove this account’s offline videos?", isPresented: $confirmSignOut) {
@@ -194,7 +222,7 @@ struct DesktopRoot: View {
             }.padding(16)
             Divider()
             if browsingCourses && course == nil {
-                if courseList.isEmpty { emptyState("No courses", "Select another semester, refresh, or sign in.") }
+                if courseList.isEmpty { emptyState("No courses", current == .pinnedCourses ? "Pin courses from My courses or All courses." : "Select another semester, refresh, or sign in.") }
                 else {
                     ScrollView {
                         LazyVStack(spacing: 8) {
@@ -207,9 +235,13 @@ struct DesktopRoot: View {
                                             Text(item.semester?.label ?? "Course").font(.caption).foregroundStyle(.secondary)
                                         }
                                         Spacer()
+                                        if workspace.isPinned(item, scope: downloads.scope) { Image(systemName: "pin.fill").foregroundStyle(Color.accentColor) }
                                         Image(systemName: "chevron.right").foregroundStyle(.secondary)
                                     }.padding(10).contentShape(Rectangle())
                                 }.buttonStyle(.plain).background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
+                                .contextMenu {
+                                    Button(workspace.isPinned(item, scope: downloads.scope) ? "Unpin course" : "Pin course") { workspace.toggle(item, scope: downloads.scope) }
+                                }
                             }
                         }.padding(12)
                     }
@@ -221,8 +253,9 @@ struct DesktopRoot: View {
                     LazyVStack(spacing: 9) {
                         ForEach(videos) { video in
                             Button { store.open(video) } label: {
-                                LectureTile(video: video, selected: store.player?.id == video.id, offline: downloads.localURL(for: video) != nil)
+                                LectureTile(video: video, selected: store.player?.id == video.id, offline: downloads.localURL(for: video) != nil, pinned: workspace.isPinned(video, scope: downloads.scope))
                             }.buttonStyle(.plain).contextMenu {
+                                Button(workspace.isPinned(video, scope: downloads.scope) ? "Unpin lecture" : "Pin lecture") { workspace.toggle(video, scope: downloads.scope) }
                                 Button(store.isSaved(video) ? "Remove from watch later" : "Save to watch later") { store.toggle(video) }
                                 if let item = downloads.items.first(where: { $0.id == video.id }), current == .downloads {
                                     Button("Delete download", role: .destructive) { deleting = item }
@@ -247,7 +280,7 @@ struct DesktopRoot: View {
         search = ""
         courseError = nil
         courseLectures = selected.recordings.map { Video(lecture: $0, courseName: selected.name, courseSlug: selected.slug) }
-        guard let term = store.selectedSemester ?? selected.semester else { return }
+        guard let term = selected.semester ?? store.selectedSemester else { return }
         courseLoading = true
         Task {
             defer { if course?.id == selected.id { courseLoading = false } }
@@ -268,6 +301,7 @@ private struct LectureTile: View {
     let video: Video
     let selected: Bool
     let offline: Bool
+    var pinned = false
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "play.circle.fill")
@@ -277,6 +311,7 @@ private struct LectureTile: View {
                 Text(video.lecture.title).font(.subheadline.bold()).lineLimit(2).foregroundStyle(.primary)
                 Text(video.courseName).font(.caption).lineLimit(2).foregroundStyle(.secondary)
                 HStack(spacing: 5) {
+                    if pinned { Image(systemName: "pin.fill").foregroundStyle(Color.accentColor) }
                     if offline { Image(systemName: "checkmark.circle.fill").foregroundStyle(.green).help("Available offline") }
                     if let date = video.lecture.date { Text(date.formatted(date: .abbreviated, time: .omitted)).foregroundStyle(.secondary) }
                 }.font(.caption2)
@@ -299,6 +334,8 @@ private struct DesktopPlayer: View {
     var active = true
     var onBrowseMoodle: () -> Void = {}
     var onRestoreLecture: () -> Void = {}
+    @ObservedObject private var workspace = LectureWorkspace.shared
+    @State private var showLectureNotes = true
     @State private var pipActive = false
     @State private var browseRequested = false
     @State private var pipNotice: String?
@@ -306,10 +343,20 @@ private struct DesktopPlayer: View {
     @State private var showCustomSpeed = false
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
     var body: some View {
+        VSplitView {
+            playerContent.frame(minHeight: 280)
+            if showLectureNotes {
+                LectureTextNotes(video: video, scope: downloads.scope, playback: playback)
+                    .frame(minHeight: 130, idealHeight: 210)
+            }
+        }
+    }
+    private var playerContent: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Label("Now watching", systemImage: "play.rectangle").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                 Spacer()
+                Button { showLectureNotes.toggle() } label: { Label(showLectureNotes ? "Hide notes" : "Show notes", systemImage: "note.text") }
                 Button { store.player = nil } label: { Image(systemName: "xmark.circle.fill").font(.title2) }.buttonStyle(.plain).help("Close lecture")
             }.padding(14)
             ZStack {
@@ -328,9 +375,9 @@ private struct DesktopPlayer: View {
                     VStack {
                         HStack {
                             Button { playback.skip(-10) } label: { Image(systemName: "gobackward.10").font(.title2) }
-                                .help("Back 10 seconds (←)").keyboardShortcut(.leftArrow, modifiers: [])
+                                .help("Back 10 seconds (←)")
                             Button { playback.skip(10) } label: { Image(systemName: "goforward.10").font(.title2) }
-                                .help("Forward 10 seconds (→)").keyboardShortcut(.rightArrow, modifiers: [])
+                                .help("Forward 10 seconds (→)")
                             Spacer()
                         }
                         Spacer()
@@ -407,6 +454,9 @@ private struct DesktopPlayer: View {
                         } label: { Label(playback.selected?.title ?? "Video source", systemImage: "rectangle.on.rectangle") }
                     }
                     HStack {
+                        Button { workspace.toggle(video, scope: downloads.scope) } label: {
+                            Label(workspace.isPinned(video, scope: downloads.scope) ? "Pinned" : "Pin lecture", systemImage: workspace.isPinned(video, scope: downloads.scope) ? "pin.fill" : "pin")
+                        }
                         Button { store.toggle(video) } label: {
                             Label(store.isSaved(video) ? "Saved" : "Watch later", systemImage: store.isSaved(video) ? "bookmark.fill" : "bookmark")
                         }

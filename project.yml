@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.6.2"
-    CURRENT_PROJECT_VERSION: "28"
+    MARKETING_VERSION: "0.6.3"
+    CURRENT_PROJECT_VERSION: "29"
 packages:
   ZIPFoundation:
     url: https://github.com/weichsel/ZIPFoundation.git

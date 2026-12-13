@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import PDFKit
+import PencilKit
 import UniformTypeIdentifiers
 import UIKit
 import QuickLook
@@ -1738,14 +1739,15 @@ private struct MoodleFileSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showNotes = false
     @State private var replacement: MoodleFile?
-    @State private var markup: CampusMarkupSession?
+    @StateObject private var markup = CampusInlineMarkup()
     @State private var markupError: String?
+    @State private var discardMarkup = false
     private var current: MoodleFile { replacement ?? file }
     var body: some View {
         NavigationStack {
             Group {
                 if current.url.pathExtension.lowercased() == "pdf" {
-                    MoodlePDFReader(url: current.url).id(current.url)
+                    MoodlePDFReader(url: current.url, markup: markup)
                 } else if QLPreviewController.canPreview(current.url as NSURL) {
                     MoodleQuickLook(url: current.url)
                 } else {
@@ -1758,9 +1760,20 @@ private struct MoodleFileSheet: View {
                 }
             }.navigationTitle(current.readerTitle).navigationBarTitleDisplayMode(.inline)
                 .toolbar {
-                    ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button(markup.editing ? "Cancel" : "Done") {
+                            if markup.editing { discardMarkup = true } else { dismiss() }
+                        }
+                    }
                     ToolbarItemGroup(placement: .primaryAction) {
-                        if current.url.pathExtension.lowercased() == "pdf" {
+                        if markup.editing {
+                            Button("Save") {
+                                do {
+                                    if let saved = try markup.save() { replacement = saved }
+                                    markup.end()
+                                } catch { markupError = error.localizedDescription }
+                            }.fontWeight(.semibold)
+                        } else if current.url.pathExtension.lowercased() == "pdf" {
                             if let alternate = CampusStudyPDF.alternate(current) {
                                 Button {
                                     replacement = alternate
@@ -1770,30 +1783,19 @@ private struct MoodleFileSheet: View {
                                 .accessibilityLabel(current.isAnnotation ? "View original PDF" : "View annotated PDF")
                             }
                             Button {
-                                do { markup = try CampusMarkupSession.begin(current) }
+                                do { try markup.begin(current) }
                                 catch { markupError = error.localizedDescription }
                             } label: { Label("Markup", systemImage: "pencil.tip.crop.circle") }
                             Button { showNotes = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                         }
-                        ShareLink(item: current.url)
+                        if !markup.editing { ShareLink(item: current.url) }
                     }
                 }
-                .fullScreenCover(item: $markup) { session in
-                    VStack(spacing: 0) {
-                        HStack {
-                            Button("Close") { markup = nil; session.cleanUp() }
-                            Spacer()
-                            Text("Markup · Latest annotated PDF").font(.caption)
-                        }.padding(.horizontal).padding(.vertical, 8)
-                        CampusNativeMarkup(session: session) { edited in
-                            do {
-                                replacement = try session.save(edited)
-                            } catch { markupError = error.localizedDescription }
-                            markup = nil
-                            session.cleanUp()
-                        }
-                    }.interactiveDismissDisabled(true)
+                .confirmationDialog("Discard unsaved drawing changes?", isPresented: $discardMarkup) {
+                    Button("Discard changes", role: .destructive) { markup.end() }
+                    Button("Keep editing", role: .cancel) {}
                 }
+                .onDisappear { markup.end() }
                 .alert("Markup", isPresented: Binding(get: { markupError != nil }, set: { if !$0 { markupError = nil } })) {
                     Button("OK") { markupError = nil }
                 } message: { Text(markupError ?? "") }
@@ -1920,6 +1922,7 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
 
 private struct MoodlePDFReader: View {
     let url: URL
+    @ObservedObject var markup: CampusInlineMarkup
     @State private var document: PDFDocument?
     @State private var page = 1
     @State private var count = 0
@@ -1935,8 +1938,8 @@ private struct MoodlePDFReader: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if let document, count > 0 {
-                if showSearch {
+            if let document = markup.document ?? document, document.pageCount > 0 {
+                if showSearch && !markup.editing {
                     HStack(spacing: 10) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                         TextField("Find in document", text: $query)
@@ -1954,10 +1957,14 @@ private struct MoodlePDFReader: View {
                         }
                     }.padding(12).background(.bar)
                 }
-                MoodlePDFSurface(document: document, page: $page, selection: target, revision: targetRevision)
+                MoodlePDFSurface(document: document, page: $page, selection: markup.editing ? nil : target, revision: targetRevision, markup: markup)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 HStack(spacing: 16) {
-                    if showSearch {
+                    if markup.editing {
+                        Text("Page \(page) of \(document.pageCount)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
+                        Spacer()
+                        Text("Draw with Apple Pencil · scroll with fingers").font(.caption).foregroundStyle(.secondary)
+                    } else if showSearch {
                         Button { jump(selectedMatch - 1) } label: { Image(systemName: "chevron.up") }
                             .disabled(matches.isEmpty).accessibilityLabel("Previous match")
                         Spacer()
@@ -1982,11 +1989,16 @@ private struct MoodlePDFReader: View {
                     description: Text("Use Share to open the file in another PDF reader."))
             }
         }
-        .task {
-            if document == nil {
-                let loaded = PDFDocument(url: url)
-                document = loaded
-                count = loaded?.pageCount ?? 0
+        .task(id: url) {
+            let loaded = PDFDocument(url: url)
+            document = loaded
+            count = loaded?.pageCount ?? 0
+            matches = []; target = nil; query = ""; targetRevision += 1
+        }
+        .onChange(of: markup.editing) { _, editing in
+            if editing {
+                searchFocused = false; showSearch = false
+                matches = []; target = nil; query = ""; targetRevision += 1
             }
         }
         .task(id: query) { await find(query) }
@@ -2035,10 +2047,12 @@ private struct MoodlePDFSurface: UIViewRepresentable {
     @Binding var page: Int
     let selection: PDFSelection?
     let revision: Int
+    let markup: CampusInlineMarkup
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
     func makeUIView(context: Context) -> PDFView {
         let view = PDFView()
         view.backgroundColor = .secondarySystemBackground
+        view.pageOverlayViewProvider = markup
         view.document = document
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -2050,13 +2064,30 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         ) { [weak view, weak coordinator = context.coordinator] _ in
             guard let view, let current = view.currentPage, let doc = view.document else { return }
             let number = doc.index(for: current) + 1
-            DispatchQueue.main.async { if coordinator?.parent.page != number { coordinator?.parent.page = number } }
+            DispatchQueue.main.async {
+                guard view.document === doc else { return }
+                if coordinator?.parent.page != number { coordinator?.parent.page = number }
+                coordinator?.parent.markup.focus(page: current)
+            }
         }
         return view
     }
     func updateUIView(_ view: PDFView, context: Context) {
         context.coordinator.parent = self
-        if view.document !== document { view.document = document; view.autoScales = true }
+        if view.document !== document {
+            let oldPage = view.currentPage.flatMap { view.document?.index(for: $0) } ?? max(0, page - 1)
+            let zoom = view.scaleFactor
+            let wasAuto = view.autoScales
+            view.document = document
+            view.autoScales = wasAuto
+            if !wasAuto && zoom.isFinite { view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, zoom)) }
+            if document.pageCount > 0, let destination = document.page(at: min(max(0, oldPage), document.pageCount - 1)) {
+                view.go(to: destination)
+            }
+            context.coordinator.appliedRevision = -1
+        }
+        view.isInMarkupMode = markup.editing
+        if markup.editing, let current = view.currentPage { markup.focus(page: current) }
         guard context.coordinator.appliedRevision != revision else { return }
         context.coordinator.appliedRevision = revision
         if let selection {
@@ -2082,28 +2113,139 @@ private struct MoodlePDFSurface: UIViewRepresentable {
 }
 
 
-private struct CampusNativeMarkup: UIViewControllerRepresentable {
-    let session: CampusMarkupSession
-    let onSave: (URL) -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(session: session, onSave: onSave) }
-    func makeUIViewController(context: Context) -> UINavigationController {
-        let controller = QLPreviewController()
-        controller.dataSource = context.coordinator
-        controller.delegate = context.coordinator
-        return UINavigationController(rootViewController: controller)
+// PDFKit owns page layout and zoom; PencilKit owns drawing tools. Only
+// our own editable stamps are removed from the working document.
+private final class CampusPencilStamp: PDFAnnotation {
+    var image: CGImage?
+    override func draw(with box: PDFDisplayBox, in context: CGContext) {
+        guard let image else { return }
+        context.saveGState()
+        context.draw(image, in: bounds)
+        context.restoreGState()
     }
-    func updateUIViewController(_ controller: UINavigationController, context: Context) {}
-    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
-        let session: CampusMarkupSession
-        let onSave: (URL) -> Void
-        init(session: CampusMarkupSession, onSave: @escaping (URL) -> Void) {
-            self.session = session; self.onSave = onSave
+}
+@MainActor private final class CampusInlineMarkup: NSObject, ObservableObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate {
+    @Published private(set) var document: PDFDocument?
+    var editing: Bool { document != nil }
+    private var session: CampusMarkupSession?
+    private var drawings: [PDFPage: PKDrawing] = [:]
+    private var canvases: [PDFPage: PKCanvasView] = [:]
+    private let picker = PKToolPicker()
+    private weak var responder: PKCanvasView?
+    private static let drawingKey = PDFAnnotationKey(rawValue: "CampusStreamPencilDrawingV1")
+    private var baseline: [PDFPage: Data] = [:]
+
+    func begin(_ file: MoodleFile) throws {
+        guard !editing else { return }
+        let work = try CampusMarkupSession.begin(file)
+        guard let pdf = PDFDocument(url: work.url), pdf.pageCount > 0, !pdf.isLocked else {
+            work.cleanUp(); throw NSError(domain: "CampusStream.Markup", code: 1, userInfo: [NSLocalizedDescriptionKey: "This PDF could not be opened for drawing."])
         }
-        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
-        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { session.url as NSURL }
-        func previewController(_ controller: QLPreviewController, editingModeFor previewItem: QLPreviewItem) -> QLPreviewItemEditingMode { .createCopy }
-        func previewController(_ controller: QLPreviewController, didSaveEditedCopyOf previewItem: QLPreviewItem, at modifiedContentsURL: URL) {
-            onSave(modifiedContentsURL)
+        session = work
+        for index in 0..<pdf.pageCount {
+            guard let page = pdf.page(at: index) else { continue }
+            for annotation in page.annotations {
+                guard let bytes = annotation.value(forAnnotationKey: Self.drawingKey) as? Data,
+                      let drawing = try? PKDrawing(data: bytes) else { continue }
+                drawings[page] = drawing
+                baseline[page] = drawing.dataRepresentation()
+                page.removeAnnotation(annotation)
+            }
         }
+        document = pdf
+    }
+    func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
+        guard let document, page.document === document else { return nil }
+        if let canvas = canvases[page] { return canvas }
+        let canvas = PKCanvasView(frame: .zero)
+        canvas.backgroundColor = .clear
+        canvas.isOpaque = false
+        canvas.isScrollEnabled = false
+        canvas.drawingPolicy = UIDevice.current.userInterfaceIdiom == .pad ? .pencilOnly : .anyInput
+        canvas.drawing = drawings[page] ?? PKDrawing()
+        canvas.tool = picker.selectedTool
+        canvas.delegate = self
+        picker.addObserver(canvas)
+        canvases[page] = canvas
+        return canvas
+    }
+    func pdfView(_ pdfView: PDFView, willDisplayOverlayView overlayView: UIView, for page: PDFPage) {
+        guard page.document === document else { return }
+        if page === pdfView.currentPage {
+            DispatchQueue.main.async { [weak self] in self?.focus(page: page) }
+        }
+    }
+    func pdfView(_ pdfView: PDFView, willEndDisplayingOverlayView overlayView: UIView, for page: PDFPage) {
+        guard let canvas = overlayView as? PKCanvasView else { return }
+        if page.document === document, canvases[page] === canvas {
+            drawings[page] = canvas.drawing
+            canvases.removeValue(forKey: page)
+        }
+        if responder === canvas {
+            picker.setVisible(false, forFirstResponder: canvas)
+            responder = nil
+        }
+        picker.removeObserver(canvas)
+        canvas.delegate = nil
+    }
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        if let page = canvases.first(where: { $0.value === canvasView })?.key {
+            drawings[page] = canvasView.drawing
+        }
+    }
+    func focus(page: PDFPage) {
+        guard editing, page.document === document,
+              let canvas = canvases[page], canvas.window != nil, responder !== canvas else { return }
+        if let responder { picker.setVisible(false, forFirstResponder: responder) }
+        responder = canvas
+        picker.setVisible(true, forFirstResponder: canvas)
+        canvas.becomeFirstResponder()
+    }
+    func save() throws -> MoodleFile? {
+        guard let session, let document else { return nil }
+        for (page, canvas) in canvases { drawings[page] = canvas.drawing }
+        let modified = drawings.contains { page, drawing in
+            if let old = baseline[page] { return drawing.dataRepresentation() != old }
+            return !drawing.strokes.isEmpty
+        }
+        guard modified else { return nil }
+        var added: [(PDFPage, PDFAnnotation)] = []
+        defer { for (page, annotation) in added { page.removeAnnotation(annotation) } }
+        for (page, drawing) in drawings where !drawing.strokes.isEmpty {
+            let crop = page.bounds(for: .cropBox)
+            // PDFKit overlays use page-local coordinates, including rotation
+            // managed by PDFKit. Flip the drawing's upper-left origin for PDF.
+            let ink = drawing.bounds.intersection(CGRect(origin: .zero, size: crop.size))
+            guard !ink.isNull, !ink.isEmpty, ink.width.isFinite, ink.height.isFinite else { continue }
+            let scale = min(3, 4096 / max(ink.width, ink.height))
+            guard let image = drawing.image(from: ink, scale: scale).cgImage else {
+                throw NSError(domain: "CampusStream.Markup", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not render a drawing."])
+            }
+            let rect = CGRect(x: crop.minX + ink.minX, y: crop.maxY - ink.maxY, width: ink.width, height: ink.height)
+            let stamp = CampusPencilStamp(bounds: rect, forType: .stamp, withProperties: nil)
+            stamp.image = image
+            stamp.shouldPrint = true
+            guard stamp.setValue(drawing.dataRepresentation(), forAnnotationKey: Self.drawingKey) else {
+                throw NSError(domain: "CampusStream.Markup", code: 3, userInfo: [NSLocalizedDescriptionKey: "Could not encode editable drawing data."])
+            }
+            page.addAnnotation(stamp)
+            added.append((page, stamp))
+        }
+        let target = session.url.deletingLastPathComponent().appendingPathComponent("Edited.pdf")
+        guard document.write(to: target) else {
+            throw NSError(domain: "CampusStream.Markup", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not save this PDF. Your drawing remains open."])
+        }
+        return try session.save(target)
+    }
+    func end() {
+        if let responder {
+            picker.setVisible(false, forFirstResponder: responder)
+            responder.resignFirstResponder()
+        }
+        responder = nil
+        for canvas in canvases.values { picker.removeObserver(canvas); canvas.delegate = nil }
+        canvases.removeAll(); drawings.removeAll(); baseline.removeAll()
+        document = nil
+        session?.cleanUp(); session = nil
     }
 }

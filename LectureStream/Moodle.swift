@@ -2398,8 +2398,8 @@ private final class CampusPencilStamp: PDFAnnotation {
         // Explicit black ink, independent of the app's light/dark appearance.
         // Set once per editing session, not when switching PDF pages.
         picker.stateAutosaveName = nil
-        picker.colorUserInterfaceStyle = .light
         picker.overrideUserInterfaceStyle = .light
+        picker.colorUserInterfaceStyle = .light
         picker.selectedTool = PKInkingTool(.pen, color: UIColor(white: 0, alpha: 1), width: 2)
         undoPages.removeAll(); redoPages.removeAll()
         structureChanged = false
@@ -2410,6 +2410,9 @@ private final class CampusPencilStamp: PDFAnnotation {
                 guard let bytes = annotation.value(forAnnotationKey: Self.drawingKey) as? Data,
                       let drawing = try? PKDrawing(data: bytes) else { continue }
                 drawings[page] = drawing
+                // Re-render previously saved ink even if no strokes were changed,
+                // so older dark-mode PDF appearances are repaired on Save.
+                structureChanged = true
                 baseline[page] = drawing.dataRepresentation()
                 page.removeAnnotation(annotation)
             }
@@ -2649,6 +2652,8 @@ private final class CampusPencilStamp: PDFAnnotation {
               let canvas = canvases[page], canvas.window != nil, responder !== canvas else { return }
         if let responder { picker.setVisible(false, forFirstResponder: responder) }
         responder = canvas
+        picker.overrideUserInterfaceStyle = .light
+        picker.colorUserInterfaceStyle = .light
         picker.setVisible(true, forFirstResponder: canvas)
         canvas.becomeFirstResponder()
     }
@@ -2669,7 +2674,11 @@ private final class CampusPencilStamp: PDFAnnotation {
             let ink = drawing.bounds.intersection(CGRect(origin: .zero, size: crop.size))
             guard !ink.isNull, !ink.isEmpty, ink.width.isFinite, ink.height.isFinite else { continue }
             let scale = min(3, 4096 / max(ink.width, ink.height))
-            guard let image = drawing.image(from: ink, scale: scale).cgImage else {
+            var renderedImage: CGImage?
+            UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+                renderedImage = drawing.image(from: ink, scale: scale).cgImage
+            }
+            guard let image = renderedImage else {
                 throw NSError(domain: "CampusStream.Markup", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not render a drawing."])
             }
             let rect = CGRect(x: crop.minX + ink.minX, y: crop.maxY - ink.maxY, width: ink.width, height: ink.height)

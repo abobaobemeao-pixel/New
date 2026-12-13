@@ -1189,6 +1189,7 @@ struct MacMoodleWorkspace: View {
     @State private var includeLarge = false
     @State private var removeCourse: OfflineMoodleCourse?
     @State private var materialError: String?
+    @State private var hideMaterialSidebar = false
     @State private var expandedNotes: Set<String> = []
     @FocusState private var searchFocused: Bool
 
@@ -1414,6 +1415,9 @@ struct MacMoodleWorkspace: View {
                     .allowsHitTesting(!model.nativeMode && !offlineMode && !showExternal)
                     .accessibilityHidden(model.nativeMode || offlineMode || showExternal)
                 if model.nativeMode || offlineMode || showExternal {
+                    if hideMaterialSidebar && model.preview != nil {
+                        reader.frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
                     HSplitView {
                         Group {
                             if showExternal {
@@ -1423,6 +1427,7 @@ struct MacMoodleWorkspace: View {
                         }.frame(minWidth: 310, idealWidth: 430)
                         reader.frame(minWidth: 420)
                     }.background(Color(nsColor: .windowBackgroundColor))
+                    }
                 }
             }
             if !model.nativeMode && !offlineMode {
@@ -1879,6 +1884,9 @@ struct MacMoodleWorkspace: View {
         VStack(spacing: 0) {
             if let file = model.preview {
                 HStack {
+                    Button { hideMaterialSidebar.toggle() } label: {
+                        Image(systemName: "sidebar.left")
+                    }.help(hideMaterialSidebar ? "Show course sidebar" : "Hide course sidebar")
                     Image(systemName: "doc.richtext").foregroundStyle(.secondary)
                     Text(file.readerTitle).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()

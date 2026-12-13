@@ -41,6 +41,11 @@ private struct CampusPDFPlacement: Codable, Equatable {
         if url.scheme == "campus-local", url.host == "folder",
            let id = UUID(uuidString: url.lastPathComponent),
            url.absoluteString == "campus-local://folder/" + id.uuidString.lowercased() { return url.absoluteString }
+        if let course = Self.course(url),
+           let value = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "section" })?.value,
+           let section = Int(value), section >= 0 {
+            return course + "&section=" + String(section)
+        }
         return moodleKey(url, paths: ["/course/section.php", "/mod/folder/view.php"])
     }
     static func validFolderKey(_ key: String) -> Bool {

@@ -1189,6 +1189,9 @@ struct MacMoodleWorkspace: View {
     @State private var includeLarge = false
     @State private var removeCourse: OfflineMoodleCourse?
     @State private var materialError: String?
+    @State private var deletingMaterial: MoodleLink?
+    @State private var deletingFromCourse: OfflineMoodleCourse?
+    @State private var checkboxFile: MoodleFile?
     @State private var hideMaterialSidebar = false
     @State private var expandedNotes: Set<String> = []
     @FocusState private var searchFocused: Bool
@@ -1468,9 +1471,32 @@ struct MacMoodleWorkspace: View {
                 }
             } catch { materialError = error.localizedDescription }
         }
+        .confirmationDialog("Remove this material?", isPresented: Binding(get: { deletingMaterial != nil }, set: { if !$0 { deletingMaterial = nil; deletingFromCourse = nil } }), titleVisibility: .visible) {
+            if let item = deletingMaterial {
+                Button(item.url.scheme == "campus-local" ? "Delete permanently" : "Remove local downloads", role: .destructive) {
+                    let course = deletingFromCourse
+                    deletingMaterial = nil; deletingFromCourse = nil
+                    do {
+                        if item.url.scheme == "campus-local" { try importedPDFs.delete(item.url) }
+                        else if let course { try offline.removeDownloads(item, in: course) }
+                        expandedFolders.remove(item.url)
+                        model.preview = nil
+                    } catch { materialError = error.localizedDescription }
+                }
+            }
+            Button("Cancel", role: .cancel) { deletingMaterial = nil; deletingFromCourse = nil }
+        } message: {
+            Text(deletingMaterial?.url.scheme == "campus-local"
+                ? "This permanently deletes the personal material, including any nested personal files and annotations, and propagates the deletion to your other updated device."
+                : "Only local Moodle downloads are removed. Moodle synchronization can restore them. Personal files and saved annotations are kept.")
+        }
         .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
             Button("OK") { materialError = nil }
         } message: { Text(materialError ?? "") }
+        .sheet(item: $checkboxFile) { file in
+            CampusPDFCheckEditor(file: file, onSave: { model.preview = $0 })
+                .frame(minWidth: 720, minHeight: 560)
+        }
         .sheet(isPresented: $showNoteLibrary) {
             CampusNotesPanel(file: notesContext, onViewPDF: { chosen in
                 model.preview = chosen
@@ -1700,6 +1726,13 @@ struct MacMoodleWorkspace: View {
                                     .font(.title3).foregroundStyle(offline.isViewed(item.url, course: saved.url) ? Color.green : Color.secondary)
                             }.buttonStyle(.borderless).help(item.viewed ? "Mark as not viewed" : "Mark as viewed")
                         }.padding(.vertical, 5)
+                        .contextMenu {
+                            if offline.localURL(item, course: saved) != nil {
+                                Button("Remove download", role: .destructive) {
+                                    deletingFromCourse = saved; deletingMaterial = item.link
+                                }.disabled(offline.busy)
+                            }
+                        }
                     }
                 }.listStyle(.inset)
             } else if offline.courses.isEmpty {
@@ -1833,6 +1866,19 @@ struct MacMoodleWorkspace: View {
                                 }
                                 .padding(.leading, CGFloat(min(row.depth, 8)) * 16)
                                 .contextMenu {
+                                    if item.url.scheme == "campus-local" && (item.url.host == "pdf" || item.isPersonalFolder) {
+                                        Button(role: .destructive) {
+                                            deletingFromCourse = nil
+                                            deletingMaterial = item
+                                        } label: { Label(item.isFolder ? "Delete personal folder" : "Delete personal PDF", systemImage: "trash") }
+                                    } else if !item.isCourse, item.note == nil, let saved = currentSaved, item.url.scheme == "https",
+                                              item.isFolder || offline.entry(item.url, in: saved).flatMap({ offline.localURL($0, course: saved) }) != nil {
+                                        Button(role: .destructive) {
+                                            deletingFromCourse = saved
+                                            deletingMaterial = item
+                                        } label: { Label(item.isFolder ? "Remove folder downloads" : "Remove download", systemImage: "trash") }
+                                        .disabled(offline.busy)
+                                    }
                                     if item.isFolder {
                                     if item.isPageActivity {
                                         Button("Open activity on Moodle") { model.open(item.url) }.disabled(!offline.online)
@@ -1901,6 +1947,7 @@ struct MacMoodleWorkspace: View {
                         .disabled(alternate == nil)
                         .help(alternate == nil ? "The other PDF version is not available on this Mac yet." : "Switch PDF version")
                         .id(importedPDFs.revision)
+                        Button { checkboxFile = file } label: { Label("Fill / tick", systemImage: "checkmark.square") }
                         Button { notesContext = file; showNoteLibrary = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                     }
                     ShareLink(item: file.url)

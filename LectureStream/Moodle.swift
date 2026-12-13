@@ -155,7 +155,7 @@ struct MoodleFile: Identifiable {
         guard CampusUniversityAccount.shared.remembered, !automaticSignInSuppressed, !automaticSignInPending else { return }
         automaticSignInPending = true
         automaticSignInTimeout = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            try? await Task.sleep(nanoseconds: 35_000_000_000)
             guard !Task.isCancelled else { return }
             self?.showManualSignIn()
         }
@@ -182,14 +182,25 @@ struct MoodleFile: Identifiable {
             currentNavigation = web.load(URLRequest(url: target))
             return
         }
-        guard !automaticSignInAttempted, CampusUniversityAccount.trustedIdentityPage(url) else {
+        // Shibboleth may finish an intermediate navigation before redirecting.
+        // Do not permanently suppress login during that handoff.
+        if isMoodle(url), url.path.hasPrefix("/Shibboleth.sso") || url.path.hasPrefix("/auth/shibboleth/") {
+            return
+        }
+        guard CampusUniversityAccount.trustedIdentityPage(url) else {
             showManualSignIn(); return
         }
-        automaticSignInAttempted = true
         Task { [weak self, weak web] in
-            guard let self, let web, self.automaticSignInPending else { return }
+            guard let self, let web, self.automaticSignInPending, web.url == url else { return }
+            // An IdP can return a transient SAML response page without a password.
+            // Leave it alone; the bounded timeout reveals any manual challenge.
+            let hasPassword = (try? await web.evaluateJavaScript("!!document.querySelector('input[type=password]:not([disabled])')")) as? Bool
+            guard self.automaticSignInPending, web.url == url else { return }
+            guard hasPassword == true else { return }
+            guard !self.automaticSignInAttempted else { self.showManualSignIn(); return }
+            self.automaticSignInAttempted = true
             let submitted = await CampusUniversityAccount.shared.submitOfficialLogin(in: web)
-            if !submitted, self.automaticSignInPending { self.showManualSignIn() }
+            if !submitted, self.automaticSignInPending, web.url == url { self.showManualSignIn() }
         }
     }
     @Published private(set) var indexedMaterials: [MoodleLink] = []

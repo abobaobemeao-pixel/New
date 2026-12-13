@@ -48,3 +48,6 @@ Course section links appear at the course root only. Previous/next chapter links
 
 ## 0.5.7 compact lecture list
 The Mac lecture sidebar uses a play icon, actual available lecture name, course, date, and duration/live status instead of decorative video previews. The iPad and iPhone now share the Mac Moodle offline sync and progress functionality. Course downloads and marks remain local to each device.
+
+## 0.5.8 Presentation-first playback
+New online playback sessions prefer the Presentation (slides) stream, followed by Combined, then Camera if the preceding source is not supplied as a valid URL. Manual source switching and playback resume are unchanged. Offline recordings play their downloaded variant. No automatic recovery from a server-side failure of an advertised presentation stream is added.

@@ -156,8 +156,10 @@ enum StreamQuality: String, CaseIterable, Identifiable {
             if let id = result.stream.id, id != video.id { throw PlaybackError.unavailable }
             isLive = result.stream.liveNow ?? (video.lecture.liveNow == true)
             let fields: [(String, [String?])] = [
-                ("Combined", [result.stream.hlsUrl, result.stream.playlistUrl]),
+                // Prefer lecture slides on a fresh playback session.
+                // Keep presentation first before URL deduplication.
                 ("Presentation", [result.stream.playlistUrlPres]),
+                ("Combined", [result.stream.hlsUrl, result.stream.playlistUrl]),
                 ("Camera", [result.stream.playlistUrlCam])
             ]
             var seen = Set<URL>()

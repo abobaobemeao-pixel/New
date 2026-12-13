@@ -19,8 +19,16 @@ struct CoursesView: View {
     }
 }
 struct CourseLink: View {
+    @EnvironmentObject private var downloads: DownloadStore
+    @ObservedObject private var bookmarks = CampusBookmarkStore.shared
     let course: Course
-    var body: some View { NavigationLink { CourseDetail(course: course) } label: { HStack(spacing: 12) { Image(systemName: "books.vertical.fill").foregroundStyle(.tint).frame(width: 40, height: 40).background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10)); VStack(alignment: .leading) { Text(course.name).font(.subheadline.bold()); Text(course.slug).font(.caption).foregroundStyle(.secondary) } }.padding(.vertical, 4) } }
+    var body: some View { NavigationLink { CourseDetail(course: course) } label: { HStack(spacing: 12) { Image(systemName: "books.vertical.fill").foregroundStyle(.tint).frame(width: 40, height: 40).background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10)); VStack(alignment: .leading) { Text(course.name).font(.subheadline.bold()); Text(course.slug).font(.caption).foregroundStyle(.secondary) } }.padding(.vertical, 4) } 
+        .contextMenu {
+            Button { bookmarks.toggle(course, scope: downloads.scope) } label: {
+                Label(bookmarks.contains("course", id: course.id, scope: downloads.scope) ? "Unpin course" : "Pin course", systemImage: "pin")
+            }
+        }
+    }
 }
 struct CourseDetail: View {
     @EnvironmentObject var store: Store
@@ -40,7 +48,7 @@ struct CourseDetail: View {
             }.padding(.vertical)
         }.navigationTitle("Lectures").navigationBarTitleDisplayMode(.inline).task { await load() }.refreshable { await load() }
     }
-    private func load() async { guard let term = store.selectedSemester ?? course.semester else { return }; loading = true; failure = nil; defer { loading = false }; do { details = try await store.api.details(course, fallback: term) } catch { failure = error.localizedDescription } }
+    private func load() async { guard let term = course.semester ?? store.selectedSemester else { return }; loading = true; failure = nil; defer { loading = false }; do { details = try await store.api.details(course, fallback: term) } catch { failure = error.localizedDescription } }
 }
 struct SearchView: View {
     @EnvironmentObject var store: Store
@@ -60,6 +68,8 @@ struct SearchView: View {
 }
 struct VideoRow: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject private var downloads: DownloadStore
+    @ObservedObject private var bookmarks = CampusBookmarkStore.shared
     let video: Video
     var body: some View {
         HStack(spacing: 8) {
@@ -88,10 +98,17 @@ struct VideoRow: View {
                     .foregroundStyle(Color.accentColor).frame(width: 44, height: 44)
             }.buttonStyle(.borderless).accessibilityLabel(store.isSaved(video) ? "Remove saved lecture" : "Save lecture")
         }.padding(.vertical, 3)
+            .contextMenu {
+                Button { bookmarks.toggle(video, category: "lecture", scope: downloads.scope) } label: {
+                    Label(bookmarks.contains("lecture", id: video.id, scope: downloads.scope) ? "Unpin lecture" : "Pin lecture", systemImage: "pin")
+                }
+            }
     }
 }
 struct LibraryView: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject private var downloads: DownloadStore
+    @ObservedObject private var bookmarks = CampusBookmarkStore.shared
     @State private var confirm = false
     var body: some View {
         List {
@@ -99,6 +116,21 @@ struct LibraryView: View {
                 NavigationLink { DownloadsView() } label: { Label("Downloads", systemImage: "arrow.down.circle.fill") }
                 NavigationLink { CampusLectureNotesLibrary() } label: { Label("Notes", systemImage: "note.text") }
             }
+            Section("Pinned courses") {
+                let courses = bookmarks.courses(downloads.scope)
+                if courses.isEmpty { Text("Long-press a course to pin it.").foregroundStyle(.secondary) }
+                ForEach(courses) { CourseLink(course: $0) }
+            }
+            Section("Pinned lectures") {
+                let videos = bookmarks.videos("lecture", scope: downloads.scope)
+                if videos.isEmpty { Text("Long-press a lecture to pin it.").foregroundStyle(.secondary) }
+                ForEach(videos) { video in
+                    VideoRow(video: video).swipeActions {
+                        Button(role: .destructive) { bookmarks.toggle(video, category: "lecture", scope: downloads.scope) } label: { Label("Unpin", systemImage: "pin.slash") }
+                    }
+                }
+            }
+            if let warning = bookmarks.warning { Text(warning).font(.caption).foregroundStyle(.red) }
             Section("Watch later") { if store.library.saved.isEmpty { Text("Save a lecture using its bookmark button.").foregroundStyle(.secondary) }; ForEach(store.library.saved) { video in VideoRow(video: video).swipeActions { Button(role: .destructive) { store.toggle(video) } label: { Label("Remove", systemImage: "trash") } } } }
             Section("Recently opened") { if store.library.history.isEmpty { Text("Your recently opened lectures appear here.").foregroundStyle(.secondary) }; ForEach(store.library.history) { VideoRow(video: $0) }; if !store.library.history.isEmpty { Button("Clear history", role: .destructive) { confirm = true } } }
         }.navigationTitle("Library").confirmationDialog("Clear your local lecture history?", isPresented: $confirm, titleVisibility: .visible) { Button("Clear history", role: .destructive) { store.clearHistory() } }

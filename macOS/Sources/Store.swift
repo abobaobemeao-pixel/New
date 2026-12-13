@@ -51,7 +51,12 @@ import SwiftUI
         } catch { if ticket == generation { self.error = error.localizedDescription } }
     }
     func select(_ semester: Semester) async { selectedSemester = semester; courses = []; enrolled = []; liveVideos = []; await refresh() }
-    func signOut() async { generation += 1; loading = true; player = nil; downloads.signOut(); account = nil; courses = []; enrolled = []; liveVideos = []; library = LibraryData(); await api.clearSession(); await refresh() }
+    func signOut() async {
+        // Explicit sign-out must also disable saved automatic sign-in.
+        do { try CampusUniversityAccount.shared.forget() }
+        catch { self.error = error.localizedDescription; return }
+        showLogin = false
+        generation += 1; loading = true; player = nil; downloads.signOut(); account = nil; courses = []; enrolled = []; liveVideos = []; library = LibraryData(); await api.clearSession(); await refresh() }
     var videos: [Video] {
         var seen = Set<Int>()
         return (liveVideos + courses.flatMap { course in course.recordings.map { Video(lecture: $0, courseName: course.name, courseSlug: course.slug) } }).filter { seen.insert($0.id).inserted }.sorted { a,b in

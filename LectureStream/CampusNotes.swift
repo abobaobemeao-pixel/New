@@ -1683,10 +1683,38 @@ private struct CampusMaterialName: Codable, Equatable {
 
 // Shared text-note store, scoped to the same account and lecture IDs on both
 // platforms. USB records contain an opaque key, text, and revision, never credentials.
+// Optional metadata preserves compatibility with older note envelopes.
+// The account is still identified by the existing opaque document hash.
+private struct CampusLectureNoteMetadata: Codable, Equatable {
+    let lectureID: Int
+    let title: String
+    let courseName: String
+    init(_ video: Video) {
+        lectureID = video.id
+        title = String(video.lecture.title.prefix(500))
+        courseName = String(video.courseName.prefix(500))
+    }
+    var valid: Bool {
+        lectureID > 0 && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        title.count <= 500 && courseName.count <= 500 &&
+        title.utf8.count <= 4000 && courseName.utf8.count <= 4000
+    }
+}
 private struct CampusLectureTextRecord: Codable, Equatable {
     let id: String
     let text: String
     let date: Date
+    var metadata: CampusLectureNoteMetadata? = nil
+    // A metadata-only upgrade advances the wire revision but not the user's edit time.
+    var modified: Date? = nil
+    var modificationDate: Date { modified ?? date }
+}
+struct CampusLectureNoteSummary: Identifiable, Hashable {
+    let id: Int
+    let title: String
+    let courseName: String
+    let modified: Date
+    let preview: String
 }
 @MainActor final class CampusLectureTextStore: ObservableObject {
     static let shared = CampusLectureTextStore()
@@ -1723,7 +1751,9 @@ private struct CampusLectureTextRecord: Codable, Equatable {
     private func valid(_ record: CampusLectureTextRecord) -> Bool {
         record.id.count == 64 && record.id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
         record.date.timeIntervalSinceReferenceDate.isFinite && record.date.timeIntervalSinceReferenceDate >= 0 &&
-        record.text.utf8.count <= maxTextBytes
+        record.text.utf8.count <= maxTextBytes &&
+        (record.metadata?.valid ?? true) &&
+        (record.modified.map { $0.timeIntervalSinceReferenceDate.isFinite && $0.timeIntervalSinceReferenceDate >= 0 && $0 <= record.date } ?? true)
     }
     private func bytes(_ record: CampusLectureTextRecord) throws -> Data {
         let encoder = JSONEncoder()
@@ -1745,6 +1775,47 @@ private struct CampusLectureTextRecord: Codable, Equatable {
     func binding(_ lectureID: Int, scope: String) -> Binding<String> {
         Binding(get: { self.text(lectureID, scope: scope) }, set: { self.set($0, lectureID: lectureID, scope: scope) })
     }
+    func binding(_ video: Video, scope: String) -> Binding<String> {
+        Binding(get: { self.text(video.id, scope: scope) },
+                set: { self.set($0, lectureID: video.id, scope: scope, video: video) })
+    }
+    // Existing anonymous records can be identified from the current account's
+    // course catalogue, history, saved lectures and offline downloads.
+    func register(_ videos: [Video], scope: String) {
+        guard readable else { return }
+        var next = saved
+        var changed = false
+        for video in videos {
+            let id = key(video.id, scope: scope)
+            guard let old = next.records[id], old.metadata == nil else { continue }
+            let metadata = CampusLectureNoteMetadata(video)
+            guard metadata.valid else { continue }
+            next.records[id] = CampusLectureTextRecord(id: old.id, text: old.text,
+                date: old.date.addingTimeInterval(0.001), metadata: metadata, modified: old.modificationDate)
+            changed = true
+        }
+        guard changed else { return }
+        do { try commit(next) }
+        catch { warning = "Could not save lecture note details: " + error.localizedDescription }
+    }
+    func summaries(scope: String, knownVideos: [Video]) -> [CampusLectureNoteSummary] {
+        var known: [String: CampusLectureNoteMetadata] = [:]
+        for video in knownVideos {
+            let metadata = CampusLectureNoteMetadata(video)
+            if metadata.valid { known[key(video.id, scope: scope)] = metadata }
+        }
+        return saved.records.values.compactMap { record -> CampusLectureNoteSummary? in
+            guard !record.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let metadata = known[record.id] ?? record.metadata,
+                  key(metadata.lectureID, scope: scope) == record.id else { return nil }
+            return CampusLectureNoteSummary(id: metadata.lectureID, title: metadata.title,
+                courseName: metadata.courseName, modified: record.modificationDate,
+                preview: String(record.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180)))
+        }.sorted { a, b in
+            if a.modified != b.modified { return a.modified > b.modified }
+            return a.id < b.id
+        }
+    }
     func recoveredTexts(_ lectureID: Int, scope: String) -> [String] {
         (saved.recovered[key(lectureID, scope: scope)] ?? []).map(\.text)
     }
@@ -1759,15 +1830,20 @@ private struct CampusLectureTextRecord: Codable, Equatable {
         do { try commit(next) }
         catch { warning = "Could not migrate lecture note: " + error.localizedDescription }
     }
-    func set(_ text: String, lectureID: Int, scope: String) {
+    func set(_ text: String, lectureID: Int, scope: String, video: Video? = nil) {
         let id = key(lectureID, scope: scope)
         guard readable else { return }
         guard text.utf8.count <= maxTextBytes else { warning = "Lecture notes are limited to 1 MB per lecture."; return }
-        guard saved.records[id]?.text != text else { return }
+        if saved.records[id]?.text == text {
+            if let video, video.id == lectureID { register([video], scope: scope) }
+            return
+        }
+        let supplied = video.flatMap { $0.id == lectureID ? CampusLectureNoteMetadata($0) : nil }
+        let metadata = supplied.flatMap { $0.valid ? $0 : nil } ?? saved.records[id]?.metadata
         let previous = saved.records[id]?.date ?? .distantPast
         let date = max(Date(), previous.addingTimeInterval(0.001))
         var next = saved
-        next.records[id] = CampusLectureTextRecord(id: id, text: text, date: date)
+        next.records[id] = CampusLectureTextRecord(id: id, text: text, date: date, metadata: metadata)
         do {
             try commit(next)
             warning = nil

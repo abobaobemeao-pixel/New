@@ -66,6 +66,7 @@ import SwiftUI
             enrolled = myCourses
             var seen = Set<Int>()
             courses = (myCourses + publicCourses).filter { seen.insert($0.id).inserted }
+            CampusLectureTextStore.shared.register(videos + library.saved + library.history + downloads.items.map(\.video), scope: downloads.scope)
             error = warning
         } catch {
             guard ticket == generation else { return }

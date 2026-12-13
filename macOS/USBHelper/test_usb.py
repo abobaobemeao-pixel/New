@@ -73,3 +73,30 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(plan({},newest([("outbox",name)]))[0][0][2],name)
         with self.assertRaises(ValueError):
             verify(name,blob.replace(b"My notes",b"Wrong") if b"My notes" in blob else blob.replace(digest.encode(),b"0"*64))
+
+    def test_lecture_note_sync(self):
+        def note(date, text, doc="c"*64, payload_id=None):
+            data = json.dumps({"id": payload_id or doc, "date": date, "text": text}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            digest = hashlib.sha256(data).hexdigest()
+            name = f"{doc}-lecturenote-json-{struct.pack('>d', date).hex()}-{digest}.json"
+            blob = json.dumps({"documentID":doc, "title":"Lecture text note", "version":{"digest":digest,"kind":"lecturenote","ext":"json","date":date,"device":"CampusStream"},"data":base64.b64encode(data).decode()}).encode()
+            return name, blob
+        old, old_blob = note(1.0, "Notes on the gradient")
+        new, new_blob = note(2.0, "Notizen — ∇L")
+        empty, empty_blob = note(3.0, "")
+        for name, blob in [(old, old_blob), (new, new_blob), (empty, empty_blob)]:
+            verify(name, blob)
+        left = newest([("outbox", old)])
+        right = newest([("outbox", new)])
+        pull, push = plan(left, right)
+        self.assertEqual(pull[0][2], new)
+        self.assertFalse(push)
+        pull, push = plan(newest([("outbox", empty)]), right)
+        self.assertFalse(pull)
+        self.assertEqual(push[0][2], empty)
+        bad, bad_blob = note(4.0, "wrong identity", payload_id="d"*64)
+        with self.assertRaises(ValueError):
+            verify(bad, bad_blob)
+        bad, bad_blob = note(4.0, "x" * 1_048_577)
+        with self.assertRaises(ValueError):
+            verify(bad, bad_blob)

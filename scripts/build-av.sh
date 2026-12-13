@@ -15,9 +15,12 @@ case "$sdk" in
   macosx) arch=$(uname -m); target="$arch-apple-macos14.5" ;;
   *) exit 2 ;;
 esac
-export SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)"
+unset SDKROOT
+sysroot="$(xcrun --sdk "$sdk" --show-sdk-path)"
+trap 'tail -80 ffbuild/config.log' ERR
 ./configure --prefix="$root" --target-os=darwin --arch="$arch" --enable-cross-compile --disable-x86asm \
-  --cc="$(xcrun --sdk "$sdk" -f clang)" --sysroot="$SDKROOT" \
+  --cc="$(xcrun --sdk "$sdk" -f clang)" --sysroot="$sysroot" \
+  --host-cc="$(xcrun --sdk macosx -f clang)" --host-cflags="-isysroot $(xcrun --sdk macosx --show-sdk-path)" \
   --disable-asm --extra-cflags="-target $target" --extra-ldflags="-target $target" \
   --disable-autodetect --disable-network --disable-doc --disable-debug --disable-programs \
   --disable-avdevice --disable-avfilter --disable-swresample --disable-swscale \
@@ -25,6 +28,7 @@ export SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)"
   --enable-muxer=mp4 --enable-parser=h264,hevc,aac,aac_latm,mpegaudio,ac3 \
   --enable-decoder=h264,hevc,aac,mp3,ac3,eac3 \
   --enable-bsf=aac_adtstoasc,extract_extradata,h264_mp4toannexb,hevc_mp4toannexb
+trap - ERR
 make -j"$(sysctl -n hw.ncpu)" install > ../make.log
 cp COPYING.LGPLv2.1 "$root/"
 cd ..

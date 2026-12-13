@@ -39,8 +39,13 @@ struct MoodleLink: Identifiable, Equatable {
     let semester: String?
     let titleKey: String
     let searchKey: String
-    init(title: String, url: URL, section: String) {
+    // nil means the current page did not expose a reliable personal visibility control.
+    let hidden: Bool?
+    let visibilityAction: URL?
+    init(title: String, url: URL, section: String, hidden: Bool? = nil, visibilityAction: URL? = nil) {
         self.title = title; self.url = url; self.section = section
+        self.hidden = hidden
+        self.visibilityAction = visibilityAction
         semester = url.path == "/course/view.php" ? MoodleSemester.key(title) : nil
         titleKey = MoodleSearch.normalized(title)
         searchKey = MoodleSearch.normalized(title + " " + section + " " + (url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent))
@@ -75,10 +80,14 @@ private struct MoodlePageIndex: Decodable {
         let title: String
         let url: String
         let section: String
+        let hidden: Bool?
+        let visibilityAction: String?
     }
     let title: String
     let links: [Link]
     let filters: [MoodleCourseFilter]
+    let authoritativeCourseList: Bool?
+    let hiddenManagementURL: String?
 }
 struct MoodleFile: Identifiable {
     let url: URL
@@ -108,6 +117,11 @@ struct MoodleFile: Identifiable {
     @Published private(set) var selectedSemester: String?
     @Published private(set) var semesterChoices: [String] = []
     @Published private(set) var courseCatalog: [MoodleLink] = []
+    @Published private(set) var hiddenCoursesSupported = false
+    @Published private(set) var visibilityBusy = false
+    private var hiddenManagementURL: URL?
+    private var pendingVisibility: (id: String, hidden: Bool)?
+    private var verifiedCourseList = false
     private var semesterInitialized = false
     private var folderCache: [URL: [MoodleLink]] = [:]
     private var rootCache: [URL: [MoodleLink]] = [:]
@@ -178,9 +192,57 @@ struct MoodleFile: Identifiable {
     // Strict local filtering is independent of the site's asynchronous select widgets.
     // Unknown-term courses are visible only in All semesters.
     var semesterCourses: [MoodleLink] {
-        let source = courseCatalog.isEmpty ? links.filter(\.isCourse) : courseCatalog
+        // Never reintroduce a personally hidden course through the cache or search.
+        let source = courseCatalog.filter { $0.hidden != true && (!verifiedCourseList || $0.hidden == false) }
         guard let selectedSemester else { return source }
         return source.filter { $0.semester == selectedSemester }
+    }
+    var hiddenCourses: [MoodleLink] {
+        courseCatalog.filter { $0.hidden == true }
+    }
+    func manageHiddenOnWebsite() {
+        guard let url = hiddenManagementURL, isMoodle(url) else {
+            showPage()
+            return
+        }
+        // This is the official manage link discovered on the signed-in dashboard.
+        open(url)
+        showPage()
+    }
+    private func courseID(_ url: URL) -> String? {
+        guard url.path == "/course/view.php",
+              let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+              let number = Int(id), number > 0 else { return nil }
+        return String(number)
+    }
+    func setHidden(_ item: MoodleLink, hidden: Bool) {
+        guard !resetting, !signingIn, !visibilityBusy, !loading,
+              courseTitle == nil, hiddenCoursesSupported,
+              let id = courseID(item.url),
+              let current = courseCatalog.first(where: { courseID($0.url) == id }),
+              current.hidden == !hidden,
+              let action = current.visibilityAction, isMoodle(action),
+              action.path == "/my/" || action.path == "/my/index.php" || action.path == "/my",
+              let query = URLComponents(url: action, resolvingAgainstBaseURL: false)?.queryItems else { return }
+        let expected = hidden ? "coc-hidecourse" : "coc-showcourse"
+        let opposite = hidden ? "coc-showcourse" : "coc-hidecourse"
+        guard query.contains(where: { $0.name == expected && $0.value == id }),
+              !query.contains(where: { $0.name == opposite && !($0.value ?? "").isEmpty }),
+              !query.contains(where: { ["delete","edit","action"].contains($0.name.lowercased()) }) else {
+            notice = "The Moodle visibility control changed. Use the official management page."
+            return
+        }
+        // Use the existing official control URL, only after an explicit user action.
+        // Confirm by reading the new server-rendered visibility state, not by guessing.
+        pendingVisibility = (id, hidden)
+        visibilityBusy = true
+        pageCache.removeAll()
+        notice = nil
+        nativeMode = true
+        webPreference = false
+        browsingActivity = false
+        pendingCache = nil
+        currentNavigation = webView.load(URLRequest(url: action, cachePolicy: .reloadIgnoringLocalCacheData))
     }
     func selectSemester(_ value: String?) {
         selectedSemester = value
@@ -191,17 +253,36 @@ struct MoodleFile: Identifiable {
               option.index != filter.selected else { return }
         Task { await choose(filter, option: option) }
     }
-    private func absorbCourses(_ parsed: [MoodleLink], filters newFilters: [MoodleCourseFilter]) {
+    private func absorbCourses(_ parsed: [MoodleLink], filters newFilters: [MoodleCourseFilter], authoritative: Bool, management: String?) {
         let terms = newFilters.filter { $0.options.contains(where: { MoodleSemester.key($0.title) != nil }) }
         if let best = terms.max(by: { a, b in
             a.options.filter { MoodleSemester.key($0.title) != nil }.count < b.options.filter { MoodleSemester.key($0.title) != nil }.count
         }) { semesterFilter = best }
-        var merged = Dictionary(uniqueKeysWithValues: courseCatalog.map { ($0.id, $0) })
+        // The campus block contains the complete course overview, including the
+        // per-user hidden rows. Replace the old snapshot so stale sidebar copies
+        // or previously hidden/visible courses cannot survive a refresh.
+        if authoritative { verifiedCourseList = true }
+        if verifiedCourseList && !authoritative { return }
+        var unique: [String: MoodleLink] = [:]
         for item in parsed where item.isCourse {
-            if let old = merged[item.id], old.semester != nil && item.semester == nil { continue }
-            merged[item.id] = item
+            guard let id = courseID(item.url) else { continue }
+            if let previous = unique[id], previous.hidden != nil && item.hidden == nil { continue }
+            unique[id] = item
         }
-        let catalog = merged.values.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        let catalog = unique.values.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        hiddenCoursesSupported = authoritative && catalog.contains(where: { $0.hidden != nil })
+        if let management, let url = URL(string: management), isMoodle(url) {
+            hiddenManagementURL = url
+        }
+        if let pending = pendingVisibility {
+            if let result = catalog.first(where: { courseID($0.url) == pending.id }), result.hidden == pending.hidden {
+                notice = pending.hidden ? "Course hidden in Moodle." : "Course shown in Moodle."
+            } else {
+                notice = "Moodle did not confirm the change. Refresh or use Manage on website."
+            }
+            pendingVisibility = nil
+            visibilityBusy = false
+        }
         if catalog != courseCatalog { courseCatalog = catalog }
         let choices = Set(catalog.compactMap(\.semester) + terms.flatMap { $0.options.compactMap { MoodleSemester.key($0.title) } })
             .sorted { MoodleSemester.sortKey($0) > MoodleSemester.sortKey($1) }
@@ -367,7 +448,8 @@ struct MoodleFile: Identifiable {
           const path = location.pathname;
           const inCourse = path.startsWith('/course/') && path !== '/course/index.php' ||
                            path === '/mod/folder/view.php' || path === '/mod/resource/view.php';
-          const root = document.querySelector('#region-main') || document.querySelector('main') || document.body;
+          const campusList = !inCourse ? document.querySelector('#coc-courselist') : null;
+          const root = campusList || document.querySelector('#region-main') || document.querySelector('main') || document.body;
           const visible = el => !el.closest('[hidden], [aria-hidden=true]') &&
                               getComputedStyle(el).display !== 'none' &&
                               getComputedStyle(el).visibility !== 'hidden';
@@ -383,7 +465,12 @@ struct MoodleFile: Identifiable {
             if (!raw) return;
             const inFolderTree = path === '/mod/folder/view.php' &&
                 !!a.closest('.foldertree, .folder-tree, .filemanager, .fp-file, [role=tree]');
-            if (!visible(a) && !inFolderTree) return;
+            // In the campus overview, personal hidden state is distinct from
+            // semester/category display filters. Read the actual per-course
+            // wrapper and control icons, not the ancestor's overall visibility.
+            const campusRow = campusList && a.closest('.coc-course');
+            if (!campusRow && !visible(a) && !inFolderTree) return;
+            if (!campusRow && !inCourse && (a.closest('.coc-hidden, [hidden], [aria-hidden=true], header, nav, [role=navigation], footer, .drawer') || !a.getClientRects().length)) return;
             let u;
             try { u = new URL(raw, location.href); } catch { return; }
             if (u.protocol !== 'https:' ||
@@ -409,7 +496,27 @@ struct MoodleFile: Identifiable {
             const key = u.pathname + (u.searchParams.get('id') ? '?id=' + u.searchParams.get('id') : u.search);
             if (seen.has(key)) return;
             seen.add(key);
-            output.push({title, url:u.href, section: inCourse ? sectionName(a) : 'My courses'});
+            let hidden = null, visibilityAction = null;
+            if (course && campusRow) {
+              const id = u.searchParams.get('id');
+              const wrapper = campusRow.querySelector('.hidecoursediv');
+              const hide = document.getElementById('coc-hidecourseicon-' + id);
+              const show = document.getElementById('coc-showcourseicon-' + id);
+              if (wrapper) hidden = wrapper.classList.contains('coc-hidden');
+              else if (hide && show && campusRow.contains(hide) && campusRow.contains(show)) {
+                if (hide.classList.contains('coc-hidden') !== show.classList.contains('coc-hidden')) {
+                  hidden = hide.classList.contains('coc-hidden');
+                }
+              }
+              const control = hidden === true ? show : hidden === false ? hide : null;
+              if (control && campusRow.contains(control)) {
+                try {
+                  const link = new URL(control.getAttribute('href'), location.href);
+                  if (link.origin === location.origin && link.protocol === 'https:') visibilityAction = link.href;
+                } catch {}
+              }
+            }
+            output.push({title, url:u.href, section: inCourse ? sectionName(a) : 'My courses', hidden, visibilityAction});
           }
           // TUM's custom course overview is not necessarily inside region-main.
           // Search the main area first, then the rest of the document on dashboards.
@@ -417,12 +524,10 @@ struct MoodleFile: Identifiable {
             if (output.length >= 1000) break;
             add(a, a.getAttribute('href'), '');
           }
-          if (!inCourse) {
-            for (const a of document.querySelectorAll('a[href]')) {
-              if (output.length >= 1000) break;
-              if (a.closest('header, nav, [role=navigation], footer, .drawer')) continue;
-              add(a, a.getAttribute('href'), '');
-            }
+          // Do not scan unrelated dashboard blocks or the navigation drawer
+          // when the official campus course list exists.
+          if (!inCourse && !campusList && root === document.body) {
+            // The body scan above already excludes navigation and hidden rows.
           }
           if (path === '/mod/resource/view.php') {
             for (const a of root.querySelectorAll('iframe[src], object[data], embed[src]')) {
@@ -454,7 +559,9 @@ struct MoodleFile: Identifiable {
             }
           }
           const heading = root.querySelector('h1') || document.querySelector('h1');
-          return JSON.stringify({ title: clean(heading?.innerText || document.title) || 'Moodle', links: output, filters });
+          const manage = document.querySelector('#coc-hiddencoursesmanagement-bottom a[href*="coc-manage=1"], #coc-hiddencoursesmanagement-top a[href*="coc-manage=1"]');
+          return JSON.stringify({ title: clean(heading?.innerText || document.title) || 'Moodle', links: output, filters,
+              authoritativeCourseList: !!campusList, hiddenManagementURL: manage?.href || null });
         })()
         """#
     private func scan(finalAttempt: Bool = false) async -> Bool {
@@ -463,13 +570,17 @@ struct MoodleFile: Identifiable {
               let data = raw.data(using: .utf8),
               let index = try? JSONDecoder().decode(MoodlePageIndex.self, from: data),
               !Task.isCancelled, webView.url == page else {
-            if finalAttempt && !Task.isCancelled && webView.url == page { indexReady = true }
+            if finalAttempt && !Task.isCancelled && webView.url == page {
+                indexReady = true
+                if visibilityBusy { pendingVisibility = nil; visibilityBusy = false; notice = "Moodle could not verify the visibility change." }
+            }
             return finalAttempt
         }
         var seen = Set<URL>()
         let parsed = index.links.compactMap { entry -> MoodleLink? in
             guard let url = URL(string: entry.url), isMoodle(url), seen.insert(url).inserted else { return nil }
-            return MoodleLink(title: entry.title, url: url, section: entry.section)
+            let action = entry.visibilityAction.flatMap { URL(string: $0) }.flatMap { isMoodle($0) ? $0 : nil }
+            return MoodleLink(title: entry.title, url: url, section: entry.section, hidden: entry.hidden, visibilityAction: action)
         }
         if links != parsed { links = parsed }
         if filters != index.filters { filters = index.filters }
@@ -490,7 +601,7 @@ struct MoodleFile: Identifiable {
             }
             courseTitle = nil
             selectedCourseURL = nil
-            absorbCourses(parsed, filters: index.filters)
+            absorbCourses(parsed, filters: index.filters, authoritative: index.authoritativeCourseList == true, management: index.hiddenManagementURL)
             if index.filters.contains(where: { $0.title == "Semester" }) { semesterDashboard = page }
         }
         title = courseTitle ?? "My courses"
@@ -509,6 +620,10 @@ struct MoodleFile: Identifiable {
             }
         }
         // Stop repeated DOM scans after data is present; allow delayed semester controls.
+        if finalAttempt && visibilityBusy {
+            pendingVisibility = nil; visibilityBusy = false
+            notice = "Moodle could not verify the visibility change."
+        }
         return finalAttempt || (!parsed.isEmpty && (courseTitle != nil || index.filters.contains(where: { $0.title == "Semester" })))
     }
 
@@ -631,6 +746,8 @@ struct MoodleFile: Identifiable {
             pageCache.removeAll(); courseIndexes.removeAll(); completeIndexes.removeAll()
             rootCache.removeAll(); folderCache.removeAll()
             courseCatalog = []; semesterChoices = []; selectedSemester = nil; semesterInitialized = false; semesterFilter = nil
+            hiddenCoursesSupported = false; verifiedCourseList = false; hiddenManagementURL = nil
+            pendingVisibility = nil; visibilityBusy = false
             indexedMaterials = []; courseRootLinks = []; links = []; filters = []
             signingIn = true
             nativeMode = false
@@ -668,6 +785,7 @@ struct MoodleFile: Identifiable {
         loading = false
         updateNavigation()
         if (error as NSError).code != NSURLErrorCancelled && (error as NSError).code != 102 {
+            pendingVisibility = nil; visibilityBusy = false
             indexReady = true
             notice = "Moodle could not open this page. Check your connection or sign in again."
         }
@@ -740,6 +858,8 @@ struct MoodleFile: Identifiable {
         pageCache.removeAll(); courseIndexes.removeAll(); completeIndexes.removeAll()
         rootCache.removeAll(); folderCache.removeAll()
         courseCatalog = []; semesterChoices = []; selectedSemester = nil; semesterInitialized = false; semesterFilter = nil
+        hiddenCoursesSupported = false; verifiedCourseList = false; hiddenManagementURL = nil
+        pendingVisibility = nil; visibilityBusy = false
         semesterDashboard = nil
         webView.stopLoading()
         for download in Array(transfers.values) { download.cancel { _ in } }
@@ -766,11 +886,12 @@ struct MoodleScreen: View {
     let onCampus: () -> Void
     @State private var search = ""
     @State private var confirmReset = false
+    @State private var showHidden = false
 
     private var filtered: [MoodleLink] {
         let tokens = MoodleSearch.words(search)
         let source: [MoodleLink]
-        if model.courseTitle == nil { source = model.semesterCourses }
+        if model.courseTitle == nil { source = showHidden ? model.hiddenCourses : model.semesterCourses }
         else if !tokens.isEmpty {
             var seen = Set<URL>()
             source = (model.links + model.indexedMaterials).filter { seen.insert($0.url).inserted }
@@ -802,7 +923,7 @@ struct MoodleScreen: View {
                     .accessibilityHidden(model.nativeMode)
                 if model.nativeMode { nativeContent }
             }
-            .navigationTitle(model.nativeMode ? (model.courseTitle == nil ? "My courses" : "Course materials") : (model.signingIn ? "TUM sign-in" : "Moodle activity"))
+            .navigationTitle(model.nativeMode ? (model.courseTitle == nil ? (showHidden ? "Hidden courses" : "My courses") : "Course materials") : (model.signingIn ? "TUM sign-in" : "Moodle activity"))
             .navigationBarTitleDisplayMode(.inline)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if !model.nativeMode {
@@ -826,7 +947,13 @@ struct MoodleScreen: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button { search = ""; model.homePage() } label: { Label("My courses", systemImage: "books.vertical") }
+                        Button { search = ""; showHidden = false; model.homePage() } label: { Label("My courses", systemImage: "books.vertical") }
+                        if model.courseTitle == nil {
+                            Button { search = ""; showHidden.toggle() } label: {
+                                Label(showHidden ? "Show visible courses" : "Hidden courses", systemImage: showHidden ? "eye" : "eye.slash")
+                            }
+                            Button { model.manageHiddenOnWebsite() } label: { Label("Manage hidden courses on Moodle", systemImage: "globe") }
+                        }
                         Button(action: onCampus) { Label("Campus home", systemImage: "square.grid.2x2") }
                         Button { model.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                         if let file = model.lastFile {
@@ -857,11 +984,11 @@ struct MoodleScreen: View {
         List {
             Section {
                 VStack(alignment: .leading, spacing: 9) {
-                    Text(model.courseTitle ?? "My courses").font(.largeTitle.bold())
-                    Text(model.courseTitle == nil ? "Your enrolled courses and study materials" : model.title)
+                    Text(model.courseTitle ?? (showHidden ? "Hidden courses" : "My courses")).font(.largeTitle.bold())
+                    Text(model.courseTitle == nil ? (showHidden ? "Personally hidden courses across all semesters" : "Your visible enrolled courses and study materials") : model.title)
                         .font(.subheadline).foregroundStyle(.secondary)
                 }.padding(.vertical, 8)
-                if model.courseTitle == nil {
+                if model.courseTitle == nil && !showHidden {
                     Menu {
                         Button { search = ""; model.selectSemester(nil) } label: {
                             if model.selectedSemester == nil { Label("All semesters", systemImage: "checkmark") }
@@ -881,17 +1008,38 @@ struct MoodleScreen: View {
                             Image(systemName: "chevron.up.chevron.down").font(.caption)
                         }
                     }
-                    Text("\(model.semesterCourses.count) matching courses")
+                    Text("\(model.semesterCourses.count) visible courses")
                         .font(.caption).foregroundStyle(.secondary)
                     if model.semesterChoices.isEmpty && model.indexReady {
                         Text("No semester labels were returned. All semesters shows every loaded course.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                if model.loading || model.downloading || !model.indexReady {
+                if model.courseTitle == nil {
+                    Button {
+                        search = ""; showHidden.toggle()
+                    } label: {
+                        HStack {
+                            Label(showHidden ? "Back to visible courses" : "Hidden courses", systemImage: showHidden ? "eye" : "eye.slash")
+                            Spacer()
+                            if !showHidden && model.hiddenCoursesSupported {
+                                Text("\(model.hiddenCourses.count)").foregroundStyle(.secondary)
+                            }
+                            Image(systemName: "chevron.right").font(.caption)
+                        }
+                    }
+                    if showHidden {
+                        Button { model.manageHiddenOnWebsite() } label: { Label("Manage on website", systemImage: "globe") }
+                        if !model.hiddenCoursesSupported && model.indexReady {
+                            Text("Moodle did not expose its hidden-course controls. Use the official management page.")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if model.loading || model.downloading || !model.indexReady || model.visibilityBusy {
                     HStack {
                         ProgressView().controlSize(.small)
-                        Text(model.downloading ? "Opening document…" : "Loading course materials…").foregroundStyle(.secondary)
+                        Text(model.visibilityBusy ? "Updating Moodle visibility…" : model.downloading ? "Opening document…" : "Loading course materials…").foregroundStyle(.secondary)
                     }.font(.subheadline)
                 }
                 if model.courseTitle != nil && !search.isEmpty {
@@ -909,19 +1057,21 @@ struct MoodleScreen: View {
                     Text(notice).font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if filtered.isEmpty && model.indexReady && !model.loading && !model.indexing {
+            if filtered.isEmpty && model.indexReady && !model.loading && !model.indexing && !model.visibilityBusy {
                 Section {
                     ContentUnavailableView(
-                        search.isEmpty ? "No course materials found" : "No results",
+                        search.isEmpty ? (showHidden && model.courseTitle == nil ? "No hidden courses found" : "No course materials found") : "No results",
                         systemImage: search.isEmpty ? "books.vertical" : "magnifyingglass",
                         description: Text(search.isEmpty && model.courseTitle == nil && model.selectedSemester != nil ? "No loaded courses are tagged with this semester. Refresh, or select All semesters for unlabelled courses." : search.isEmpty ? "Refresh or complete your TUM sign-in." : "Try a different search.")
                     )
                     Button("Refresh") { model.refresh() }
-                    Button("Sign in / open official page") { model.showPage() }
+                    if showHidden && model.courseTitle == nil {
+                        Button("Manage hidden courses on Moodle") { model.manageHiddenOnWebsite() }
+                    } else { Button("Sign in / open official page") { model.showPage() } }
                 }
             }
             ForEach(grouped, id: \.name) { group in
-                Section(group.name) {
+                Section(showHidden && model.courseTitle == nil ? "Hidden courses" : group.name) {
                     ForEach(group.items) { item in
                         Button {
                             if item.isCourse || item.url.path == "/mod/folder/view.php" || item.url.path == "/course/section.php" { search = "" }
@@ -935,13 +1085,29 @@ struct MoodleScreen: View {
                                     .background((item.isCourse ? Color.blue : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
-                                    Text(item.isCourse ? "Course" : materialKind(item))
+                                    Text(item.isCourse ? (item.hidden == true ? "Hidden course" : "Course") : materialKind(item))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 4)
                                 Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
                             }.padding(.vertical, 5)
                         }.buttonStyle(.plain)
+                            .contextMenu {
+                                if item.isCourse && model.courseTitle == nil, let hidden = item.hidden, item.visibilityAction != nil {
+                                    Button {
+                                        model.setHidden(item, hidden: !hidden)
+                                    } label: {
+                                        Label(hidden ? "Show course" : "Hide course", systemImage: hidden ? "eye" : "eye.slash")
+                                    }.disabled(model.visibilityBusy || model.loading)
+                                }
+                            }
+                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                                if item.isCourse && model.courseTitle == nil, let hidden = item.hidden, item.visibilityAction != nil {
+                                    Button { model.setHidden(item, hidden: !hidden) } label: {
+                                        Label(hidden ? "Show" : "Hide", systemImage: hidden ? "eye" : "eye.slash")
+                                    }.tint(hidden ? .green : .orange).disabled(model.visibilityBusy || model.loading)
+                                }
+                            }
                     }
                 }
             }

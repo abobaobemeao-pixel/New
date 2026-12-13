@@ -299,7 +299,7 @@ private final class OfflineHLS: NSObject, AVAssetDownloadDelegate, @unchecked Se
             var packagePath: String?
             if playlist {
                 guard let final = http.url, safeURL(final.absoluteString) != nil else { throw OfflineError.badResponse }
-                let eligible = configuration.httpCookieStorage?.cookies(for: final) ?? []
+                let eligible = session.configuration.httpCookieStorage?.cookies(for: final) ?? []
                 let downloader = OfflineHLS(report: delegate.report)
                 destination = try await downloader.save(url: final, title: video.lecture.title, cookies: eligible)
                 staged = destination
@@ -318,9 +318,12 @@ private final class OfflineHLS: NSObject, AVAssetDownloadDelegate, @unchecked Se
             }
             let asset = AVURLAsset(url: destination)
             let playable = try await asset.load(.isPlayable)
-            let tracks = try await asset.loadTracks(withMediaType: .video)
+            if !playlist {
+                let tracks = try await asset.loadTracks(withMediaType: .video)
+                guard !tracks.isEmpty else { throw OfflineError.invalidMedia }
+            }
             let duration = try await asset.load(.duration)
-            guard playable, !tracks.isEmpty, duration.seconds.isFinite, duration.seconds > 0 else { throw OfflineError.invalidMedia }
+            guard playable, duration.seconds.isFinite, duration.seconds > 0 else { throw OfflineError.invalidMedia }
             try Task.checkCancellation()
             guard token == ticket else { return }
             let bytes: Int64

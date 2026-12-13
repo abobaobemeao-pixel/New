@@ -11,17 +11,26 @@ struct RootView: View {
     @StateObject private var playback = NativePlayback()
     let moodle: MoodleBrowserModel
     var onCampus: () -> Void
+    @State private var tab = "Courses"
     var body: some View {
-        TabView {
-            NavigationStack { HomeView() }.tabItem { Label("Home", systemImage: "house.fill") }
-            NavigationStack { CoursesView() }.tabItem { Label("Courses", systemImage: "rectangle.stack.fill") }
-            NavigationStack { SearchView() }.tabItem { Label("Search", systemImage: "magnifyingglass") }
-            NavigationStack { LibraryView() }.tabItem { Label("Library", systemImage: "bookmark.fill") }
-            NavigationStack { ProfileView() }.tabItem { Label("You", systemImage: "person.crop.circle") }
+        TabView(selection: $tab) {
+            NavigationStack { HomeView() }.tabItem { Label("Home", systemImage: "house.fill") }.tag("Home")
+            NavigationStack { CoursesView() }.tabItem { Label("Courses", systemImage: "rectangle.stack.fill") }.tag("Courses")
+            NavigationStack { SearchView() }.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag("Search")
+            NavigationStack { LibraryView() }.tabItem { Label("Library", systemImage: "bookmark.fill") }.tag("Library")
+            NavigationStack { ProfileView() }.tabItem { Label("You", systemImage: "person.crop.circle") }.tag("You")
         }.safeAreaInset(edge: .top, spacing: 0) {
             HStack {
                 Button(action: onCampus) { Label("Campus", systemImage: "square.grid.2x2") }
                 Spacer()
+                Menu {
+                    ForEach(["Courses", "Home", "Search", "Library", "You"], id: \.self) { name in
+                        Button { tab = name } label: {
+                            if tab == name { Label(name, systemImage: "checkmark") }
+                            else { Text(name) }
+                        }
+                    }
+                } label: { Label(tab, systemImage: "chevron.down").font(.subheadline.bold()) }
                 Text("TUM Live").font(.subheadline.bold())
             }.padding(.horizontal).padding(.vertical, 8).background(.bar)
         }.task { await store.start() }
@@ -51,6 +60,17 @@ struct HomeView: View {
                 }
                 if let error = store.error { ErrorBanner(message: error).padding(.horizontal) }
                 if store.loading && store.courses.isEmpty { ProgressView("Loading lectures…").frame(maxWidth: .infinity).padding() }
+                else if filter == "My courses" {
+                    if store.enrolled.isEmpty {
+                        EmptyPanel(icon: "books.vertical", title: "No enrolled courses", detail: "Sign in or select another semester.")
+                    }
+                    ForEach(store.enrolled) { course in
+                        CourseLink(course: course)
+                            .padding(12)
+                            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+                            .padding(.horizontal)
+                    }
+                }
                 else if filtered.isEmpty { EmptyPanel(icon: "play.rectangle", title: "No lectures here yet", detail: "Choose another semester, open Courses, or sign in to see enrolled lectures.") }
                 else { ForEach(filtered) { VideoCard(video: $0) } }
             }.padding(.vertical)

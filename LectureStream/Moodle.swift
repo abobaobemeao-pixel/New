@@ -576,8 +576,9 @@ struct MoodleFile: Identifiable {
             const section = a.closest('li.section, .course-section, [data-for="section"], .section.main, [id^="section-"]');
             if (!section) return 'Course materials';
             const heading = section.querySelector('.sectionname, .section-title, [data-for="section_title"], h2, h3, h4');
-            return clean(heading?.querySelector('a')?.innerText || heading?.innerText || heading?.textContent)
-              .replace(/^(?:Einklappen|Ausklappen|Collapse|Expand)\s+/i, '') || 'Course materials';
+            const chapter = heading?.querySelector('a[href*="/course/section.php"]');
+            return clean(chapter?.textContent || heading?.innerText || heading?.textContent)
+              .replace(/^(?:Einklappen|Ausklappen|Collapse|Expand)\s+/i, '').replace(/^[◀◄‹«←]\s*|\s*[▶►›»→]$/g,'') || 'Course materials';
           }
           function add(a, raw, fallback) {
             if (!raw) return;
@@ -607,7 +608,7 @@ struct MoodleFile: Identifiable {
               const caption = clean(a.innerText || a.textContent || '');
               if (/^[◀◄‹«←]|[▶►›»→]$/.test(caption)) return;
             }
-            if (inCourse && a.closest('.section-navigation, .sectionnavigation, .activity-navigation, .breadcrumb, .pagination')) return;
+            if (inCourse && a.closest('nav, [role=navigation], .section-navigation, .sectionnavigation, .activity-navigation, .breadcrumb, .pagination, #course-index, #courseindex, .courseindex, .drawer')) return;
             // Do not surface navigation/sidebar copies, edit actions, or session-key links.
             if (u.searchParams.has('sesskey') || u.searchParams.has('edit')) return;
             const activity = a.querySelector('.instancename, .activityname, .aalink, .coursename');
@@ -671,31 +672,51 @@ struct MoodleFile: Identifiable {
           // Convert DOM into a bounded, inert representation, never execute stored HTML.
           if (inCourse && path !== '/mod/folder/view.php' && path !== '/mod/resource/view.php') {
             const candidates = Array.from(root.querySelectorAll(
-              '.section-summary, .summary, .sectiondescription, [data-for="section_description"], .modtype_label .activity-description, .modtype_label .contentwithoutlink, .modtype_label .no-overflow, .activity.modtype_label .description, .modtype_label .activityinstance, .modtype_label .activity-content, .modtype_label .activity-altcontent'
-            ));
-            const boxes = candidates.filter(el => !candidates.some(other => other !== el && other.contains(el)));
+              '.section-summary, .summary, .sectiondescription, .section-description, [data-for="section_description"], [data-region="section-description"], .modtype_label, [data-modname="label"], [data-modtype="label"], .activity-label, .activity-altcontent, .contentwithoutlink, .course-description-item, .description-inner, .activity-description, .section .no-overflow, .course-section .no-overflow, [data-for="section"] .no-overflow'
+            )).filter(el => !el.closest('nav, [role=navigation], .drawer, #course-index, .courseindex, .availabilityinfo, .editing, .activity-hidden, .hiddenactivity'));
+            // Themes differ: a label may be wrapped in description-inner or
+            // have no Moodle-specific class at all. Find rich prose in the
+            // content section, excluding activity controls and navigation.
+            for (const section of root.querySelectorAll('li.section, .course-section, [data-for="section"], .section.main')) {
+              for (const el of section.querySelectorAll('p, h3, h4, h5, ul, ol, blockquote, pre')) {
+                if (el.closest('nav, [role=navigation], .activityname, .activity-information, .availabilityinfo, .sectionname, .section-title, [data-for="section_title"], .editing, .activity-hidden, .hiddenactivity, .drawer')) continue;
+                if (candidates.some(other => other.contains(el))) continue;
+                if (clean(el.textContent).length < 12) continue;
+                const parent = el.parentElement;
+                if (parent && !parent.querySelector('a.aalink, .activityname, [data-action], button, form') &&
+                    parent.querySelectorAll('p,h3,h4,h5,li,pre,blockquote').length > 1) candidates.push(parent);
+                else candidates.push(el);
+              }
+            }
+            const unique = [...new Set(candidates)];
+            const boxes = unique.filter(el => !unique.some(other => other !== el && other.contains(el)));
             let n = 0;
             for (const box of boxes) {
               if (output.length >= 1000 || n >= 150) break;
-              if (!visible(box) || box.closest('.editing, .availabilityinfo, .activity-hidden, .hiddenactivity')) continue;
+              // Collapsed sections often have display:none or aria-hidden set by
+              // the course UI. Their authorized text is still present in DOM.
+              // Never include explicitly hidden/restricted activities.
+              if (box.closest('.editing, .availabilityinfo, .activity-hidden, .hiddenactivity, .activity.hidden, .activity.stealth')) continue;
               const blocks = [];
-              const elements = Array.from(box.querySelectorAll('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote'))
-                .filter(el => !el.closest('script,style,form,nav') &&
-                  !el.querySelector('h1,h2,h3,h4,h5,h6,p,li,pre,blockquote'));
+              const tags = 'h1,h2,h3,h4,h5,h6,p,li,pre,blockquote';
+              const elements = (box.matches(tags) ? [box] : Array.from(box.querySelectorAll(tags)))
+                .filter(el => !el.closest('script,style,form,nav,.activityname,.availabilityinfo,.activity-information,.section-title,[data-for="section_title"],.activity-hidden,.hiddenactivity') &&
+                  !el.querySelector(tags));
               for (const el of elements.slice(0,200)) {
-                if (!visible(el)) continue;
-                const text = (el.innerText || '').trim().slice(0,10000);
+                const text = (el.innerText || el.textContent || '').trim().slice(0,10000);
                 if (!text) continue;
                 blocks.push({style:/^H[1-6]$/.test(el.tagName) ? 'heading' : el.tagName === 'LI' ? 'bullet' : el.tagName === 'PRE' ? 'code' : 'paragraph',text});
               }
               if (!blocks.length) {
-                const text = (box.innerText || '').trim().slice(0,30000);
+                const clone = box.cloneNode(true);
+                clone.querySelectorAll('script,style,form,nav,button,.activityname,.availabilityinfo,.activity-information,.section-title,[data-for="section_title"]').forEach(el => el.remove());
+                const text = (clone.textContent || '').trim().slice(0,30000);
                 if (text) blocks.push({style:'paragraph',text});
               }
               if (!blocks.length) continue;
               const references = [], refSeen = new Set();
               for (const a of Array.from(box.querySelectorAll('a[href]')).slice(0,100)) {
-                if (!visible(a)) continue;
+                if (a.closest('nav, .activityname, .availabilityinfo, .activity-hidden, .hiddenactivity')) continue;
                 let u; try { u = new URL(a.href, location.href); } catch { continue; }
                 if (u.protocol !== 'https:' || u.username || u.password ||
                     [...u.searchParams.keys()].some(k=>/^(sesskey|token|wstoken|password|auth|code)$/i.test(k)) ||
@@ -703,7 +724,7 @@ struct MoodleFile: Identifiable {
                 if (['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname) &&
                     u.pathname === '/course/section.php' &&
                     (path !== '/course/view.php' || a.closest('.section-navigation, .sectionnavigation, nav, [role=navigation]'))) continue;
-                const label = clean(a.innerText || a.getAttribute('title') || u.hostname);
+                const label = clean(a.innerText || a.textContent || a.getAttribute('title') || u.hostname);
                 if (!label) continue;
                 refSeen.add(u.href); references.push({title:label.slice(0,500),url:u.href});
               }
@@ -1148,8 +1169,8 @@ struct MoodleScreen: View {
             rows.append(InlineRow(item: item, depth: depth, route: route))
             guard search.isEmpty, item.isFolder, expandedFolders.contains(item.url),
                   let children = folderChildren(item) else { return }
-            var seen = Set<URL>()
-            for child in children where seen.insert(child.url).inserted {
+            var seen = Set<String>()
+            for child in children where seen.insert(presentationKey(child)).inserted {
                 // Older cached indexes can still contain sibling section links.
                 if child.isFolder && child.url.path == "/course/section.php" { continue }
                 visit(child, depth: depth + 1, route: route + "|" + child.id, ancestors: ancestors.union([item.url]))
@@ -1163,17 +1184,56 @@ struct MoodleScreen: View {
         else {
             search = ""
             expandedFolders.insert(item.url)
-            if folderChildren(item) == nil { if offline.online { model.loadInlineFolder(item) } }
+            if offline.online && model.inlineChildren(item.url) == nil { model.loadInlineFolder(item) }
         }
     }
     private func folderChildren(_ item: MoodleLink) -> [MoodleLink]? {
-        if let saved = currentSaved, let page = offline.page(item.url, in: saved), !offline.online { return page }
-        if let children = model.inlineChildren(item.url) { return children }
-        if let saved = currentSaved { return offline.page(item.url, in: saved) }
-        return nil
+        let local = ownedSectionItems(item)
+        let remote: [MoodleLink]?
+        if let saved = currentSaved, let page = offline.page(item.url, in: saved), !offline.online { remote = page }
+        else if let children = model.inlineChildren(item.url) { remote = children }
+        else if let saved = currentSaved { remote = offline.page(item.url, in: saved) }
+        else { remote = nil }
+        guard !local.isEmpty || remote != nil else { return nil }
+        var seen = Set<String>()
+        return (local + (remote ?? [])).filter { seen.insert(presentationKey($0)).inserted }
+    }
+    private func sectionKey(_ name: String) -> String {
+        let cleaned = name.replacingOccurrences(of: #"(?i)^(Einklappen|Ausklappen|Collapse|Expand)\s+"#, with: "", options: .regularExpression)
+        return MoodleSearch.normalized(cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "◀◄‹«←▶►›»→ ").union(.whitespacesAndNewlines)))
+    }
+    private var courseRoots: [MoodleLink] {
+        let roots = model.links
+        if let saved = currentSaved, roots.isEmpty {
+            return offline.page(saved.url, in: saved) ?? offline.materialsForDisplay(in: saved)
+        }
+        return roots
+    }
+    private func ownedSectionItems(_ folder: MoodleLink) -> [MoodleLink] {
+        guard folder.url.path == "/course/section.php", folder.isFolder else { return [] }
+        let name = sectionKey(folder.title)
+        guard !name.isEmpty else { return [] }
+        return courseRoots.filter { item in
+            !(item.isFolder && item.url.path == "/course/section.php") && sectionKey(item.section) == name
+        }
+    }
+    private func presentationKey(_ item: MoodleLink) -> String {
+        if let note = item.note {
+            return "text:" + MoodleSearch.normalized(note.searchText)
+        }
+        return offline.materialKey(item.url)
     }
     private var grouped: [(name: String, items: [MoodleLink])] {
-        let values = filtered
+        var values = filtered
+        if model.courseTitle != nil && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let folders = values.filter { $0.isFolder }
+            // A material shown inside an expandable chapter must never be
+            // rendered a second time at the root, even for legacy snapshots.
+            let owned = Set(folders.flatMap { folder in
+                (ownedSectionItems(folder) + (folderChildren(folder) ?? [])).map { presentationKey($0) }
+            })
+            values = values.filter { $0.isFolder || !owned.contains(presentationKey($0)) }
+        }
         var seen = Set<String>()
         let names = values.map(\.section).filter { seen.insert($0).inserted }
         let groups = Dictionary(grouping: values, by: \.section)

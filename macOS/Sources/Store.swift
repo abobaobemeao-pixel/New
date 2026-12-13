@@ -17,7 +17,17 @@ import SwiftUI
     private var generation = 0
     private var loaded = false
     private var libraryKey: String { "library.\(downloads.scope)" }
-    func start() async { guard !loaded else { return }; loaded = true; loadLibrary(); await refresh() }
+    func start() async {
+        guard !loaded else { return }
+        loaded = true
+        loadLibrary()
+        await refresh()
+        if Task.isCancelled { loaded = false }
+    }
+    private func cancelled(_ error: Error) -> Bool {
+        let ns = error as NSError
+        return error is CancellationError || (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled)
+    }
     func refresh() async {
         generation += 1; let ticket = generation
         loading = true; error = nil
@@ -26,8 +36,13 @@ import SwiftUI
             let nextAccount: Account?
             do { nextAccount = try await api.account() }
             catch APIError.status(let n) where [401, 403, 404].contains(n) { nextAccount = nil }
+            try Task.checkCancellation()
             guard ticket == generation else { return }
-            if account?.id != nextAccount?.id { courses = []; enrolled = []; liveVideos = []; player = nil }; account = nextAccount; downloads.setAccount(nextAccount?.id); loadLibrary()
+            let changedAccount = account?.id != nextAccount?.id
+            if changedAccount { courses = []; enrolled = []; liveVideos = []; player = nil }
+            account = nextAccount
+            downloads.setAccount(nextAccount?.id)
+            if changedAccount { loadLibrary() }
             let terms = try await api.semesters()
             guard ticket == generation else { return }
             semesters = terms.semesters ?? [terms.current]
@@ -39,16 +54,30 @@ import SwiftUI
             var warning: String?
             if account != nil {
                 do { myCourses = try await api.courses(term, enrolled: true) }
-                catch { warning = "Could not load enrolled courses: \(error.localizedDescription)" }
+                catch {
+                    if cancelled(error) { throw error }
+                    warning = "Could not load enrolled courses: \(error.localizedDescription)"
+                }
             }
             let live = term == terms.current ? ((try? await api.live()) ?? []) : []
+            try Task.checkCancellation()
             guard ticket == generation else { return }
             liveVideos = live.map { Video(lecture: $0.stream, courseName: $0.course.name, courseSlug: $0.course.slug) }
             enrolled = myCourses
             var seen = Set<Int>()
             courses = (myCourses + publicCourses).filter { seen.insert($0.id).inserted }
             error = warning
-        } catch { if ticket == generation { self.error = error.localizedDescription } }
+        } catch {
+            guard ticket == generation else { return }
+            if cancelled(error) {
+                // A disappearing view or superseded request is not a failed password.
+                if !Task.isCancelled {
+                    self.error = "Course loading was interrupted. Use Refresh to try again."
+                }
+                return
+            }
+            self.error = error.localizedDescription
+        }
     }
     func select(_ semester: Semester) async { selectedSemester = semester; courses = []; enrolled = []; liveVideos = []; await refresh() }
     func signOut() async {

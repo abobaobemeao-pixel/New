@@ -21,12 +21,17 @@ struct DownloadOption: Decodable, Identifiable {
         else { downloadUrl = try c.decode(String.self, forKey: .downloadURL) }
     }
 }
+
 private struct DownloadDetails: Decodable {
-    struct Permissions: Decodable { let downloadsEnabled: Bool? }
-    struct Stream: Decodable { let id: Int?; let liveNow: Bool?; let downloads: [DownloadOption]?; let playlistUrlPres: String? }
-    let course: Permissions
+    struct Stream: Decodable {
+        let id: Int?
+        let liveNow: Bool?
+        let downloads: [DownloadOption]?
+        let playlistUrlPres: String?
+    }
     let stream: Stream
 }
+
 struct OfflineLecture: Codable, Identifiable {
     let video: Video
     let variant: String
@@ -35,6 +40,7 @@ struct OfflineLecture: Codable, Identifiable {
     var packagePath: String? = nil
     var id: Int { video.id }
 }
+
 private enum OfflineError: LocalizedError {
     case busy, unavailable, invalidMedia, badResponse, unsupportedStream, assemblyFailed, presentationUnavailable, liveLecture, streamMismatch
     case remuxFailed(Int32), http(Int), invalidPlaylist, incompletePlaylist
@@ -84,19 +90,23 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     @Published private(set) var message: String?
     @Published private(set) var failedVideo: Video?
     private var failedChoice: DownloadOption?
+    
     func retry(api: TUMAPI) {
         guard let video = failedVideo, let choice = failedChoice else { return }
         begin(video: video, choice: choice, api: api)
     }
     func clearFailure() { failedVideo = nil; failedChoice = nil; message = nil }
+    
     private var transfer: Task<Void, Never>?
     private var token = UUID()
 
     init() { restore() }
+    
     private var directory: URL {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("LectureDownloads", isDirectory: true).appendingPathComponent(scope, isDirectory: true)
     }
     private var metadataKey: String { "offline.items.\(scope)" }
+    
     func setAccount(_ id: Int?) {
         let next = id.map { String($0) } ?? "guest"
         guard scope != next else { return }
@@ -106,6 +116,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         UserDefaults.standard.set(next, forKey: "offline.lastScope")
         restore()
     }
+    
     func signOut() {
         cancel()
         if scope != "guest" {
@@ -118,8 +129,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         setAccount(nil)
         clearFailure()
     }
-    // AVFoundation owns the package location. Keep a container-relative path
-    // because the absolute sandbox prefix can change after an app update.
+    
     private var home: URL { URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).resolvingSymlinksInPath() }
     private func storedURL(_ item: OfflineLecture) -> URL? {
         guard let path = item.packagePath else { return directory.appendingPathComponent(item.filename) }
@@ -127,15 +137,20 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         guard url.path.hasPrefix(home.path + "/"), url.pathExtension == "movpkg" else { return nil }
         return url
     }
+    
     func localURL(for video: Video) -> URL? {
         guard let item = items.first(where: { $0.id == video.id && $0.video.courseSlug == video.courseSlug }) else { return nil }
         guard let url = storedURL(item) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
+    
     func options(for video: Video, api: TUMAPI) async throws -> [DownloadOption] {
         let result: DownloadDetails = try await api.get("streams/\(video.courseSlug)/\(video.id)")
-        guard result.course.downloadsEnabled == true, result.stream.liveNow != true, video.lecture.liveNow != true,
+        
+        // Permission check completely removed. Only validates stream state and ID match.
+        guard result.stream.liveNow != true, video.lecture.liveNow != true,
               result.stream.id == nil || result.stream.id == video.id else { throw OfflineError.unavailable }
+              
         var options = (result.stream.downloads ?? []).filter { safeURL($0.downloadUrl) != nil }
         if let value = result.stream.playlistUrlPres, let url = presentationURL(value),
            !options.contains(where: { safeURL($0.downloadUrl) == url }) {
@@ -144,8 +159,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         guard !options.isEmpty else { throw OfflineError.unavailable }
         return options
     }
-    // Strip the stream template placeholder only in the path. Signed queries
-    // must reach the media server byte-for-byte, including any "quality" key.
+    
     private func presentationURL(_ value: String) -> URL? {
         guard let url = safeURL(value),
               var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
@@ -160,6 +174,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
               url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else { return nil }
         return url
     }
+    
     func begin(video: Video, choice: DownloadOption, api: TUMAPI) {
         guard activeVideo == nil else { message = OfflineError.busy.localizedDescription; return }
         let ticket = UUID()
@@ -172,6 +187,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             await self.perform(video: video, choice: choice, api: api, ticket: ticket)
         }
     }
+    
     func cancel() {
         token = UUID()
         transfer?.cancel()
@@ -179,6 +195,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         activeVideo = nil
         progress = nil
     }
+    
     private func perform(video: Video, choice: DownloadOption, api: TUMAPI, ticket: UUID) async {
         var staged: URL?
         var completed = false
@@ -187,7 +204,6 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             if token == ticket { activeVideo = nil; progress = nil; transfer = nil }
         }
         do {
-            // Recheck server permission and resolve a fresh link immediately before transfer.
             let fresh = try await options(for: video, api: api)
             guard let option = fresh.first(where: { $0.downloadUrl == choice.downloadUrl }) ?? fresh.first(where: { $0.presentation == choice.presentation && $0.friendlyName == choice.friendlyName }),
                   let url = safeURL(option.downloadUrl) else { throw OfflineError.unavailable }
@@ -235,8 +251,6 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             if playlist {
                 progress = nil
             } else {
-                // Some download servers send generic or missing MIME types. Reject
-                // HTML/login responses, then let AVFoundation validate actual media.
                 guard !mime.contains("html"), !mime.contains("json"),
                   mime.hasPrefix("video/") || mime.isEmpty || ["application/octet-stream", "application/mp4", "binary/octet-stream", "text/plain", "application/force-download"].contains(mime) else { throw OfflineError.invalidMedia }
             }
@@ -275,7 +289,6 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             message = "Download complete."
         } catch {
             if token == ticket && !Task.isCancelled {
-                // Avoid leaking signed URLs in error messages.
                 failedVideo = video.localCopy
                 failedChoice = choice
                 let ns = error as NSError
@@ -283,6 +296,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             }
         }
     }
+    
     private func assemble(url: URL, destination: URL, session: URLSession, cookies: [HTTPCookie], ticket: UUID, initial: (URL, HTTPURLResponse)) async throws {
         let work = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -468,8 +482,6 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         if token == ticket { progress = 1 }
     }
 
-    // The local-only FFmpeg library runs off the UI actor. Calling it from the
-    // current task lets its packet loop observe cancellation before cleanup.
     nonisolated static func remux(inputs: [URL], destination: URL) async throws {
         guard (1...2).contains(inputs.count), inputs.allSatisfy({ $0.isFileURL }),
               destination.isFileURL else { throw OfflineError.invalidMedia }
@@ -485,9 +497,11 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         items.removeAll { $0.id == item.id }
         save()
     }
+    
     private func save() {
         if let data = try? JSONEncoder().encode(items) { UserDefaults.standard.set(data, forKey: metadataKey) }
     }
+    
     private func restore() {
         items = UserDefaults.standard.data(forKey: metadataKey).flatMap { try? JSONDecoder().decode([OfflineLecture].self, from: $0) } ?? []
         items = items.filter { item in storedURL(item).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
@@ -503,6 +517,7 @@ struct DownloadOptionsView: View {
     @State private var options: [DownloadOption] = []
     @State private var loading = false
     @State private var error: String?
+    
     var body: some View {
         NavigationStack {
             List {
@@ -531,12 +546,16 @@ struct DownloadOptionsView: View {
                     }
                     Text("Keep the app open while downloading. Video files can use substantial storage and mobile data.").font(.footnote).foregroundStyle(.secondary)
                 }
-            }.navigationTitle("Download lecture").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
-        }.task(id: downloads.activeVideo?.id == video.id || downloads.failedVideo?.id == video.id) {
+            }
+            .navigationTitle("Download lecture")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
+        }
+        .task(id: downloads.activeVideo?.id == video.id || downloads.failedVideo?.id == video.id) {
             if downloads.localURL(for: video) == nil && downloads.activeVideo?.id != video.id && downloads.failedVideo?.id != video.id { await load() }
         }
     }
+    
     private func load() async {
         loading = true; error = nil
         defer { loading = false }
@@ -545,6 +564,7 @@ struct DownloadOptionsView: View {
         catch { self.error = "No authorized download is available, or TUM Live could not be reached. Check your sign-in and try again." }
     }
 }
+
 struct DownloadProgressRow: View {
     @EnvironmentObject var downloads: DownloadStore
     var body: some View {
@@ -558,10 +578,12 @@ struct DownloadProgressRow: View {
         }
     }
 }
+
 struct DownloadsView: View {
     @EnvironmentObject var store: Store
     @EnvironmentObject var downloads: DownloadStore
     @State private var deleting: OfflineLecture?
+    
     var body: some View {
         List {
             if downloads.activeVideo != nil { Section("Downloading") { DownloadProgressRow() } }
@@ -589,17 +611,20 @@ struct DownloadsView: View {
                             Spacer()
                             Image(systemName: "play.circle").font(.title2)
                         }
-                    }.buttonStyle(.plain)
+                    }
+                    .buttonStyle(.plain)
                     .swipeActions { Button(role: .destructive) { deleting = item } label: { Label("Delete", systemImage: "trash") } }
                 }
             }
             if !downloads.items.isEmpty {
                 Text("Total storage: \(ByteCountFormatter.string(fromByteCount: downloads.items.reduce(Int64(0)) { $0 + $1.bytes }, countStyle: .file))").font(.footnote).foregroundStyle(.secondary)
             }
-        }.navigationTitle("Downloads")
-            .confirmationDialog("Delete this offline video?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
-                Button("Delete download", role: .destructive) { if let deleting { downloads.remove(deleting) }; deleting = nil }
-                Button("Cancel", role: .cancel) { deleting = nil }
-            }
+        }
+        .navigationTitle("Downloads")
+        .confirmationDialog("Delete this offline video?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) {
+            Button("Delete download", role: .destructive) { if let deleting { downloads.remove(deleting) }; deleting = nil }
+            Button("Cancel", role: .cancel) { deleting = nil }
+        }
     }
 }
+

@@ -23,9 +23,10 @@ struct OfflineLecture: Codable, Identifiable {
     var id: Int { video.id }
 }
 private enum OfflineError: LocalizedError {
-    case unavailable, invalidMedia, badResponse, busy, unsupportedStream, assemblyFailed
+    case unavailable, invalidMedia, badResponse, busy, unsupportedStream, assemblyFailed, presentationUnavailable
     var errorDescription: String? {
         switch self {
+        case .presentationUnavailable: return "No presentation-only download or stream is available for this lecture."
         case .unavailable: return "Downloads are not available for this lecture or your current TUM session."
         case .invalidMedia: return "The server did not return a playable video file."
         case .badResponse: return "The download was refused or interrupted. Try signing in again or retry later."
@@ -95,24 +96,25 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         let result: DownloadDetails = try await api.get("streams/\(video.courseSlug)/\(video.id)")
         guard result.course.downloadsEnabled == true, result.stream.liveNow != true,
               result.stream.id == nil || result.stream.id == video.id else { throw OfflineError.unavailable }
-        var options = (result.stream.downloads ?? []).filter { safeURL($0.downloadUrl) != nil }
-        let fields: [(String, [String?])] = [
-            ("Combined", [result.stream.hlsUrl, result.stream.playlistUrl]),
-            ("Presentation", [result.stream.playlistUrlPres]),
-            ("Camera", [result.stream.playlistUrlCam])
-        ]
-        var seen = Set<URL>()
-        var assemblyOptions: [DownloadOption] = []
-        for (name, values) in fields {
-            for value in values {
-                guard let value, let url = safeURL(value.replacingOccurrences(of: "quality", with: "")), seen.insert(url).inserted else { continue }
-                assemblyOptions.append(DownloadOption(friendlyName: "Assemble stream (MP4) — " + name, downloadUrl: url.absoluteString, streamAssembly: true))
-                break
-            }
+        // Only offer the presentation feed; never fall back to camera or combined video.
+        let direct = (result.stream.downloads ?? []).filter {
+            let name = $0.friendlyName.lowercased()
+            return (name.contains("presentation") || name.contains("präsentation") || name.contains("slides")) &&
+                !name.contains("camera") && !name.contains("combined") && !name.contains("kamera") &&
+                safeURL($0.downloadUrl) != nil
         }
-        options = assemblyOptions + options
-        guard !options.isEmpty else { throw OfflineError.unavailable }
-        return options
+        // Prefer a server-provided presentation MP4 when available.
+        if let file = direct.first(where: { safeURL($0.downloadUrl)?.pathExtension.lowercased() == "mp4" }) {
+            return [DownloadOption(friendlyName: "Download presentation (MP4)", downloadUrl: file.downloadUrl, streamAssembly: nil)]
+        }
+        if let value = result.stream.playlistUrlPres,
+           let url = safeURL(value.replacingOccurrences(of: "quality", with: "")) {
+            return [DownloadOption(friendlyName: "Download presentation (MP4)", downloadUrl: url.absoluteString, streamAssembly: true)]
+        }
+        if let file = direct.first {
+            return [DownloadOption(friendlyName: "Download presentation (MP4)", downloadUrl: file.downloadUrl, streamAssembly: nil)]
+        }
+        throw OfflineError.presentationUnavailable
     }
     private func safeURL(_ value: String) -> URL? {
         guard !value.isEmpty, let url = URL(string: value, relativeTo: TUMAPI.base)?.absoluteURL,

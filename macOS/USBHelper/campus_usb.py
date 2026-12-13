@@ -27,7 +27,7 @@ MARKER = b"CampusStreamUSB/1\n"
 LABEL = "de.lecturestream.usbsync"
 MAX = 96_000_000
 RAW_MAX = 64_000_000
-NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder)-(pdf|goodnotes|json)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
+NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted)-(pdf|goodnotes|json)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
 
 def atomic(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -50,7 +50,7 @@ def key(name):
     if not m:
         return None
     doc, kind, ext, stamp, digest = m.groups()
-    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder") and ext != "json"):
+    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted") and ext != "json"):
         return None
     date = struct.unpack(">d", bytes.fromhex(stamp))[0]
     if not math.isfinite(date):
@@ -99,6 +99,8 @@ def verify(name, blob):
         raise ValueError("Invalid PDF")
     if v["kind"] == "progress" and (len(blob) > 4096 or data not in (b"moodle:0", b"moodle:1", b"external:0", b"external:1")):
         raise ValueError("Invalid reading progress")
+    if v["kind"] == "deleted" and (len(blob) > 4096 or data != b"deleted-personal-v1" or date != 0):
+        raise ValueError("Invalid deletion marker")
     if v["kind"] == "folder":
         if len(blob) > 8192:
             raise ValueError("Folder metadata exceeds limit")

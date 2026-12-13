@@ -110,6 +110,11 @@ private enum CampusNotesError: LocalizedError {
         return root.deletingLastPathComponent().appendingPathComponent("GoodNotes Return", isDirectory: true)
         #endif
     }
+    // Durable deletion markers prevent a disconnected peer from restoring deleted personal files.
+    private var deletedIDs: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: "CampusNotes.deletedPersonalIDs") ?? []) }
+        set { UserDefaults.standard.set(Array(newValue).sorted(), forKey: "CampusNotes.deletedPersonalIDs") }
+    }
     private var usbPrepared = false
     private var usbFailures = Set<String>()
     private var lastUSBPublish = Date.distantPast
@@ -412,6 +417,8 @@ private enum CampusNotesError: LocalizedError {
     private func add(_ payload: CampusNotePayload) throws -> Bool {
         guard Self.isDigest(payload.documentID) else { throw CampusNotesError.invalid }
         try validate(payload.data, version: payload.version)
+        if deletedIDs.contains(payload.documentID) { return false }
+        if let placement = payload.placement, CampusPersonalFolders.shared.isDeletedKey(placement.folderKey) { return false }
         var next = records
         if let placement = payload.placement {
             guard placement.valid, placement.documentID == payload.documentID,
@@ -473,6 +480,8 @@ private enum CampusNotesError: LocalizedError {
             let placement = CampusPDFPlacement(courseID: courseID, folderKey: folderKey,
                 folderTitle: String(folder.title.prefix(200)), originalDigest: digest)
             let version = CampusNoteVersion(digest: digest, kind: "original", ext: "pdf", date: Date(), device: Self.device)
+            // Explicit re-import into the same folder is not a silent resurrection.
+            guard !deletedIDs.contains(placement.documentID) else { throw CampusNotesError.invalid }
             _ = try add(CampusNotePayload(documentID: placement.documentID,
                 title: file.deletingPathExtension().lastPathComponent, version: version, data: bytes, placement: placement))
         }
@@ -656,9 +665,26 @@ private enum CampusNotesError: LocalizedError {
             CampusProgress.shared.usbTick()
             CampusPersonalFolders.shared.usbTick()
             let fm = FileManager.default
+            for id in deletedIDs { try publishDeletion(id) }
+            let deletions = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.contains("-deleted-json-") }
+            for file in deletions {
+                do {
+                    let payload = try JSONDecoder().decode(CampusNotePayload.self, from: read(file, maximum: 4096))
+                    guard Self.isDigest(payload.documentID), payload.version.kind == "deleted", payload.version.ext == "json",
+                          payload.version.date.timeIntervalSinceReferenceDate == 0,
+                          payload.data == Data("deleted-personal-v1".utf8), Self.hash(payload.data) == payload.version.digest,
+                          usbName(payload.documentID, payload.version) == file.lastPathComponent else { throw CampusNotesError.invalid }
+                    if let item = record(payload.documentID) {
+                        guard item.placement != nil else { throw CampusNotesError.invalid }
+                        try remove(item)
+                    } else { deletedIDs.insert(payload.documentID) }
+                    try publishDeletion(payload.documentID)
+                    try fm.removeItem(at: file)
+                } catch { usbStatus = "Personal deletion import failed: " + error.localizedDescription }
+            }
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") }
+                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") }
             for file in files.filter({ !usbFailures.contains($0.lastPathComponent) }).prefix(100) {
                 do {
                     let bytes = try read(file, maximum: 96_000_000)
@@ -666,6 +692,12 @@ private enum CampusNotesError: LocalizedError {
                     guard Self.isDigest(payload.documentID), Self.validVersion(payload.version),
                           payload.version.date.timeIntervalSinceReferenceDate.isFinite,
                           usbName(payload.documentID, payload.version) == file.lastPathComponent else { throw CampusNotesError.invalid }
+                    if deletedIDs.contains(payload.documentID) || payload.placement.map({ CampusPersonalFolders.shared.isDeletedKey($0.folderKey) }) == true {
+                        deletedIDs.insert(payload.documentID)
+                        try publishDeletion(payload.documentID)
+                        try fm.removeItem(at: file)
+                        continue
+                    }
                     if try add(payload) { applied += 1 }
                     // Receipt stays staged until the local current copy is safely published.
                     if let item = record(payload.documentID),
@@ -704,13 +736,33 @@ private enum CampusNotesError: LocalizedError {
             }
         } catch { usbStatus = "USB staging: " + error.localizedDescription }
     }
+    func removePersonal(_ url: URL) throws {
+        guard url.scheme == "campus-local", url.host == "pdf",
+              let item = record(url.deletingPathExtension().lastPathComponent), item.placement != nil else { throw CampusNotesError.invalid }
+        try remove(item)
+    }
+    func removePersonalContents(keys: Set<String>) throws {
+        for item in records where item.placement.map({ keys.contains($0.folderKey) }) == true {
+            try remove(item)
+        }
+    }
+    private func publishDeletion(_ id: String) throws {
+        guard Self.isDigest(id) else { throw CampusNotesError.invalid }
+        let data = Data("deleted-personal-v1".utf8)
+        let version = CampusNoteVersion(digest: Self.hash(data), kind: "deleted", ext: "json", date: Date(timeIntervalSinceReferenceDate: 0), device: "CampusStream")
+        let target = outgoing.appendingPathComponent(usbName(id, version))
+        if !FileManager.default.fileExists(atPath: target.path) {
+            try JSONEncoder().encode(CampusNotePayload(documentID: id, title: "Deleted personal PDF", version: version, data: data)).write(to: target, options: .atomic)
+        }
+    }
     func remove(_ item: CampusNoteRecord) throws {
+        if item.placement != nil { deletedIDs.insert(item.id) }
         try saveIndex(records.filter { $0.id != item.id })
         try? FileManager.default.removeItem(at: root.appendingPathComponent(item.id, isDirectory: true))
         try? FileManager.default.removeItem(at: handoffDirectory.appendingPathComponent(item.id, isDirectory: true))
         // Deletions are local only; a still-present copy on the peer can return.
         if let files = try? FileManager.default.contentsOfDirectory(at: outgoing, includingPropertiesForKeys: nil) {
-            for file in files where file.lastPathComponent.hasPrefix(item.id + "-") && file.pathExtension == "json" {
+            for file in files where file.lastPathComponent.hasPrefix(item.id + "-") && file.pathExtension == "json" && !file.lastPathComponent.contains("-deleted-json-") {
                 try? FileManager.default.removeItem(at: file)
             }
         }
@@ -731,6 +783,10 @@ private enum CampusNotesError: LocalizedError {
         CampusNoteLibrary.shared.importedLinks(course: course, folder: folder)
     }
     func file(_ url: URL) -> MoodleFile? { CampusNoteLibrary.shared.importedFile(url) }
+    func delete(_ url: URL) throws {
+        if url.host == "folder" { try CampusPersonalFolders.shared.delete(url) }
+        else { try CampusNoteLibrary.shared.removePersonal(url) }
+    }
     func createFolder(_ name: String, course: URL, parent: URL?) throws -> MoodleLink {
         try CampusPersonalFolders.shared.create(name, course: course, parent: parent)
     }
@@ -910,7 +966,7 @@ private struct CampusNoteTransfer: FileDocument {
                             #else
                             Text("Enable once, then connect to your trusted Mac after importing a GoodNotes export. The Mac helper transfers files even while CampusStream is closed. Received files appear automatically when the app is next active.").font(.caption).foregroundStyle(.secondary)
                             #endif
-                            Text("Only the chosen trusted device and CampusStream's shared sync folder are used. No network service. Latest export wins; deletions are not propagated.").font(.caption).foregroundStyle(.secondary)
+                            Text("Only the chosen trusted device and CampusStream's shared sync folder are used. No network service. Latest export wins; personal file and folder deletions are propagated to updated devices.").font(.caption).foregroundStyle(.secondary)
                         }
                         Section("Manual USB / file transfer") {
                             Button { export(nil) } label: { Label("Export all study documents", systemImage: "arrow.up.document") }
@@ -1257,6 +1313,7 @@ private struct CampusPersonalFolder: Codable, Equatable {
     let parent: String?
     let title: String
     let date: Date
+    var deleted: Bool? = nil
     var key: String { "campus-local://folder/" + id }
     var documentID: String { CampusProgress.hash(Data(("campus-folder-v1|" + id).utf8)) }
     var valid: Bool {
@@ -1302,9 +1359,35 @@ private struct CampusPersonalFolder: Codable, Equatable {
         records = next
         CampusImportedPDFs.shared.changed()
     }
+    func isDeletedKey(_ key: String) -> Bool {
+        var current: String? = key
+        var seen = Set<String>()
+        while let k = current, seen.insert(k).inserted, let folder = records.values.first(where: { $0.key == k }) {
+            if folder.deleted == true { return true }
+            current = folder.parent
+        }
+        return false
+    }
+    func delete(_ url: URL) throws {
+        guard let key = CampusPDFPlacement.folder(url), let target = records.values.first(where: { $0.key == key }) else { throw CampusNotesError.invalid }
+        var keys: Set<String> = [target.key]
+        var changed = true
+        while changed {
+            let count = keys.count
+            for folder in records.values where folder.parent.map({ keys.contains($0) }) == true { keys.insert(folder.key) }
+            changed = count != keys.count
+        }
+        var next = records
+        for folder in records.values where keys.contains(folder.key) {
+            next[folder.id] = CampusPersonalFolder(id: folder.id, courseID: folder.courseID, parent: folder.parent, title: folder.title, date: max(Date(), folder.date.addingTimeInterval(0.001)), deleted: true)
+        }
+        try commit(next)
+        try CampusNoteLibrary.shared.removePersonalContents(keys: keys)
+        lastPublish = .distantPast
+    }
     func contains(_ url: URL, course: URL) -> Bool {
         guard let id = CampusPDFPlacement.course(course), let key = CampusPDFPlacement.folder(url) else { return false }
-        return records.values.contains { $0.courseID == id && $0.key == key }
+        return records.values.contains { $0.courseID == id && $0.key == key } && !isDeletedKey(key)
     }
     func create(_ title: String, course: URL, parent: URL?) throws -> MoodleLink {
         guard let courseID = CampusPDFPlacement.course(course) else { throw CampusNotesError.invalid }
@@ -1312,7 +1395,7 @@ private struct CampusPersonalFolder: Codable, Equatable {
         let parentKey = parent.flatMap(CampusPDFPlacement.folder)
         guard parent == nil || parentKey != nil else { throw CampusNotesError.invalid }
         if let parent, parent.scheme == "campus-local", !contains(parent, course: course) { throw CampusNotesError.invalid }
-        if let existing = records.values.first(where: { $0.courseID == courseID && $0.parent == parentKey && $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) {
+        if let existing = records.values.first(where: { $0.courseID == courseID && !isDeletedKey($0.key) && $0.parent == parentKey && $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) {
             return existing.link
         }
         let value = CampusPersonalFolder(id: UUID().uuidString.lowercased(), courseID: courseID, parent: parentKey, title: name, date: Date())
@@ -1327,7 +1410,7 @@ private struct CampusPersonalFolder: Codable, Equatable {
         guard let courseID = CampusPDFPlacement.course(course) else { return [] }
         let key = parent.flatMap(CampusPDFPlacement.folder)
         guard parent == nil || key != nil else { return [] }
-        return records.values.filter { $0.courseID == courseID && (all || $0.parent == key) }
+        return records.values.filter { $0.courseID == courseID && !isDeletedKey($0.key) && (all || $0.parent == key) }
             .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }.map(\.link)
     }
     func ancestors(of url: URL, course: URL) -> [URL] {
@@ -1382,14 +1465,18 @@ private struct CampusPersonalFolder: Codable, Equatable {
                           envelope.version.kind == "folder", envelope.version.ext == "json",
                           envelope.version.date == value.date, envelope.version.digest == CampusProgress.hash(envelope.data),
                           name(value, data: envelope.data) == file.lastPathComponent else { throw CampusNotesError.invalid }
-                    if let old = next[value.id], old != value { throw CampusNotesError.invalid }
-                    next[value.id] = value
+                    if let old = next[value.id], old != value {
+                        guard old.courseID == value.courseID, old.parent == value.parent, old.title == value.title else { throw CampusNotesError.invalid }
+                        if old.deleted != true && value.deleted == true { next[value.id] = value }
+                    } else { next[value.id] = value }
                     accepted.append((file, value.id))
                 } catch is DecodingError { badFiles.insert(file.lastPathComponent) }
                 catch is CampusNotesError { badFiles.insert(file.lastPathComponent) }
                 catch { continue }
             }
             if next != records { try commit(next) }
+            let removedKeys = Set(records.values.filter { isDeletedKey($0.key) }.map(\.key))
+            try CampusNoteLibrary.shared.removePersonalContents(keys: removedKeys)
             for (file, id) in accepted {
                 if let value = records[id] { try publish(value); try fm.removeItem(at: file) }
             }

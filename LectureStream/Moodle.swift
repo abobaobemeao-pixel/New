@@ -128,7 +128,7 @@ struct MoodleFile: Identifiable {
 
 @MainActor final class MoodleBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
     static let home = URL(string: "https://www.moodle.tum.de/my/")!
-    private let dataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "4B283BA9-C9FC-4C72-AC16-8737D1B48195")!)
+    private let dataStore = WKWebsiteDataStore.default()
     @Published private(set) var links: [MoodleLink] = []
     @Published private(set) var title = "My courses"
     @Published private(set) var host = "www.moodle.tum.de"
@@ -1431,7 +1431,7 @@ struct MoodleScreen: View {
             .onChange(of: model.indexReady) { _, ready in
                 if ready && offline.online && !search.isEmpty { model.searchCourse() }
             }
-            .confirmationDialog("Clear Moodle sign-in, downloads and viewed marks?", isPresented: $confirmReset) {
+            .confirmationDialog("Clear shared university sign-in, Moodle downloads and viewed marks?", isPresented: $confirmReset) {
                 Button("Clear Moodle session", role: .destructive) {
                     offline.clear()
                     showDownloaded = false

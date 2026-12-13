@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import AppKit
 import AVFoundation
 
@@ -15,6 +16,7 @@ import AVFoundation
     private let file = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("CampusStream/LectureWorkspace.json")
     private var readable = true
+    private var bookmarkObserver: AnyCancellable?
     private init() {
         if FileManager.default.fileExists(atPath: file.path) {
             do { accounts = try JSONDecoder().decode([String: Saved].self, from: Data(contentsOf: file)) }
@@ -22,40 +24,22 @@ import AVFoundation
         }
         // Keep the original local workspace as a backup while migrating old notes.
         for (scope, value) in accounts {
+            CampusBookmarkStore.shared.migrate(value.courses, scope: scope)
+            CampusBookmarkStore.shared.migrate(value.lectures, category: "lecture", scope: scope)
             for (rawID, text) in value.notes {
                 if let id = Int(rawID) { CampusLectureTextStore.shared.seed(text, lectureID: id, scope: scope) }
             }
         }
-    }
-    private func persist() {
-        guard readable else { return }
-        do {
-            try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(accounts).write(to: file, options: .atomic)
-            warning = nil
-        } catch { warning = "Could not save your lecture workspace: " + error.localizedDescription }
-    }
-    func courses(_ scope: String) -> [Course] { accounts[scope]?.courses ?? [] }
-    func lectures(_ scope: String) -> [Video] { accounts[scope]?.lectures ?? [] }
-    func isPinned(_ course: Course, scope: String) -> Bool { courses(scope).contains { $0.id == course.id } }
-    func isPinned(_ video: Video, scope: String) -> Bool { lectures(scope).contains { $0.id == video.id } }
-    func toggle(_ course: Course, scope: String) {
-        var value = accounts[scope] ?? Saved()
-        if isPinned(course, scope: scope) { value.courses.removeAll { $0.id == course.id } }
-        else {
-            // Retain course identity and playable lecture placeholders only.
-            let recordings = course.recordings.map { Video(lecture: $0, courseName: course.name, courseSlug: course.slug).localCopy.lecture }
-            value.courses.insert(Course(id: course.id, name: course.name, slug: course.slug, semester: course.semester,
-                streams: recordings, lastRecording: nil, visibility: course.visibility), at: 0)
+        bookmarkObserver = NotificationCenter.default.publisher(for: CampusBookmarkStore.didChange).sink { [weak self] _ in
+            Task { @MainActor in self?.objectWillChange.send() }
         }
-        accounts[scope] = value; persist()
     }
-    func toggle(_ video: Video, scope: String) {
-        var value = accounts[scope] ?? Saved()
-        if isPinned(video, scope: scope) { value.lectures.removeAll { $0.id == video.id } }
-        else { value.lectures.insert(video.localCopy, at: 0) }
-        accounts[scope] = value; persist()
-    }
+    func courses(_ scope: String) -> [Course] { CampusBookmarkStore.shared.courses(scope) }
+    func lectures(_ scope: String) -> [Video] { CampusBookmarkStore.shared.videos("lecture", scope: scope) }
+    func isPinned(_ course: Course, scope: String) -> Bool { CampusBookmarkStore.shared.contains("course", id: course.id, scope: scope) }
+    func isPinned(_ video: Video, scope: String) -> Bool { CampusBookmarkStore.shared.contains("lecture", id: video.id, scope: scope) }
+    func toggle(_ course: Course, scope: String) { CampusBookmarkStore.shared.toggle(course, scope: scope) }
+    func toggle(_ video: Video, scope: String) { CampusBookmarkStore.shared.toggle(video, category: "lecture", scope: scope) }
 
 }
 

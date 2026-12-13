@@ -20,6 +20,12 @@ import AVFoundation
             do { accounts = try JSONDecoder().decode([String: Saved].self, from: Data(contentsOf: file)) }
             catch { readable = false; warning = "Saved lecture workspace could not be read. The original file has been retained." }
         }
+        // Keep the original local workspace as a backup while migrating old notes.
+        for (scope, value) in accounts {
+            for (rawID, text) in value.notes {
+                if let id = Int(rawID) { CampusLectureTextStore.shared.seed(text, lectureID: id, scope: scope) }
+            }
+        }
     }
     private func persist() {
         guard readable else { return }
@@ -50,18 +56,7 @@ import AVFoundation
         else { value.lectures.insert(video.localCopy, at: 0) }
         accounts[scope] = value; persist()
     }
-    func note(_ video: Video, scope: String) -> String {
-        accounts[scope]?.notes[String(video.id)] ?? ""
-    }
-    func setNote(_ text: String, video: Video, scope: String) {
-        var value = accounts[scope] ?? Saved()
-        guard value.notes[String(video.id)] != text else { return }
-        value.notes[String(video.id)] = text
-        accounts[scope] = value; persist()
-    }
-    func binding(_ video: Video, scope: String) -> Binding<String> {
-        Binding(get: { self.note(video, scope: scope) }, set: { self.setNote($0, video: video, scope: scope) })
-    }
+
 }
 
 @MainActor struct LectureTextNotes: View {
@@ -69,7 +64,7 @@ import AVFoundation
     let scope: String
     var playback: NativePlayback?
     var floating = false
-    @ObservedObject private var workspace = LectureWorkspace.shared
+    @ObservedObject private var notes = CampusLectureTextStore.shared
     @ObservedObject private var panels = LectureNotesPanelController.shared
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -82,8 +77,8 @@ import AVFoundation
                         guard time.isFinite, time < Double(Int.max) else { return }
                         let n = Int(time)
                         let stamp = String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60)
-                        let old = workspace.note(video, scope: scope)
-                        workspace.setNote(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", video: video, scope: scope)
+                        let old = notes.text(video.id, scope: scope)
+                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", lectureID: video.id, scope: scope)
                     } label: { Label("Timestamp", systemImage: "clock") }
                 }
                 if floating {
@@ -111,15 +106,16 @@ import AVFoundation
                     Button("Dock notes") { panels.dock() }
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                TextEditor(text: workspace.binding(video, scope: scope))
+                TextEditor(text: notes.binding(video.id, scope: scope))
                     .font(.body).padding(5)
                     .frame(minHeight: 100)
                     .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.secondary.opacity(0.25)))
             }
-            if let warning = workspace.warning {
+            CampusLectureNoteHistory(lectureID: video.id, scope: scope)
+            if let warning = notes.warning {
                 Text(warning).font(.caption).foregroundStyle(.red)
             } else {
-                Text("Saved on this Mac automatically · \(video.lecture.title)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                Text("Saved automatically · USB sync when enabled").font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
         }.padding(12)
     }

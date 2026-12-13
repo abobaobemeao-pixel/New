@@ -123,7 +123,7 @@ def verify(name, blob):
         title = f["title"]
         if not isinstance(fid, str) or str(uuid.UUID(fid)) != fid or not re.fullmatch(r"/course/view\.php\?id=[1-9][0-9]*", course):
             raise ValueError("Invalid folder identity")
-        if parent is not None and (not isinstance(parent, str) or parent == "campus-local://folder/" + fid or not re.fullmatch(r"(?:/course/section\.php\?id=[1-9][0-9]*|/mod/folder/view\.php\?id=[1-9][0-9]*|campus-local://folder/[0-9a-f-]{36})", parent)):
+        if parent is not None and (not isinstance(parent, str) or parent == "campus-local://folder/" + fid or not re.fullmatch(r"(?:/course/section\.php\?id=[1-9][0-9]*|/course/view\.php\?id=[1-9][0-9]*&section=(?:0|[1-9][0-9]*)|/mod/folder/view\.php\?id=[1-9][0-9]*|campus-local://folder/[0-9a-f-]{36})", parent)):
             raise ValueError("Invalid folder parent")
         if not isinstance(title, str) or not title.strip() or len(title) > 480 or any(ord(c) < 32 or ord(c) == 127 for c in title):
             raise ValueError("Invalid folder title")

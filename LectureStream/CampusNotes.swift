@@ -18,7 +18,7 @@ private struct CampusNoteVersion: Codable, Identifiable, Equatable {
     let date: Date
     let device: String
     var id: String { kind + "-" + digest + "-" + ext }
-    var label: String { kind == "original" ? "Original PDF" : ext == "goodnotes" ? "Editable GoodNotes file" : "Annotated PDF" }
+    var label: String { kind == "file" ? "Imported file" : kind == "original" ? "Original PDF" : ext == "goodnotes" ? "Editable GoodNotes file" : "Annotated PDF" }
 }
 // Immutable placement, keyed by Moodle course ID and folder activity ID.
 private struct CampusPDFPlacement: Codable, Equatable {
@@ -291,7 +291,7 @@ private enum CampusNotesError: LocalizedError {
     }
     private func refreshPendingReturns() {
         let fm = FileManager.default
-        let folders = (try? fm.contentsOfDirectory(at: pendingDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles])) ?? []
+        let folders = (try? fm.contentsOfDirectory(at: pendingDirectory, includingPropertiesForKeys: [.isDirectoryKey], options: [])) ?? []
         let files = folders.flatMap { folder -> [URL] in
             guard UUID(uuidString: folder.lastPathComponent) != nil,
                   (try? folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey]).isDirectory) == true else { return [] }
@@ -409,7 +409,7 @@ private enum CampusNotesError: LocalizedError {
         CampusImportedPDFs.shared.changed()
     }
     private func storageName(_ version: CampusNoteVersion, title: String) -> String {
-        if version.kind == "file" { return Self.safeTitle(title) }
+        if version.kind == "file" { return title }
         return Self.safeTitle(title) + "." + version.ext
     }
     func url(_ version: CampusNoteVersion, in record: CampusNoteRecord) -> URL? {
@@ -423,7 +423,10 @@ private enum CampusNotesError: LocalizedError {
         guard Self.isDigest(payload.documentID) else { throw CampusNotesError.invalid }
         try validate(payload.data, version: payload.version)
         if payload.version.kind == "file" {
-            guard let p = payload.placement, p.originalDigest == payload.version.digest else { throw CampusNotesError.invalid }
+            guard let p = payload.placement, p.originalDigest == payload.version.digest,
+                  !payload.title.isEmpty, payload.title != ".", payload.title != "..",
+                  !payload.title.contains("/"), payload.title.utf8.count <= 255,
+                  !payload.title.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw CampusNotesError.invalid }
         }
         if deletedIDs.contains(payload.documentID) { return false }
         if let placement = payload.placement, CampusPersonalFolders.shared.isDeletedKey(placement.folderKey) { return false }
@@ -432,7 +435,7 @@ private enum CampusNotesError: LocalizedError {
             guard placement.valid, placement.documentID == payload.documentID,
                   payload.version.kind != "original" || payload.version.digest == placement.originalDigest else { throw CampusNotesError.invalid }
         }
-        var item = record(payload.documentID) ?? CampusNoteRecord(id: payload.documentID, title: Self.safeTitle(payload.title), versions: [], placement: payload.placement)
+        var item = record(payload.documentID) ?? CampusNoteRecord(id: payload.documentID, title: payload.version.kind == "file" ? payload.title : Self.safeTitle(payload.title), versions: [], placement: payload.placement)
         if let placement = payload.placement, let existing = item.placement, existing != placement {
             // Folder title may change on Moodle, but placement identity must not.
             guard existing.documentID == placement.documentID else { throw CampusNotesError.invalid }
@@ -997,7 +1000,7 @@ private struct CampusNoteTransfer: FileDocument {
                                                         onViewPDF(MoodleFile(url: url, studyID: item.id, isAnnotation: version.kind == "annotated"))
                                                     }.buttonStyle(.borderless)
                                                 }
-                                                if let tagged = library.handoff(version, in: item) {
+                                                if version.kind != "file", let tagged = library.handoff(version, in: item) {
                                                     goodNotesButton(tagged, title: "Import copy into GoodNotes")
                                                 }
                                                 Spacer()
@@ -1625,7 +1628,8 @@ private struct CampusMaterialName: Codable, Equatable {
                       envelope.version.digest == CampusProgress.hash(envelope.data),
                       filename(value, data: envelope.data) == file.lastPathComponent else { continue }
                 if let old = next[value.id] {
-                    if value.date > old.date || (value.date == old.date && envelope.version.digest > CampusProgress.hash(try bytes(old))) {
+                    let oldDigest = CampusProgress.hash(try bytes(old))
+                    if value.date > old.date || (value.date == old.date && envelope.version.digest > oldDigest) {
                         next[value.id] = value
                     }
                 } else { next[value.id] = value }

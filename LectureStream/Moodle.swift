@@ -38,6 +38,7 @@ struct MoodleNote: Codable, Equatable {
     struct Block: Codable, Equatable {
         let style: String
         let text: String
+        var table: [[String]]? = nil
     }
     struct Reference: Codable, Equatable {
         let title: String
@@ -70,7 +71,8 @@ struct MoodleLink: Identifiable, Equatable {
     var id: String { url.absoluteString }
     var isCourse: Bool { url.path == "/course/view.php" && note == nil }
     var isPersonalFolder: Bool { url.scheme == "campus-local" && url.host == "folder" }
-    var isFolder: Bool { note == nil && (isPersonalFolder || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
+    var isPageActivity: Bool { note == nil && url.path == "/mod/page/view.php" }
+    var isFolder: Bool { note == nil && (isPersonalFolder || isPageActivity || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
     var icon: String {
         if note != nil { return "text.alignleft" }
         if isCourse { return "books.vertical" }
@@ -566,8 +568,9 @@ struct MoodleFile: Identifiable {
     fileprivate static let indexScript = #"""
         (() => {
           const path = location.pathname;
+          const isPage = path === '/mod/page/view.php';
           const inCourse = path.startsWith('/course/') && path !== '/course/index.php' ||
-                           path === '/mod/folder/view.php' || path === '/mod/resource/view.php';
+                           path === '/mod/folder/view.php' || path === '/mod/resource/view.php' || isPage;
           const campusList = !inCourse ? document.querySelector('#coc-courselist') : null;
           const root = campusList || document.querySelector('#region-main') || document.querySelector('main') || document.body;
           const visible = el => !el.closest('[hidden], [aria-hidden=true]') &&
@@ -651,7 +654,7 @@ struct MoodleFile: Identifiable {
           }
           // TUM's custom course overview is not necessarily inside region-main.
           // Search the main area first, then the rest of the document on dashboards.
-          for (const a of root.querySelectorAll('a[href]')) {
+          if (!isPage) for (const a of root.querySelectorAll('a[href]')) {
             if (output.length >= 1000) break;
             add(a, a.getAttribute('href'), '');
           }
@@ -673,7 +676,66 @@ struct MoodleFile: Identifiable {
           }
           // Moodle course section descriptions and label/text-area activities.
           // Convert DOM into a bounded, inert representation, never execute stored HTML.
-          if (inCourse && path !== '/mod/folder/view.php' && path !== '/mod/resource/view.php') {
+
+          if (isPage) {
+            const box = root.querySelector('.generalbox .no-overflow, .generalbox .content, .page-content .no-overflow') ||
+                        root.querySelector('.generalbox, [role="main"] .no-overflow, .page-content') || root;
+            const excluded = 'nav,header,footer,script,style,form,button,.activity-navigation,.section-navigation,.breadcrumb,.activity-information,.completion-info,.availabilityinfo,.editing,.drawer,.courseindex,#course-index,#courseindex,.errorbox,[data-rel=fatalerror]';
+            const blocks = [], references = [], refSeen = new Set();
+            const tags = 'h1,h2,h3,h4,h5,h6,p,li,pre,blockquote,table';
+            for (const el of Array.from(box.querySelectorAll(tags)).slice(0,600)) {
+              if (el.closest(excluded) || !visible(el)) continue;
+              if (el.tagName !== 'TABLE' && el.closest('table')) continue;
+              if (el.tagName === 'TABLE') {
+                const rows = Array.from(el.rows).slice(0,200).map(row =>
+                  Array.from(row.cells).slice(0,16).map(cell => clean(cell.innerText || cell.textContent).slice(0,2000)));
+                if (rows.length) blocks.push({style:'table',text:rows.map(row=>row.join(' | ')).join('\n'),table:rows});
+                continue;
+              }
+              if (el.tagName !== 'LI' && (el.closest('li') || el.querySelector(tags))) continue;
+              const clone = el.cloneNode(true);
+              if (el.tagName === 'LI') clone.querySelectorAll('ol,ul').forEach(x=>x.remove());
+              clone.querySelectorAll('script,style,button,form').forEach(x=>x.remove());
+              const text = clean(clone.textContent).slice(0,10000);
+              if (!text) continue;
+              let style = /^H[1-6]$/.test(el.tagName) ? 'heading' : el.tagName === 'LI' ? 'bullet' : el.tagName === 'PRE' ? 'code' : 'paragraph';
+              let prefix = '';
+              if (el.tagName === 'LI' && el.parentElement?.tagName === 'OL') {
+                const start = Number(el.parentElement.getAttribute('start') || 1);
+                const offset = Array.from(el.parentElement.children).filter(x=>x.tagName==='LI').indexOf(el);
+                prefix = (Number.isFinite(start) ? start+offset : offset+1) + '. ';
+                style = 'paragraph';
+              }
+              blocks.push({style,text:prefix+text});
+            }
+            if (!blocks.length && box !== root) {
+              const clone = box.cloneNode(true);
+              clone.querySelectorAll(excluded).forEach(x=>x.remove());
+              const text = clean(clone.textContent).slice(0,30000);
+              if (text) blocks.push({style:'paragraph',text});
+            }
+            for (const anchor of Array.from(box.querySelectorAll('a[href]')).slice(0,400)) {
+              if (anchor.closest(excluded) || !visible(anchor)) continue;
+              let u; try { u = new URL(anchor.getAttribute('href'), location.href); } catch { continue; }
+              if (u.protocol !== 'https:' || u.username || u.password ||
+                  [...u.searchParams.keys()].some(k=>/^(sesskey|token|wstoken|password|auth|code|edit|delete|action)$/i.test(k))) continue;
+              if (u.pathname === location.pathname && u.searchParams.get('id') === new URL(location.href).searchParams.get('id') && u.origin === location.origin) continue;
+              const label = clean(anchor.innerText || anchor.textContent || anchor.getAttribute('title') || anchor.querySelector('img')?.alt || u.hostname);
+              if (!label || refSeen.has(u.href)) continue;
+              refSeen.add(u.href);
+              const moodle = ['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname);
+              if (moodle && (u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/mod/resource/view.php' || u.pathname === '/mod/page/view.php')) {
+                add(anchor, u.href, label);
+              } else {
+                references.push({title:label.slice(0,500),url:u.href});
+              }
+            }
+            if (blocks.length || references.length) {
+              const url = new URL(location.href); url.hash = 'campus-note-page';
+              output.unshift({title:'Page contents',url:url.href,section:'Page contents',hidden:null,visibilityAction:null,note:{blocks,references}});
+            }
+          }
+          if (inCourse && !isPage && path !== '/mod/folder/view.php' && path !== '/mod/resource/view.php') {
             const candidates = Array.from(root.querySelectorAll(
               '.section-summary, .summary, .sectiondescription, .section-description, [data-for="section_description"], [data-region="section-description"], .modtype_label, [data-modname="label"], [data-modtype="label"], .activity-label, .activity-altcontent, .contentwithoutlink, .course-description-item, .description-inner, .activity-description, .section .no-overflow, .course-section .no-overflow, [data-for="section"] .no-overflow'
             )).filter(el => !el.closest('nav, [role=navigation], .drawer, #course-index, .courseindex, .availabilityinfo, .editing, .activity-hidden, .hiddenactivity'));
@@ -906,6 +968,14 @@ struct MoodleFile: Identifiable {
                 notice = "External link blocked. Only official TUM / LRZ pages are opened inside Moodle."
                 decisionHandler(.cancel); return
             }
+            // File links activated in a Moodle activity use the same persistent identity.
+            if action.navigationType == .linkActivated, isMoodle(url),
+               url.path.hasPrefix("/pluginfile.php/") || url.path == "/mod/resource/view.php" {
+                if openSavedAnnotation(url) { decisionHandler(.cancel); return }
+                requestedNoteSource = url
+            } else if action.navigationType == .linkActivated {
+                requestedNoteSource = nil
+            }
             if action.shouldPerformDownload && isMoodle(url) { decisionHandler(.download); return }
         }
         decisionHandler(.allow)
@@ -965,6 +1035,7 @@ struct MoodleFile: Identifiable {
             return
         }
         if isMoodle(webView.url) {
+            if !downloading { requestedNoteSource = nil }
             if browsingActivity {
                 title = webView.title ?? "Moodle activity"
                 nativeMode = false
@@ -1591,8 +1662,12 @@ struct MoodleScreen: View {
                         }
                             .contextMenu {
                                 if item.isFolder {
-                                    Button { requestFolder(in: item) } label: { Label("New folder here", systemImage: "folder.badge.plus") }
-                                    Button { importPDFs(into: item) } label: { Label("Import PDFs into folder", systemImage: "doc.badge.plus") }
+                                    if item.isPageActivity {
+                                        Button("Open activity on Moodle") { model.open(item.url) }.disabled(!offline.online)
+                                    } else {
+                                        Button { requestFolder(in: item) } label: { Label("New folder here", systemImage: "folder.badge.plus") }
+                                        Button { importPDFs(into: item) } label: { Label("Import PDFs into folder", systemImage: "doc.badge.plus") }
+                                    }
                                 }
                                 if item.isCourse {
                                     Button(offline.course(for: item.url) == nil ? "Download course" : "Sync settings") { configureSync(item) }.disabled(!offline.online || offline.busy)
@@ -1617,13 +1692,18 @@ struct MoodleScreen: View {
                             }
                         }
                         if item.isFolder && expandedFolders.contains(item.url) {
+                            if item.isPageActivity {
+                                Button { model.open(item.url) } label: { Label("Open activity on Moodle", systemImage: "globe").font(.caption) }
+                                    .buttonStyle(.borderless).disabled(!offline.online)
+                            } else {
                             Button { requestFolder(in: item) } label: {
                                 Label("New folder here", systemImage: "folder.badge.plus").font(.caption)
                             }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
                             Button { importPDFs(into: item) } label: {
                                     Label("Import PDFs here", systemImage: "doc.badge.plus").font(.caption)
                                 }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
-                                if let children = folderChildren(item) {
+                                                            }
+                            if let children = folderChildren(item) {
                                 if children.isEmpty { Text("Empty folder").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 7)) * 18) }
                             } else if !offline.online {
                                 Text("Folder not synchronized").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 7)) * 18)
@@ -1716,7 +1796,7 @@ struct MoodleScreen: View {
     private func openReference(_ reference: MoodleNote.Reference) {
         guard reference.url.scheme == "https", reference.url.user == nil, reference.url.password == nil else { return }
         if ["moodle.tum.de", "www.moodle.tum.de"].contains(reference.url.host?.lowercased() ?? ""),
-           reference.url.path.hasPrefix("/pluginfile.php/") {
+           (reference.url.path.hasPrefix("/pluginfile.php/") || reference.url.path == "/mod/resource/view.php") {
             openItem(MoodleLink(title: reference.title, url: reference.url, section: "Course information"))
         } else {
             guard offline.online else { materialError = "This link requires an internet connection."; return }
@@ -1746,9 +1826,13 @@ struct MoodleScreen: View {
             }
             if !expandedNotes.contains(item.id) {
                 ForEach(Array(note.blocks.enumerated()), id: \.offset) { _, block in
-                    Text((block.style == "bullet" ? "•  " : "") + block.text)
-                        .font(block.style == "heading" ? .headline : block.style == "code" ? .system(.body, design: .monospaced) : .body)
-                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    if let rows = block.table, !rows.isEmpty {
+                        MoodleNativeTable(rows: rows)
+                    } else {
+                        Text((block.style == "bullet" ? "•  " : "") + block.text)
+                            .font(block.style == "heading" ? .headline : block.style == "code" ? .system(.body, design: .monospaced) : .body)
+                            .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
                 }
                 ForEach(Array(note.references.enumerated()), id: \.offset) { _, reference in
                     Button { openReference(reference) } label: {
@@ -1768,6 +1852,8 @@ struct MoodleScreen: View {
     }
     private func materialKind(_ item: MoodleLink) -> String {
         let path = item.url.path
+        if item.isPersonalFolder { return "Personal folder · Available offline" }
+        if item.isPageActivity { return "Moodle page · Text and materials" }
         if item.url.scheme == "campus-local" { return "Personal PDF · Available offline" }
         if path.hasPrefix("/pluginfile.php/") || path.contains("/mod/resource/") { return "Document" }
         if path.contains("/mod/folder/") || path == "/course/section.php" { return "Folder / section" }
@@ -1931,7 +2017,7 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
         guard let url, url.scheme == "https", url.user == nil, url.password == nil,
               url.port == nil || url.port == 443,
               ["moodle.tum.de", "www.moodle.tum.de"].contains(url.host?.lowercased() ?? "") else { return false }
-        let allowedPaths = fresh ? ["/course/view.php", "/mod/folder/view.php", "/course/section.php", "/mod/resource/view.php"] : ["/mod/folder/view.php", "/course/section.php"]
+        let allowedPaths = fresh ? ["/course/view.php", "/mod/folder/view.php", "/course/section.php", "/mod/resource/view.php", "/mod/page/view.php"] : ["/mod/folder/view.php", "/course/section.php", "/mod/page/view.php"]
         guard allowedPaths.contains(url.path),
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               items.contains(where: { $0.name == "id" && Int($0.value ?? "") != nil }),
@@ -1949,7 +2035,7 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
             }
         }
         guard loaded, !Task.isCancelled, allowed(web.url) else { return nil }
-        if fresh {
+        if fresh || url.path == "/mod/page/view.php" {
             // Avoid treating a sign-in or permission error page as an empty course.
             let valid = try? await web.evaluateJavaScript("!document.querySelector('form#login, input[type=password], .errorbox, [data-rel=fatalerror]') && !!document.querySelector('#region-main, main')") as? Bool
             guard valid == true else { return nil }
@@ -1968,7 +2054,8 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
                     if u.path == "/course/section.php", u.fragment?.hasPrefix("campus-note-") != true, url.path != "/course/view.php" { return nil }
                     return MoodleLink(title: link.title, url: u, section: link.section, note: link.note)
                 }
-                if !children.isEmpty || delay > 0 { return children }
+                if !children.isEmpty { return children }
+                if delay > 0 { return url.path == "/mod/page/view.php" ? nil : children }
             }
         }
         return nil
@@ -2612,5 +2699,31 @@ private final class CampusPencilStamp: PDFAnnotation {
         structureChanged = false
         insertionError = nil
         session?.cleanUp(); session = nil
+    }
+}
+
+private struct MoodleNativeTable: View {
+    let rows: [[String]]
+    private var columns: Int { min(16, rows.map(\.count).max() ?? 0) }
+    var body: some View {
+        ScrollView(.horizontal) {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { index, row in
+                    HStack(alignment: .top, spacing: 0) {
+                        ForEach(0..<columns, id: \.self) { col in
+                            Text(col < row.count ? row[col] : "")
+                                .font(index == 0 ? .subheadline.bold() : .subheadline)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: col == 0 ? 105 : 230, alignment: .leading)
+                                .padding(8)
+                                .background(index == 0 ? Color.secondary.opacity(0.13) : Color.clear)
+                                .overlay(alignment: .trailing) { Rectangle().fill(Color.secondary.opacity(0.2)).frame(width: 1) }
+                        }
+                    }
+                    Divider()
+                }
+            }.overlay(Rectangle().stroke(Color.secondary.opacity(0.2), lineWidth: 1))
+        }
     }
 }

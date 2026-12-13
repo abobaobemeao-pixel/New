@@ -217,7 +217,7 @@ private enum CampusNotesError: LocalizedError {
     }
     private func existingID(for file: MoodleFile, allowHash: Bool) -> String? {
         if let id = file.studyID, record(id) != nil { return id }
-        if let id = Self.sourceIdentity(file.source) { return record(id) != nil ? id : nil }
+        if let id = Self.sourceIdentity(file.source), record(id) != nil { return id }
         guard allowHash, !file.isAnnotation, file.url.pathExtension.lowercased() == "pdf",
               let bytes = try? read(file.url, maximum: maxBytes) else { return nil }
         let id = Self.hash(bytes)

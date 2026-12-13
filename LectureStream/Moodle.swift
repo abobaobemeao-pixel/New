@@ -6,6 +6,7 @@ import UIKit
 struct MoodleLink: Identifiable {
     let title: String
     let url: URL
+    let section: String
     var id: String { url.absoluteString }
     var isCourse: Bool { url.path == "/course/view.php" }
     var icon: String {
@@ -19,6 +20,28 @@ struct MoodleLink: Identifiable {
     }
 }
 
+struct MoodleCourseFilter: Identifiable, Decodable {
+    struct Option: Identifiable, Decodable {
+        let index: Int
+        let title: String
+        var id: Int { index }
+    }
+    let id: String
+    let title: String
+    let selected: Int
+    let options: [Option]
+    var selectedTitle: String { options.first(where: { $0.index == selected })?.title ?? title }
+}
+private struct MoodlePageIndex: Decodable {
+    struct Link: Decodable {
+        let title: String
+        let url: String
+        let section: String
+    }
+    let title: String
+    let links: [Link]
+    let filters: [MoodleCourseFilter]
+}
 struct MoodleFile: Identifiable {
     let url: URL
     var id: URL { url }
@@ -35,11 +58,22 @@ struct MoodleFile: Identifiable {
     @Published private(set) var canGoForward = false
     @Published private(set) var downloading = false
     @Published var notice: String?
-    @Published var nativeMode = false
+    @Published var nativeMode = true
+    @Published private(set) var filters: [MoodleCourseFilter] = []
+    @Published private(set) var courseTitle: String?
+    @Published private(set) var indexReady = false
+    @Published private(set) var signingIn = false
     @Published var preview: MoodleFile?
     @Published private(set) var lastFile: MoodleFile?
     private var scanTask: Task<Void, Never>?
     private var webPreference = false
+    private var browsingActivity = false
+    private var indexURL: URL?
+    private var selectedCourseURL: URL?
+    private var pendingMaterial = false
+    private var previousLinks: [MoodleLink] = []
+    private var previousTitle = "My courses"
+    private var previousFilters: [MoodleCourseFilter] = []
     private var started = false
     private var resetting = false
     private var transfers: [ObjectIdentifier: WKDownload] = [:]
@@ -63,36 +97,96 @@ struct MoodleFile: Identifiable {
         started = true
         homePage()
     }
-    func homePage() { open(Self.home) }
+    func homePage() {
+        courseTitle = nil
+        selectedCourseURL = nil
+        open(Self.home)
+    }
     func dashboard() { open(URL(string: "https://www.moodle.tum.de/my/")!) }
     func calendar() { open(URL(string: "https://www.moodle.tum.de/calendar/view.php?view=upcoming")!) }
     func open(_ url: URL) {
         guard !resetting, allowed(url) else { notice = "This link is outside the approved TUM / LRZ domains."; return }
-        webPreference = false
-        nativeMode = false
+        let path = url.path
+        if path == "/course/view.php" {
+            selectedCourseURL = url
+            courseTitle = links.first(where: { $0.url == url })?.title ?? "Course"
+        }
+        let material = path.hasPrefix("/pluginfile.php/") || path == "/mod/resource/view.php"
+        if material {
+            previousLinks = links; previousTitle = title; previousFilters = filters
+        }
+        pendingMaterial = material
+        browsingActivity = !(path.hasPrefix("/my") || path.hasPrefix("/course/") ||
+            path == "/mod/folder/view.php" || material || path == "/")
+        webPreference = browsingActivity
+        nativeMode = !browsingActivity
+        indexReady = false
         webView.load(URLRequest(url: url))
     }
     func back() {
         guard webView.canGoBack else { return }
         webPreference = false
-        nativeMode = false
+        browsingActivity = false
+        pendingMaterial = false
+        nativeMode = true
+        indexReady = false
         webView.goBack()
     }
     func forward() {
         guard webView.canGoForward else { return }
         webPreference = false
-        nativeMode = false
+        browsingActivity = false
+        pendingMaterial = false
+        nativeMode = true
+        indexReady = false
         webView.goForward()
     }
     func refresh() {
         if webView.url == nil { homePage() }
-        else { webPreference = false; webView.reload() }
+        else {
+            if !signingIn && !browsingActivity { webPreference = false; nativeMode = true }
+            indexReady = false
+            webView.reload()
+        }
     }
     func showPage() { webPreference = true; nativeMode = false }
     func showList() {
         webPreference = false
-        if !links.isEmpty { nativeMode = true }
-        else { scheduleScan(); notice = "The native list reads available course and material links from the current Moodle page. Use the page if it has no list." }
+        if signingIn { notice = "Finish your university sign-in first."; return }
+        if browsingActivity {
+            if let indexURL { open(indexURL) } else { homePage() }
+            return
+        }
+        nativeMode = true
+        scheduleScan()
+    }
+    func returnToCourse() {
+        if let selectedCourseURL { open(selectedCourseURL) }
+        else { homePage() }
+    }
+
+    // A native filter mirrors an actual, visible course-list select control.
+    // The chosen index is passed as data, never interpolated into executable JS.
+    func choose(_ filter: MoodleCourseFilter, option: MoodleCourseFilter.Option) async {
+        guard !resetting, !signingIn, courseTitle == nil, isMoodle(webView.url),
+              filters.contains(where: { $0.id == filter.id && $0.options.contains(where: { $0.index == option.index && $0.title == option.title }) }) else { return }
+        let script = """
+        const el = Array.from(document.querySelectorAll('select')).find(e =>
+            e.dataset.campusFilterId === filterID && e.getClientRects().length);
+        if (!el || !el.options[optionIndex] ||
+            el.options[optionIndex].textContent.trim() !== optionTitle) return false;
+        el.selectedIndex = optionIndex;
+        el.dispatchEvent(new Event('input', {bubbles:true}));
+        el.dispatchEvent(new Event('change', {bubbles:true}));
+        return true;
+        """
+        do {
+            let result = try await webView.callAsyncJavaScript(script,
+                arguments: ["filterID": filter.id, "optionIndex": option.index, "optionTitle": option.title],
+                in: nil, contentWorld: .page)
+            if result as? Bool == true { scheduleScan() }
+            else { notice = "This Moodle filter changed. Reload the course list." }
+        } catch { notice = "Could not apply this filter. Reload and try again." }
     }
 
     private func isMoodle(_ url: URL?) -> Bool {
@@ -106,54 +200,144 @@ struct MoodleFile: Identifiable {
         return host == "tum.de" || host.hasSuffix(".tum.de") || host == "lrz.de" || host.hasSuffix(".lrz.de")
     }
 
-    // Read only links rendered for the signed-in user on actual Moodle pages.
-    // Never inspect login forms, input values, cookies, tokens, or other origins.
+    // Inspect only public-to-the-session course/resource links and visible course
+    // filters on the official Moodle origin; never inspect credential inputs.
+    private func authenticationPage(_ url: URL?) -> Bool {
+        guard let url else { return false }
+        if !isMoodle(url) { return true }
+        return url.path.hasPrefix("/login") || url.path.hasPrefix("/auth/") ||
+            url.path.hasPrefix("/Shibboleth.sso")
+    }
+
     private func scheduleScan() {
         scanTask?.cancel()
         scanTask = Task { [weak self] in
-            for delay: UInt64 in [0, 700_000_000, 1_800_000_000] {
+            for delay: UInt64 in [0, 400_000_000, 900_000_000, 1_800_000_000, 3_000_000_000] {
                 if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
                 guard let self, !Task.isCancelled else { return }
-                await self.scan()
+                await self.scan(finalAttempt: delay == 3_000_000_000)
             }
         }
     }
-    private func scan() async {
-        guard let page = webView.url, isMoodle(page) else { return }
-        let path = page.path
-        guard path == "/my/" || path == "/my" || path == "/my/index.php" || path == "/my/courses.php" || path == "/course/view.php" || path == "/course/section.php" || path == "/mod/folder/view.php" else { return }
-        let script = """
+    private func scan(finalAttempt: Bool = false) async {
+        guard !resetting, let page = webView.url, isMoodle(page), !authenticationPage(page), !browsingActivity else { return }
+        let script = #"""
         (() => {
-          const root = document.querySelector('#region-main') || document.querySelector('main') || document.querySelector('[role=main]');
-          if (!root) return [];
-          const inCourse = location.pathname.startsWith('/course/') || location.pathname.startsWith('/mod/folder/');
-          const output = []; const seen = new Set();
-          for (const a of root.querySelectorAll('a[href]')) {
-            if (!a.getClientRects().length || getComputedStyle(a).visibility === 'hidden') continue;
-            const u = new URL(a.href, location.href);
-            if (u.origin !== location.origin || u.protocol !== 'https:') continue;
-            const isCourse = u.pathname === '/course/view.php' && /^\\d+$/.test(u.searchParams.get('id') || '');
-            const isMaterial = /^\\/mod\\/[a-z_]+\\/view\\.php$/.test(u.pathname) ||
-                u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
-            if (inCourse ? !isMaterial : !isCourse) continue;
-            const text = (a.innerText || a.getAttribute('aria-label') || a.getAttribute('title') || '').replace(/\\s+/g,' ').trim();
-            if (!text || text.length > 500 || seen.has(u.href)) continue;
-            seen.add(u.href); output.push({title:text, url:u.href});
-            if (output.length >= 500) break;
+          const path = location.pathname;
+          const inCourse = path.startsWith('/course/') && path !== '/course/index.php' ||
+                           path === '/mod/folder/view.php' || path === '/mod/resource/view.php';
+          const root = document.querySelector('#region-main') || document.querySelector('main') || document.body;
+          const visible = el => !el.closest('[hidden], [aria-hidden=true]') &&
+                              getComputedStyle(el).display !== 'none' &&
+                              getComputedStyle(el).visibility !== 'hidden';
+          const clean = s => (s || '').replace(/\s+/g,' ').trim();
+          const seen = new Set(), output = [];
+          function sectionName(a) {
+            const section = a.closest('li.section, .course-section, [data-for="section"], .section.main, [id^="section-"]');
+            if (!section) return 'Course materials';
+            const heading = section.querySelector('.sectionname, .section-title, [data-for="section_title"], h2, h3, h4');
+            return clean(heading?.innerText || heading?.textContent) || 'Course materials';
           }
-          return output;
+          function add(a, raw, fallback) {
+            if (!raw || !visible(a)) return;
+            let u;
+            try { u = new URL(raw, location.href); } catch { return; }
+            if (u.protocol !== 'https:' ||
+                !['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname) ||
+                u.username || u.password || (u.port && u.port !== '443')) return;
+            const course = u.pathname === '/course/view.php' && /^\d+$/.test(u.searchParams.get('id') || '');
+            const material = /^\/mod\/[a-z_]+\/view\.php$/.test(u.pathname) ||
+                u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
+            if (inCourse ? !material : !course) return;
+            if (inCourse && !u.pathname.startsWith('/pluginfile.php/') && !u.searchParams.get('id')) return;
+            // Do not surface navigation/sidebar copies, edit actions, or session-key links.
+            if (u.searchParams.has('sesskey') || u.searchParams.has('edit')) return;
+            const activity = a.querySelector('.instancename, .activityname, .aalink, .coursename');
+            const title = clean(activity?.innerText || a.innerText || a.getAttribute('aria-label') ||
+                                a.getAttribute('title') || a.textContent || fallback);
+            if (!title || title.length > 1000) return;
+            u.hash = '';
+            const key = u.pathname + (u.searchParams.get('id') ? '?id=' + u.searchParams.get('id') : u.search);
+            if (seen.has(key)) return;
+            seen.add(key);
+            output.push({title, url:u.href, section: inCourse ? sectionName(a) : 'My courses'});
+          }
+          // TUM's custom course overview is not necessarily inside region-main.
+          // Search the main area first, then the rest of the document on dashboards.
+          for (const a of root.querySelectorAll('a[href]')) {
+            if (output.length >= 1000) break;
+            add(a, a.getAttribute('href'), '');
+          }
+          if (!inCourse) {
+            for (const a of document.querySelectorAll('a[href]')) {
+              if (output.length >= 1000) break;
+              if (a.closest('header, nav, [role=navigation], footer, .drawer')) continue;
+              add(a, a.getAttribute('href'), '');
+            }
+          }
+          if (path === '/mod/resource/view.php') {
+            for (const a of root.querySelectorAll('iframe[src], object[data], embed[src]')) {
+              const raw = a.getAttribute('src') || a.getAttribute('data');
+              if (!raw) continue;
+              let u; try { u = new URL(raw, location.href); } catch { continue; }
+              if (!u.pathname.startsWith('/pluginfile.php/')) continue;
+              let name = u.pathname.split('/').pop() || 'Open document';
+              try { name = decodeURIComponent(name); } catch {}
+              add(a, raw, name);
+            }
+          }
+          const filters = [];
+          if (!inCourse) {
+            for (const [i,el] of Array.from(document.querySelectorAll('select')).entries()) {
+              if (!visible(el) || !el.getClientRects().length || el.disabled || el.multiple) continue;
+              const label = clean(Array.from(el.labels || []).map(x => x.innerText || x.textContent).join(' ') ||
+                                  el.getAttribute('aria-label') || el.getAttribute('title') || el.name || el.id);
+              const optionText = Array.from(el.options).map(x => clean(x.textContent)).join(' ');
+              const semester = /semester|teaching.term|term|wise|sose|wintersemester|sommersemester/i.test(label + ' ' + optionText);
+              const institution = /einrichtung|institution|department|faculty|fakultät|organisation/i.test(label);
+              if (!semester && !institution) continue;
+              const id = 'campus-filter-' + i;
+              el.dataset.campusFilterId = id;
+              const options = Array.from(el.options).map((o,index) => ({index,title:o.textContent.trim(),disabled:o.disabled}))
+                  .filter(o => o.title && !o.disabled).map(({index,title}) => ({index,title}));
+              if (options.length) filters.push({id,title: semester ? 'Semester' : 'Institution',selected:el.selectedIndex,options});
+            }
+          }
+          const heading = root.querySelector('h1') || document.querySelector('h1');
+          return JSON.stringify({ title: clean(heading?.innerText || document.title) || 'Moodle', links: output, filters });
         })()
-        """
-        guard let result = try? await webView.evaluateJavaScript(script) as? [[String: String]],
-              !Task.isCancelled, webView.url == page else { return }
+        """#
+        guard let raw = try? await webView.evaluateJavaScript(script) as? String,
+              let data = raw.data(using: .utf8),
+              let index = try? JSONDecoder().decode(MoodlePageIndex.self, from: data),
+              !Task.isCancelled, webView.url == page else {
+            if finalAttempt && !Task.isCancelled && webView.url == page { indexReady = true }
+            return
+        }
         var seen = Set<URL>()
-        let parsed = result.compactMap { entry -> MoodleLink? in
-            guard let name = entry["title"], let raw = entry["url"], let url = URL(string: raw), isMoodle(url), seen.insert(url).inserted else { return nil }
-            return MoodleLink(title: name, url: url)
+        let parsed = index.links.compactMap { entry -> MoodleLink? in
+            guard let url = URL(string: entry.url), isMoodle(url), seen.insert(url).inserted else { return nil }
+            return MoodleLink(title: entry.title, url: url, section: entry.section)
         }
         links = parsed
-        if !parsed.isEmpty && !webPreference { nativeMode = true }
-        if parsed.isEmpty { nativeMode = false }
+        filters = index.filters
+        let path = page.path
+        if path == "/course/view.php" {
+            selectedCourseURL = page
+            if !index.title.isEmpty { courseTitle = index.title }
+        } else if path.hasPrefix("/my") || (path == "/" && parsed.contains(where: \.isCourse)) {
+            courseTitle = nil
+            selectedCourseURL = nil
+        }
+        title = courseTitle ?? "My courses"
+        if path == "/course/section.php" || path == "/mod/folder/view.php" || path == "/mod/resource/view.php" {
+            title = index.title
+        }
+        if !parsed.isEmpty || finalAttempt {
+            indexReady = true
+            indexURL = page
+        }
+        if !webPreference { nativeMode = true }
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -188,27 +372,49 @@ struct MoodleFile: Identifiable {
         scanTask?.cancel()
         loading = true
         notice = nil
-        links = []
-        nativeMode = false
+        indexReady = false
+        if !pendingMaterial { links = []; filters = [] }
+        if !webPreference && !browsingActivity { nativeMode = true }
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        updateNavigation()
+        if authenticationPage(webView.url) {
+            signingIn = true
+            nativeMode = false
+            title = "University sign-in"
+        }
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         loading = false
         updateNavigation()
+        signingIn = authenticationPage(webView.url)
+        if signingIn {
+            title = "University sign-in"
+            nativeMode = false
+            return
+        }
         if isMoodle(webView.url) {
-            title = webView.title ?? "TUM Moodle"
-            scheduleScan()
-        } else { title = "University sign-in" }
+            if browsingActivity {
+                title = webView.title ?? "Moodle activity"
+                nativeMode = false
+            } else {
+                if !webPreference { nativeMode = true }
+                pendingMaterial = false
+                scheduleScan()
+            }
+        }
     }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        loading = false; nativeMode = false; links = []
+        loading = false; nativeMode = true; links = []; filters = []; indexReady = true
         notice = "Moodle page closed by iOS. Tap Reload to reopen it."
     }
     private func failed(_ error: Error) {
         loading = false
         updateNavigation()
         if (error as NSError).code != NSURLErrorCancelled && (error as NSError).code != 102 {
+            indexReady = true
             notice = "Moodle could not open this page. Check your connection or sign in again."
         }
     }
@@ -248,6 +454,10 @@ struct MoodleFile: Identifiable {
         guard !resetting, let file else { return }
         let item = MoodleFile(url: file)
         lastFile = item
+        if pendingMaterial {
+            links = previousLinks; title = previousTitle; filters = previousFilters
+            pendingMaterial = false; indexReady = true; nativeMode = true
+        }
         preview = item
         notice = nil
     }
@@ -256,6 +466,10 @@ struct MoodleFile: Identifiable {
         if let file = destinations.removeValue(forKey: key) { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
         transfers.removeValue(forKey: key)
         downloading = !transfers.isEmpty
+        if pendingMaterial {
+            links = previousLinks; title = previousTitle; filters = previousFilters
+            pendingMaterial = false; indexReady = true; nativeMode = true
+        }
         if !resetting { notice = "File download failed. Try opening the material again." }
     }
     func resetSession() async {
@@ -265,7 +479,10 @@ struct MoodleFile: Identifiable {
         webView.stopLoading()
         for download in Array(transfers.values) { download.cancel { _ in } }
         transfers = [:]; destinations = [:]; downloading = false
-        links = []; nativeMode = false; preview = nil; lastFile = nil
+        links = []; filters = []; courseTitle = nil; selectedCourseURL = nil; indexURL = nil
+        previousLinks = []; previousFilters = []; pendingMaterial = false
+        signingIn = false; browsingActivity = false; nativeMode = true; indexReady = false
+        preview = nil; lastFile = nil
         try? FileManager.default.removeItem(at: folder)
         await dataStore.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
         resetting = false
@@ -286,85 +503,54 @@ struct MoodleScreen: View {
     @State private var confirmReset = false
 
     private var filtered: [MoodleLink] {
-        model.links.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }
+        model.links.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.section.localizedCaseInsensitiveContains(search) }
+    }
+    private var sections: [String] {
+        var seen = Set<String>()
+        return filtered.map(\.section).filter { seen.insert($0).inserted }
     }
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                HStack(spacing: 16) {
-                    Button { model.back() } label: { Image(systemName: "chevron.left") }.disabled(!model.canGoBack).accessibilityLabel("Go back")
-                    Button { model.forward() } label: { Image(systemName: "chevron.right") }.disabled(!model.canGoForward).accessibilityLabel("Go forward")
-                    Spacer()
-                    Label(model.host, systemImage: "lock.fill").font(.caption.monospaced()).lineLimit(1).foregroundStyle(.secondary)
-                    Spacer()
-                    Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("Reload")
-                    if model.loading || model.downloading { ProgressView().controlSize(.small) }
-                }.padding(.horizontal).padding(.vertical, 10).background(.bar)
-                if let notice = model.notice {
+            ZStack {
+                // The official page is used for authentication and data access.
+                // The normal course browser is composed of native SwiftUI views.
+                MoodleWebSurface(model: model)
+                    .opacity(model.nativeMode ? 0 : 1)
+                    .allowsHitTesting(!model.nativeMode)
+                    .accessibilityHidden(model.nativeMode)
+                if model.nativeMode { nativeContent }
+            }
+            .navigationTitle(model.nativeMode ? (model.courseTitle == nil ? "My courses" : "Course materials") : (model.signingIn ? "TUM sign-in" : "Moodle activity"))
+            .navigationBarTitleDisplayMode(.inline)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !model.nativeMode {
                     HStack {
-                        Text(notice).font(.caption).foregroundStyle(.secondary)
+                        Button { model.back() } label: { Image(systemName: "chevron.left") }.disabled(!model.canGoBack)
+                        Button { model.forward() } label: { Image(systemName: "chevron.right") }.disabled(!model.canGoForward)
                         Spacer()
-                        Button { model.notice = nil } label: { Image(systemName: "xmark") }
-                    }.padding(10)
-                }
-                HStack {
-                    Button { search = ""; model.homePage() } label: { Label("Courses", systemImage: "books.vertical") }
-                    Button { model.dashboard() } label: { Label("Dashboard", systemImage: "rectangle.grid.2x2") }
-                    Button { model.calendar() } label: { Label("Calendar", systemImage: "calendar") }
-                }.font(.caption).buttonStyle(.bordered).padding(.vertical, 8)
-                HStack {
-                    Button { model.showList() } label: { Label("Quick list", systemImage: "list.bullet") }
-                        .tint(model.nativeMode ? .accentColor : .secondary)
-                    Button { model.showPage() } label: { Label("Moodle page", systemImage: "globe") }
-                        .tint(model.nativeMode ? .secondary : .accentColor)
-                }.font(.caption).buttonStyle(.bordered).padding(.bottom, 8)
-                Divider()
-                ZStack {
-                    // Keep the authenticated web surface mounted while displaying the native index.
-                    MoodleWebSurface(model: model)
-                        .opacity(model.nativeMode ? 0 : 1)
-                        .allowsHitTesting(!model.nativeMode)
-                        .accessibilityHidden(model.nativeMode)
-                    if model.nativeMode {
-                        VStack(spacing: 0) {
-                            HStack {
-                                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                                TextField("Search courses or materials", text: $search)
-                                if !search.isEmpty {
-                                    Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.foregroundStyle(.secondary)
-                                }
-                            }.padding(11).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10)).padding()
-                            List {
-                                Section {
-                                    if filtered.isEmpty { Text("No matching items").foregroundStyle(.secondary) }
-                                    ForEach(filtered) { item in
-                                        Button {
-                                            search = ""
-                                            model.open(item.url)
-                                        } label: {
-                                            HStack(spacing: 12) {
-                                                Image(systemName: item.icon).foregroundStyle(.orange).frame(width: 30)
-                                                Text(item.title).foregroundStyle(.primary)
-                                                Spacer()
-                                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                                            }.padding(.vertical, 4)
-                                        }.buttonStyle(.plain)
-                                    }
-                                } header: { Text(model.title) }
-                                Section { Button("Open complete Moodle page") { model.showPage() } }
-                            }.listStyle(.insetGrouped)
-                        }.background(Color(uiColor: .systemGroupedBackground))
-                    }
+                        Label(model.host, systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Spacer()
+                        Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                    }.padding().background(.bar)
                 }
             }
-            .navigationTitle("TUM Moodle").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button(action: onCampus) { Label("Campus", systemImage: "square.grid.2x2") } }
+                ToolbarItem(placement: .cancellationAction) {
+                    if !model.signingIn && (!model.nativeMode || model.courseTitle != nil) {
+                        Button { search = ""; if model.nativeMode { model.back() } else { model.showList() } } label: {
+                            Label(model.nativeMode ? "Back" : "Courses", systemImage: "chevron.left")
+                        }
+                    } else { Button(action: onCampus) { Label("Campus", systemImage: "square.grid.2x2") } }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
+                        Button { search = ""; model.homePage() } label: { Label("My courses", systemImage: "books.vertical") }
+                        Button(action: onCampus) { Label("Campus home", systemImage: "square.grid.2x2") }
+                        Button { model.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                         if let file = model.lastFile {
-                            Button { model.preview = file } label: { Label("Last downloaded file", systemImage: "doc") }
+                            Button { model.preview = file } label: { Label("Last opened document", systemImage: "doc") }
                         }
+                        Button { model.calendar() } label: { Label("Moodle calendar", systemImage: "calendar") }
                         Button { model.showPage() } label: { Label("Official Moodle page", systemImage: "globe") }
                         Button(role: .destructive) { confirmReset = true } label: { Label("Clear Moodle session", systemImage: "person.crop.circle.badge.xmark") }
                     } label: { Image(systemName: "ellipsis.circle") }
@@ -376,6 +562,95 @@ struct MoodleScreen: View {
             }
             .sheet(item: $model.preview) { file in MoodleFileSheet(file: file) }
         }
+    }
+    private var nativeContent: some View {
+        List {
+            Section {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text(model.courseTitle ?? "My courses").font(.largeTitle.bold())
+                    Text(model.courseTitle == nil ? "Your enrolled courses and study materials" : model.title)
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }.padding(.vertical, 8)
+                if model.courseTitle == nil {
+                    ForEach(model.filters) { filter in
+                        Menu {
+                            ForEach(filter.options) { option in
+                                Button { search = ""; Task { await model.choose(filter, option: option) } } label: {
+                                    if option.index == filter.selected { Label(option.title, systemImage: "checkmark") }
+                                    else { Text(option.title) }
+                                }
+                            }
+                        } label: {
+                            HStack {
+                                Label(filter.title, systemImage: filter.title == "Semester" ? "calendar" : "building.columns")
+                                    .foregroundStyle(.primary)
+                                Spacer()
+                                Text(filter.selectedTitle).foregroundStyle(.secondary).lineLimit(1)
+                                Image(systemName: "chevron.up.chevron.down").font(.caption)
+                            }
+                        }
+                    }
+                }
+                if model.loading || model.downloading || !model.indexReady {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text(model.downloading ? "Opening document…" : "Loading course materials…").foregroundStyle(.secondary)
+                    }.font(.subheadline)
+                }
+                if let notice = model.notice {
+                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
+            if filtered.isEmpty && model.indexReady && !model.loading {
+                Section {
+                    ContentUnavailableView(
+                        search.isEmpty ? "No course materials found" : "No results",
+                        systemImage: search.isEmpty ? "books.vertical" : "magnifyingglass",
+                        description: Text(search.isEmpty ? "Refresh or complete your TUM sign-in. Some Moodle layouts may not yet be supported." : "Try a different search.")
+                    )
+                    Button("Refresh") { model.refresh() }
+                    Button("Sign in / open official page") { model.showPage() }
+                }
+            }
+            ForEach(sections, id: \.self) { section in
+                Section(section) {
+                    ForEach(filtered.filter { $0.section == section }) { item in
+                        Button {
+                            search = ""
+                            model.open(item.url)
+                        } label: {
+                            HStack(spacing: 13) {
+                                Image(systemName: item.icon)
+                                    .font(.title3.weight(.medium))
+                                    .foregroundStyle(item.isCourse ? Color.blue : Color.orange)
+                                    .frame(width: 44, height: 44)
+                                    .background((item.isCourse ? Color.blue : Color.orange).opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
+                                    Text(item.isCourse ? "Course" : materialKind(item))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 4)
+                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                            }.padding(.vertical, 5)
+                        }.buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .searchable(text: $search, prompt: model.courseTitle == nil ? "Search courses" : "Search materials")
+        .refreshable { model.refresh() }
+        .background(Color(uiColor: .systemGroupedBackground))
+    }
+    private func materialKind(_ item: MoodleLink) -> String {
+        let path = item.url.path
+        if path.hasPrefix("/pluginfile.php/") || path.contains("/mod/resource/") { return "Document" }
+        if path.contains("/mod/folder/") || path == "/course/section.php" { return "Folder / section" }
+        if path.contains("/mod/assign/") { return "Assignment" }
+        if path.contains("/mod/quiz/") { return "Quiz" }
+        if path.contains("/mod/forum/") { return "Forum" }
+        return "Activity"
     }
 }
 

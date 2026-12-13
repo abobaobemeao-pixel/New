@@ -636,10 +636,11 @@ private enum CampusNotesError: LocalizedError {
         guard usbEnabled else { return }
         do {
             if !usbPrepared { try prepareUSB() }
+            CampusProgress.shared.usbTick()
             let fm = FileManager.default
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension == "json" }
+                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") }
             for file in files.prefix(100) {
                 guard !usbFailures.contains(file.lastPathComponent) else { continue }
                 do {
@@ -863,7 +864,7 @@ private struct CampusNoteTransfer: FileDocument {
                             }
                         }
                         Section("Automatic USB synchronization") {
-                            Toggle("Automatically sync study notes over USB", isOn: Binding(
+                            Toggle("Automatically sync study notes and reading progress over USB", isOn: Binding(
                                 get: { library.usbEnabled }, set: { library.setUSB($0) }))
                             Text(library.usbStatus).font(.caption).foregroundStyle(.secondary)
                             #if os(macOS)
@@ -1048,3 +1049,166 @@ private struct CampusNotesPDFView: NSViewRepresentable {
     }
 }
 #endif
+
+
+// Small independent, last-write-wins progress records use the same verified
+// USB transport as notes, but never enter the PDF/GoodNotes library.
+private struct CampusProgressMark: Codable, Equatable {
+    let scope: String
+    let viewed: Bool
+    let date: Date
+    var bytes: Data { Data((scope + (viewed ? ":1" : ":0")).utf8) }
+    var digest: String { CampusProgress.hash(bytes) }
+    var valid: Bool { ["moodle", "external"].contains(scope) && date.timeIntervalSinceReferenceDate.isFinite }
+}
+private struct CampusProgressEnvelope: Codable {
+    struct Version: Codable {
+        let digest: String
+        let kind: String
+        let ext: String
+        let date: Date
+        let device: String
+    }
+    let documentID: String
+    let title: String
+    let version: Version
+    let data: Data
+}
+
+@MainActor final class CampusProgress: ObservableObject {
+    static let shared = CampusProgress()
+    @Published private var records: [String: CampusProgressMark] = [:]
+    @Published private(set) var warning: String?
+    private var lastPublish = Date.distantPast
+    private var badFiles = Set<String>()
+    private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CampusStream/ReadingProgress", isDirectory: true)
+    private var file: URL { root.appendingPathComponent("index.json") }
+    private var usbRoot: URL {
+        #if os(iOS)
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("CampusStreamUSB", isDirectory: true)
+        #else
+        return root.deletingLastPathComponent().appendingPathComponent("CampusStreamUSB", isDirectory: true)
+        #endif
+    }
+    private var outgoing: URL { usbRoot.appendingPathComponent("outbox", isDirectory: true) }
+    private var incoming: URL { usbRoot.appendingPathComponent("inbox", isDirectory: true) }
+    private init() {
+        if let bytes = try? Data(contentsOf: file) {
+            do {
+                let saved = try JSONDecoder().decode([String: CampusProgressMark].self, from: bytes)
+                records = saved.filter { Self.isID($0.key) && $0.value.valid }
+            } catch { warning = "Reading progress could not be loaded." }
+        }
+    }
+    nonisolated static func hash(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+    private static func isID(_ id: String) -> Bool {
+        id.count == 64 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    nonisolated static func key(_ scope: String, _ raw: String) -> String {
+        hash(Data(("campus-progress-v1|" + scope + "|" + raw).utf8))
+    }
+    func value(_ id: String) -> Bool? { records[id]?.viewed }
+    private func commit(_ next: [String: CampusProgressMark]) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(next).write(to: file, options: .atomic)
+        records = next
+    }
+    // Existing local marks have no timestamps. Seed only absent keys at an
+    // old fixed timestamp, so a real action on either device always wins.
+    func seed(_ values: [String: Bool], scope: String) {
+        var next = records
+        for (id, value) in values where Self.isID(id) && next[id] == nil {
+            next[id] = CampusProgressMark(scope: scope, viewed: value, date: Date(timeIntervalSinceReferenceDate: 0))
+        }
+        guard next != records else { return }
+        do { try commit(next); lastPublish = .distantPast }
+        catch { warning = "Could not migrate reading progress." }
+    }
+    @discardableResult func set(_ id: String, scope: String, viewed: Bool) -> Bool {
+        guard Self.isID(id), ["moodle", "external"].contains(scope) else { return false }
+        let date = max(Date(), (records[id]?.date ?? .distantPast).addingTimeInterval(0.001))
+        let mark = CampusProgressMark(scope: scope, viewed: viewed, date: date)
+        var next = records; next[id] = mark
+        do {
+            try commit(next)
+            if UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled") {
+                do { try publish(id, mark) }
+                catch { warning = "Reading progress is saved; USB staging will retry."; lastPublish = .distantPast }
+            }
+            return true
+        } catch { warning = "Could not save reading progress."; return false }
+    }
+    private func name(_ id: String, _ mark: CampusProgressMark) -> String {
+        let stamp = String(format: "%016llx", mark.date.timeIntervalSinceReferenceDate.bitPattern)
+        return id + "-progress-json-" + stamp + "-" + mark.digest + ".json"
+    }
+    private func publish(_ id: String, _ mark: CampusProgressMark) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: outgoing, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let target = outgoing.appendingPathComponent(name(id, mark))
+        if !fm.fileExists(atPath: target.path) {
+            let envelope = CampusProgressEnvelope(documentID: id, title: "Reading progress",
+                version: .init(digest: mark.digest, kind: "progress", ext: "json", date: mark.date, device: "CampusStream"),
+                data: mark.bytes)
+            try JSONEncoder().encode(envelope).write(to: target, options: .atomic)
+        }
+    }
+    private func newer(_ a: CampusProgressMark, _ b: CampusProgressMark) -> Bool {
+        a.date == b.date ? a.digest > b.digest : a.date > b.date
+    }
+    func usbTick() {
+        guard UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled") else { return }
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: incoming, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: outgoing, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            var next = records
+            var received: [(URL, String)] = []
+            let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                .filter { $0.lastPathComponent.contains("-progress-json-") && !badFiles.contains($0.lastPathComponent) }
+            for url in files.prefix(1000) {
+                do {
+                    let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                    guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= 4096 else {
+                        badFiles.insert(url.lastPathComponent); continue
+                    }
+                    let envelope = try JSONDecoder().decode(CampusProgressEnvelope.self, from: Data(contentsOf: url))
+                    guard let text = String(data: envelope.data, encoding: .utf8),
+                          ["moodle:0", "moodle:1", "external:0", "external:1"].contains(text),
+                          Self.isID(envelope.documentID), envelope.version.kind == "progress", envelope.version.ext == "json" else {
+                        badFiles.insert(url.lastPathComponent); continue
+                    }
+                    let mark = CampusProgressMark(scope: text.hasPrefix("moodle:") ? "moodle" : "external",
+                        viewed: text.hasSuffix(":1"), date: envelope.version.date)
+                    guard mark.valid, envelope.version.digest == mark.digest, name(envelope.documentID, mark) == url.lastPathComponent else {
+                        badFiles.insert(url.lastPathComponent); continue
+                    }
+                    if next[envelope.documentID].map({ newer(mark, $0) }) ?? true {
+                        next[envelope.documentID] = mark
+                    }
+                    received.append((url, envelope.documentID))
+                } catch is DecodingError { badFiles.insert(url.lastPathComponent) }
+                catch { warning = "Reading progress import will retry." }
+            }
+            if next != records { try commit(next) }
+            // Publish the winning state before acknowledging an incoming file.
+            for (url, id) in received {
+                if let mark = records[id] { try publish(id, mark); try fm.removeItem(at: url) }
+            }
+            if Date().timeIntervalSince(lastPublish) > 60 || !received.isEmpty {
+                for (id, mark) in records { try publish(id, mark) }
+                // Remove obsolete outbox envelopes only after winners exist.
+                for url in try fm.contentsOfDirectory(at: outgoing, includingPropertiesForKeys: nil) where url.lastPathComponent.contains("-progress-json-") {
+                    let id = String(url.lastPathComponent.prefix(64))
+                    if let mark = records[id], url.lastPathComponent != name(id, mark) { try? fm.removeItem(at: url) }
+                }
+                lastPublish = Date()
+            }
+            if !badFiles.isEmpty { warning = "An invalid USB progress record was ignored." }
+            else { warning = nil }
+        } catch { warning = "Reading progress USB exchange will retry." }
+    }
+}

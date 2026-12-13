@@ -39,3 +39,24 @@ class MergeTests(unittest.TestCase):
         a,_=sample(2,b"%PDF-1.7\na")
         b,_=sample(2,b"%PDF-1.7\nb")
         self.assertEqual(newest([("outbox",a),("inbox",b)])[next(iter(newest([("outbox",a)])))][2],max(a,b))
+
+    def test_progress_unread_wins(self):
+        def mark(stamp, data):
+            digest = hashlib.sha256(data).hexdigest()
+            doc = "b"*64
+            name = f"{doc}-progress-json-{struct.pack('>d', stamp).hex()}-{digest}.json"
+            blob = json.dumps({"documentID":doc, "title":"Reading progress", "version":{"digest":digest,"kind":"progress","ext":"json","date":stamp,"device":"CampusStream"},"data":base64.b64encode(data).decode()}).encode()
+            return name, blob
+        old, old_blob = mark(1, b"external:1")
+        new, new_blob = mark(2, b"external:0")
+        verify(old, old_blob)
+        verify(new, new_blob)
+        left = newest([("outbox", old)])
+        right = newest([("outbox", new)])
+        pull, push = plan(left, right)
+        self.assertEqual(pull[0][2], new)
+        self.assertEqual(push, [])
+        self.assertEqual(plan(right, right), ([], []))
+        bad, blob = mark(3, b"external:2")
+        with self.assertRaises(ValueError):
+            verify(bad, blob)

@@ -1112,6 +1112,7 @@ struct MoodleScreen: View {
     }
     @State private var search = ""
     @State private var expandedFolders = Set<URL>()
+    @ObservedObject private var readingProgress = CampusProgress.shared
     @ObservedObject private var importedPDFs = CampusImportedPDFs.shared
     @State private var importTarget: MoodleLink?
     @State private var importCourseURL: URL?

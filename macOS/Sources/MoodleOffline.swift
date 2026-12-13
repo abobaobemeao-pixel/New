@@ -90,6 +90,16 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
            let saved = try? JSONDecoder().decode([String: Bool].self, from: data) { marks = saved }
         if let data = try? Data(contentsOf: manifest),
            let saved = try? JSONDecoder().decode([OfflineMoodleCourse].self, from: data) { courses = saved }
+        var legacy: [String: Bool] = [:]
+        for course in courses {
+            for item in course.entries where item.viewed {
+                legacy[progressKey(item.url, course: course.url)] = true
+            }
+        }
+        for (key, value) in marks {
+            legacy[CampusProgress.key("moodle", key)] = value
+        }
+        CampusProgress.shared.seed(legacy, scope: "moodle")
         monitor.pathUpdateHandler = { [weak self] path in
             let connected = path.status == .satisfied
             Task { @MainActor in self?.online = connected }
@@ -143,7 +153,11 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         let key = materialKey(url)
         return course.entries.first { materialKey($0.url) == key }
     }
+    private func progressKey(_ url: URL, course: URL) -> String {
+        CampusProgress.key("moodle", markKey(url, course: course))
+    }
     func isViewed(_ url: URL, course: URL) -> Bool {
+        if let value = CampusProgress.shared.value(progressKey(url, course: course)) { return value }
         if let mark = marks[markKey(url, course: course)] { return mark }
         return self.course(for: course).flatMap { entry(url, in: $0) }?.viewed ?? false
     }
@@ -151,6 +165,9 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         setViewed(!isViewed(url, course: course), url: url, course: course)
     }
     private func setViewed(_ value: Bool, url: URL, course: URL) {
+        guard CampusProgress.shared.set(progressKey(url, course: course), scope: "moodle", viewed: value) else {
+            status = "Could not save reading progress."; return
+        }
         let previous = marks
         marks[markKey(url, course: course)] = value
         do {

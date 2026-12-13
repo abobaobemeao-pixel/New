@@ -2,6 +2,7 @@ import SwiftUI
 import Foundation
 import UniformTypeIdentifiers
 import ZIPFoundation
+import CryptoKit
 #if os(macOS)
 import AppKit
 #endif
@@ -24,6 +25,7 @@ private struct ExternalCourse: Codable, Identifiable {
     let base: String
     let materials: [ExternalMaterial]
     var viewed: Set<String> = []
+    var syncIdentity: String? = nil
 }
 private struct ExternalIndex: Codable {
     var categories: [ExternalCategory] = []
@@ -51,6 +53,25 @@ private enum ExternalZIP {
               pieces.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0.utf8.count <= 255 })
         else { throw ExternalImportError.unsafe }
         return pieces
+    }
+    // Stable across independent imports, ZIP compression, enclosing folder
+    // names and user renames. No content or filenames are sent as progress.
+    static func fingerprint(_ materials: [ExternalMaterial], directory: URL) throws -> String {
+        var manifest = SHA256()
+        for item in materials.filter({ !$0.folder }).sorted(by: { $0.path < $1.path }) {
+            let parts = try components(item.path)
+            let url = parts.reduce(directory) { $0.appendingPathComponent($1) }
+            let info = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard info.isRegularFile == true, info.isSymbolicLink != true else { throw ExternalImportError.unsafe }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            var hash = SHA256()
+            while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty { hash.update(data: chunk) }
+            manifest.update(data: Data(item.path.utf8))
+            manifest.update(data: Data([0]))
+            manifest.update(data: Data(hash.finalize()))
+        }
+        return manifest.finalize().map { String(format: "%02x", $0) }.joined()
     }
     static func extract(_ url: URL, root: URL, id: UUID, category: UUID?) throws -> ExternalCourse {
         let access = url.startAccessingSecurityScopedResource()
@@ -125,8 +146,9 @@ private enum ExternalZIP {
             let relative = base.isEmpty ? path : String(path.dropFirst(base.count + 1))
             return ExternalMaterial(path: relative, folder: folder)
         }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        let identity = try fingerprint(materials, directory: base.isEmpty ? staging : staging.appendingPathComponent(base))
         try fm.moveItem(at: staging, to: final)
-        return ExternalCourse(id: id, title: title, category: category, base: base, materials: materials)
+        return ExternalCourse(id: id, title: title, category: category, base: base, materials: materials, syncIdentity: identity)
     }
 }
 @MainActor private final class ExternalCourseLibrary: ObservableObject {
@@ -201,11 +223,52 @@ private enum ExternalZIP {
         next.courses[i].title = String(value.prefix(200))
         do { try commit(next) } catch { self.error = error.localizedDescription }
     }
+    private var identifying = false
+    private func progressKey(_ path: String, in course: ExternalCourse) -> String? {
+        course.syncIdentity.map { CampusProgress.key("external", $0 + "|" + path) }
+    }
+    func viewed(_ item: ExternalMaterial, in course: ExternalCourse) -> Bool {
+        if let key = progressKey(item.path, in: course), let value = CampusProgress.shared.value(key) { return value }
+        return course.viewed.contains(item.path)
+    }
+    func viewedCount(_ course: ExternalCourse) -> Int {
+        course.materials.filter { !$0.folder && viewed($0, in: course) }.count
+    }
+    func prepareProgress() async {
+        guard !identifying else { return }
+        identifying = true; defer { identifying = false }
+        for course in index.courses where course.syncIdentity == nil {
+            let directory = directory(course)
+            let materials = course.materials
+            do {
+                let identity = try await Task.detached(priority: .utility) {
+                    try ExternalZIP.fingerprint(materials, directory: directory)
+                }.value
+                var next = index
+                guard let i = next.courses.firstIndex(where: { $0.id == course.id }) else { continue }
+                next.courses[i].syncIdentity = identity
+                try commit(next)
+            } catch { continue } // missing files leave legacy marks local
+        }
+        var legacy: [String: Bool] = [:]
+        for course in index.courses {
+            for path in course.viewed {
+                if let key = progressKey(path, in: course) { legacy[key] = true }
+            }
+        }
+        CampusProgress.shared.seed(legacy, scope: "external")
+    }
     func toggle(_ item: ExternalMaterial, in course: ExternalCourse) {
         var next = index
         guard let i = next.courses.firstIndex(where: { $0.id == course.id }) else { return }
-        if next.courses[i].viewed.contains(item.path) { next.courses[i].viewed.remove(item.path) }
-        else { next.courses[i].viewed.insert(item.path) }
+        let value = !viewed(item, in: next.courses[i])
+        if let key = progressKey(item.path, in: next.courses[i]) {
+            guard CampusProgress.shared.set(key, scope: "external", viewed: value) else {
+                self.error = "Could not save reading progress."; return
+            }
+        }
+        if value { next.courses[i].viewed.insert(item.path) }
+        else { next.courses[i].viewed.remove(item.path) }
         do { try commit(next) } catch { self.error = error.localizedDescription }
     }
     func remove(_ course: ExternalCourse) {
@@ -244,6 +307,7 @@ private enum ExternalZIP {
     var onOpen: (MoodleFile) -> Void
     var onClose: () -> Void
     @StateObject private var library = ExternalCourseLibrary.shared
+    @ObservedObject private var readingProgress = CampusProgress.shared
     @State private var selection: UUID?
     @State private var category: UUID?
     @State private var uncategorized = false
@@ -305,7 +369,7 @@ private enum ExternalZIP {
                 }
                 Text(selected?.title ?? "External courses").font(.title2.bold())
                 if let course = selected {
-                    Text("\(course.viewed.count) of \(course.materials.filter { !$0.folder }.count) viewed · Available offline")
+                    Text("\(library.viewedCount(course)) of \(course.materials.filter { !$0.folder }.count) viewed · Available offline")
                         .font(.caption).foregroundStyle(.secondary)
                     Menu {
                         Button("Uncategorized") { library.move(course, category: nil) }
@@ -362,7 +426,7 @@ private enum ExternalZIP {
                                 }.contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             if !row.item.folder {
-                                let viewed = course.viewed.contains(row.item.path)
+                                let viewed = library.viewed(row.item, in: course)
                                 Button { library.toggle(row.item, in: course) } label: {
                                     Image(systemName: viewed ? "checkmark.circle.fill" : "circle")
                                         .font(.title3).foregroundStyle(viewed ? Color.green : Color.secondary)
@@ -402,6 +466,7 @@ private enum ExternalZIP {
                 }
             }
         }
+        .task { await library.prepareProgress() }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.zip], allowsMultipleSelection: false) { result in
             do {
                 guard let url = try result.get().first else { return }

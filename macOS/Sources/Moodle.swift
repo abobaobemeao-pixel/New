@@ -1096,6 +1096,7 @@ struct MacMoodleWorkspace: View {
     @ObservedObject var model: MoodleBrowserModel
     @State private var search = ""
     @State private var expandedFolders = Set<URL>()
+    @ObservedObject private var readingProgress = CampusProgress.shared
     @ObservedObject private var importedPDFs = CampusImportedPDFs.shared
     @State private var importTarget: MoodleLink?
     @State private var importCourseURL: URL?
@@ -1525,7 +1526,7 @@ struct MacMoodleWorkspace: View {
                     Image(systemName: offline.online ? "wifi" : "wifi.slash").foregroundStyle(offline.online ? Color.secondary : Color.orange)
                 }
                 if let saved = offline.selected(offlineCourseID) {
-                    Text("Version \(saved.version) · \(saved.entries.filter { $0.viewed }.count)/\(saved.entries.count) viewed")
+                    Text("Version \(saved.version) · \(saved.entries.filter { offline.isViewed($0.url, course: saved.url) }.count)/\(saved.entries.count) viewed")
                         .font(.caption).foregroundStyle(.secondary)
                     if let checked = saved.lastChecked { Text("Last checked: \(checked.formatted(date: .abbreviated, time: .shortened))").font(.caption).foregroundStyle(.secondary) }
                     HStack {
@@ -1572,8 +1573,8 @@ struct MacMoodleWorkspace: View {
                                 }.frame(maxWidth: .infinity, alignment: .leading)
                             }.buttonStyle(.plain).disabled(offline.localURL(item, course: saved) == nil && !offline.online)
                             Button { offline.toggleViewed(item, in: saved) } label: {
-                                Image(systemName: item.viewed ? "checkmark.circle.fill" : "circle")
-                                    .font(.title3).foregroundStyle(item.viewed ? Color.green : Color.secondary)
+                                Image(systemName: offline.isViewed(item.url, course: saved.url) ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3).foregroundStyle(offline.isViewed(item.url, course: saved.url) ? Color.green : Color.secondary)
                             }.buttonStyle(.borderless).help(item.viewed ? "Mark as not viewed" : "Mark as viewed")
                         }.padding(.vertical, 5)
                     }

@@ -67,7 +67,8 @@ struct MoodleLink: Identifiable, Equatable {
     }
     var id: String { url.absoluteString }
     var isCourse: Bool { url.path == "/course/view.php" && note == nil }
-    var isFolder: Bool { note == nil && ["/mod/folder/view.php", "/course/section.php"].contains(url.path) }
+    var isPersonalFolder: Bool { url.scheme == "campus-local" && url.host == "folder" }
+    var isFolder: Bool { note == nil && (isPersonalFolder || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
     var icon: String {
         if note != nil { return "text.alignleft" }
         if isCourse { return "books.vertical" }
@@ -1098,6 +1099,10 @@ struct MacMoodleWorkspace: View {
     @State private var expandedFolders = Set<URL>()
     @ObservedObject private var readingProgress = CampusProgress.shared
     @ObservedObject private var importedPDFs = CampusImportedPDFs.shared
+    @State private var newFolderName = ""
+    @State private var newFolderParent: MoodleLink?
+    @State private var newFolderCourse: URL?
+    @State private var creatingFolder = false
     @State private var importTarget: MoodleLink?
     @State private var importCourseURL: URL?
     @State private var pickingPDFs = false
@@ -1139,7 +1144,7 @@ struct MacMoodleWorkspace: View {
             var seen = Set<String>()
             let candidates: [MoodleLink]
             if !tokens.isEmpty {
-                let personal = model.currentCourse.map { importedPDFs.links(course: $0.url) } ?? []
+                let personal = model.currentCourse.map { importedPDFs.links(course: $0.url) + importedPDFs.folders(course: $0.url, all: true) } ?? []
                 candidates = model.links + model.indexedMaterials + saved + personal
             }
             else if !offline.online || model.links.isEmpty {
@@ -1147,7 +1152,8 @@ struct MacMoodleWorkspace: View {
                 candidates = model.links.isEmpty || currentSaved?.pages == nil ? model.links + saved : model.links
             }
             else { candidates = model.links }
-            source = candidates.filter { seen.insert(offline.materialKey($0.url)).inserted }
+            let personalRoots = tokens.isEmpty ? (model.currentCourse.map { importedPDFs.folders(course: $0.url) } ?? []) : []
+            source = (candidates + personalRoots).filter { seen.insert(offline.materialKey($0.url)).inserted }
         }
         guard !tokens.isEmpty else { return source }
         return source.filter { item in tokens.allSatisfy { item.searchKey.contains($0) } }
@@ -1185,17 +1191,29 @@ struct MacMoodleWorkspace: View {
         else {
             search = ""
             expandedFolders.insert(item.url)
-            if offline.online && model.inlineChildren(item.url) == nil { model.loadInlineFolder(item) }
+            if item.isPersonalFolder, let course = model.currentCourse {
+                for ancestor in importedPDFs.ancestors(of: item.url, course: course.url) {
+                    // Match real Moodle section URL variants already present in the course.
+                    let matches = courseRoots.filter { offline.materialKey($0.url) == offline.materialKey(ancestor) }
+                    expandedFolders.formUnion(matches.map(\.url))
+                    expandedFolders.insert(ancestor)
+                }
+            }
+            if !item.isPersonalFolder && offline.online && model.inlineChildren(item.url) == nil { model.loadInlineFolder(item) }
         }
     }
     private func folderChildren(_ item: MoodleLink) -> [MoodleLink]? {
+        if item.isPersonalFolder {
+            guard let course = model.currentCourse else { return [] }
+            return importedPDFs.folders(course: course.url, parent: item.url) + importedPDFs.links(course: course.url, folder: item.url)
+        }
         let local = ownedSectionItems(item)
         let remote: [MoodleLink]?
         if let saved = currentSaved, let page = offline.page(item.url, in: saved), !offline.online { remote = page }
         else if let children = model.inlineChildren(item.url) { remote = children }
         else if let saved = currentSaved { remote = offline.page(item.url, in: saved) }
         else { remote = nil }
-        let personal = model.currentCourse.map { importedPDFs.links(course: $0.url, folder: item.url) } ?? []
+        let personal = model.currentCourse.map { importedPDFs.folders(course: $0.url, parent: item.url) + importedPDFs.links(course: $0.url, folder: item.url) } ?? []
         guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
         var seen = Set<String>()
         return (local + (remote ?? []) + personal).filter { seen.insert(presentationKey($0)).inserted }
@@ -1353,6 +1371,11 @@ struct MacMoodleWorkspace: View {
                 startSync(saved)
             }
         }
+        .alert("New personal folder", isPresented: $creatingFolder) {
+            TextField("Folder name", text: $newFolderName)
+            Button("Create") { createFolder() }.disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) { newFolderParent = nil; newFolderCourse = nil }
+        } message: { Text("This folder is private to CampusStream.") }
         .fileImporter(isPresented: $pickingPDFs, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
             defer { importTarget = nil; importCourseURL = nil }
             do {
@@ -1414,6 +1437,22 @@ struct MacMoodleWorkspace: View {
                 removeCourse = nil
             }
         }
+    }
+    private func requestFolder(in parent: MoodleLink? = nil) {
+        guard let course = model.currentCourse else { return }
+        newFolderParent = parent; newFolderCourse = course.url; newFolderName = ""; creatingFolder = true
+    }
+    private func createFolder() {
+        guard let course = newFolderCourse else { return }
+        do {
+            let folder = try importedPDFs.createFolder(newFolderName, course: course, parent: newFolderParent?.url)
+            if model.currentCourse?.url == course {
+                search = ""
+                if let parent = newFolderParent { expandedFolders.insert(parent.url) }
+                expandedFolders.insert(folder.url)
+            }
+        } catch { materialError = error.localizedDescription }
+        newFolderParent = nil; newFolderCourse = nil
     }
     private func importPDFs(into folder: MoodleLink) {
         guard folder.isFolder, let course = model.currentCourse else { return }
@@ -1619,6 +1658,9 @@ struct MacMoodleWorkspace: View {
                         Button { search = "" } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
                     }
                 }.padding(9).background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                if model.currentCourse != nil {
+                    Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }.buttonStyle(.borderless)
+                }
                 Button("Focus search") { searchFocused = true }
                     .keyboardShortcut("f", modifiers: .command).buttonStyle(.borderless)
                     .font(.caption)
@@ -1679,7 +1721,7 @@ struct MacMoodleWorkspace: View {
                                                 Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
                                                     .lineLimit(4)
                                                 if item.url.scheme == "campus-local" {
-                                                    Label("Personal PDF · Available offline", systemImage: "doc.badge.plus").font(.caption).foregroundStyle(.secondary)
+                                                    Label(item.isPersonalFolder ? "Personal folder · Available offline" : "Personal PDF · Available offline", systemImage: item.isPersonalFolder ? "folder" : "doc.badge.plus").font(.caption).foregroundStyle(.secondary)
                                                 }
                                                 if item.hidden == true { Text("Hidden course").font(.caption).foregroundStyle(.secondary) }
                                                 if let saved = currentSaved, let entry = offline.entry(item.url, in: saved) {
@@ -1708,6 +1750,7 @@ struct MacMoodleWorkspace: View {
                                 .padding(.leading, CGFloat(min(row.depth, 8)) * 16)
                                 .contextMenu {
                                     if item.isFolder {
+                                    Button { requestFolder(in: item) } label: { Label("New folder here", systemImage: "folder.badge.plus") }
                                     Button { importPDFs(into: item) } label: { Label("Import PDFs into folder", systemImage: "doc.badge.plus") }
                                 }
                                 if item.isCourse {
@@ -1721,6 +1764,9 @@ struct MacMoodleWorkspace: View {
                                 }
                                 }
                                 if item.isFolder && expandedFolders.contains(item.url) {
+                            Button { requestFolder(in: item) } label: {
+                                Label("New folder here", systemImage: "folder.badge.plus").font(.caption)
+                            }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
                                     Button { importPDFs(into: item) } label: {
                                     Label("Import PDFs here", systemImage: "doc.badge.plus").font(.caption)
                                 }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)

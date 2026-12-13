@@ -36,15 +36,23 @@ private struct CampusPDFPlacement: Codable, Equatable {
         return url.path + "?id=" + String(id)
     }
     static func course(_ url: URL) -> String? { moodleKey(url, paths: ["/course/view.php"]) }
-    static func folder(_ url: URL) -> String? { moodleKey(url, paths: ["/course/section.php", "/mod/folder/view.php"]) }
+    static func folder(_ url: URL) -> String? {
+        if url.scheme == "campus-local", url.host == "folder",
+           let id = UUID(uuidString: url.lastPathComponent),
+           url.absoluteString == "campus-local://folder/" + id.uuidString.lowercased() { return url.absoluteString }
+        return moodleKey(url, paths: ["/course/section.php", "/mod/folder/view.php"])
+    }
+    static func validFolderKey(_ key: String) -> Bool {
+        guard let url = URL(string: key.hasPrefix("campus-local:") ? key : "https://moodle.tum.de" + key) else { return false }
+        return folder(url) == key
+    }
     var documentID: String {
         SHA256.hash(data: Data(("campus-import-v1|" + courseID + "|" + folderKey + "|" + originalDigest).utf8))
             .map { String(format: "%02x", $0) }.joined()
     }
     var valid: Bool {
         guard let c = URL(string: "https://moodle.tum.de" + courseID),
-              let f = URL(string: "https://moodle.tum.de" + folderKey),
-              Self.course(c) == courseID, Self.folder(f) == folderKey,
+              Self.course(c) == courseID, Self.validFolderKey(folderKey),
               originalDigest.count == 64,
               originalDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
               folderTitle.count <= 200 else { return false }
@@ -455,7 +463,8 @@ private enum CampusNotesError: LocalizedError {
     }
     func importIntoFolder(_ files: [URL], course: URL, folder: MoodleLink) throws {
         guard let courseID = CampusPDFPlacement.course(course),
-              let folderKey = CampusPDFPlacement.folder(folder.url) else { throw CampusNotesError.invalid }
+              let folderKey = CampusPDFPlacement.folder(folder.url),
+              folder.url.scheme != "campus-local" || CampusPersonalFolders.shared.contains(folder.url, course: course) else { throw CampusNotesError.invalid }
         for file in files {
             guard file.pathExtension.lowercased() == "pdf" else { throw CampusNotesError.unsupported }
             let bytes = try read(file, maximum: maxBytes)
@@ -637,10 +646,11 @@ private enum CampusNotesError: LocalizedError {
         do {
             if !usbPrepared { try prepareUSB() }
             CampusProgress.shared.usbTick()
+            CampusPersonalFolders.shared.usbTick()
             let fm = FileManager.default
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") }
+                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") }
             for file in files.prefix(100) {
                 guard !usbFailures.contains(file.lastPathComponent) else { continue }
                 do {
@@ -701,6 +711,13 @@ private enum CampusNotesError: LocalizedError {
         CampusNoteLibrary.shared.importedLinks(course: course, folder: folder)
     }
     func file(_ url: URL) -> MoodleFile? { CampusNoteLibrary.shared.importedFile(url) }
+    func createFolder(_ name: String, course: URL, parent: URL?) throws -> MoodleLink {
+        try CampusPersonalFolders.shared.create(name, course: course, parent: parent)
+    }
+    func folders(course: URL, parent: URL? = nil, all: Bool = false) -> [MoodleLink] {
+        CampusPersonalFolders.shared.links(course: course, parent: parent, all: all)
+    }
+    func ancestors(of url: URL, course: URL) -> [URL] { CampusPersonalFolders.shared.ancestors(of: url, course: course) }
 }
 @MainActor enum CampusStudyPDF {
     static func savedAnnotation(for source: URL) -> MoodleFile? {
@@ -1210,5 +1227,155 @@ private struct CampusProgressEnvelope: Codable {
             if !badFiles.isEmpty { warning = "An invalid USB progress record was ignored." }
             else { warning = nil }
         } catch { warning = "Reading progress USB exchange will retry." }
+    }
+}
+
+private struct CampusPersonalFolder: Codable, Equatable {
+    let id: String
+    let courseID: String
+    let parent: String?
+    let title: String
+    let date: Date
+    var key: String { "campus-local://folder/" + id }
+    var documentID: String { CampusProgress.hash(Data(("campus-folder-v1|" + id).utf8)) }
+    var valid: Bool {
+        guard UUID(uuidString: id)?.uuidString.lowercased() == id,
+              let course = URL(string: "https://moodle.tum.de" + courseID),
+              CampusPDFPlacement.course(course) == courseID,
+              !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              title.count <= 120, !title.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              date.timeIntervalSinceReferenceDate.isFinite else { return false }
+        if let parent {
+            guard parent != key, CampusPDFPlacement.validFolderKey(parent) else { return false }
+        }
+        return true
+    }
+    var link: MoodleLink {
+        MoodleLink(title: title, url: URL(string: key)!, section: "Personal folders")
+    }
+}
+@MainActor private final class CampusPersonalFolders {
+    static let shared = CampusPersonalFolders()
+    private var records: [String: CampusPersonalFolder] = [:]
+    private var lastPublish = Date.distantPast
+    private var badFiles = Set<String>()
+    private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CampusStream/PersonalFolders", isDirectory: true)
+    private var index: URL { root.appendingPathComponent("index.json") }
+    private var spool: URL {
+        #if os(iOS)
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("CampusStreamUSB", isDirectory: true)
+        #else
+        return root.deletingLastPathComponent().appendingPathComponent("CampusStreamUSB", isDirectory: true)
+        #endif
+    }
+    private init() {
+        if let bytes = try? Data(contentsOf: index),
+           let saved = try? JSONDecoder().decode([String: CampusPersonalFolder].self, from: bytes) {
+            records = saved.filter { $0.key == $0.value.id && $0.value.valid }
+        }
+    }
+    private func commit(_ next: [String: CampusPersonalFolder]) throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(next).write(to: index, options: .atomic)
+        records = next
+        CampusImportedPDFs.shared.changed()
+    }
+    func contains(_ url: URL, course: URL) -> Bool {
+        guard let id = CampusPDFPlacement.course(course), let key = CampusPDFPlacement.folder(url) else { return false }
+        return records.values.contains { $0.courseID == id && $0.key == key }
+    }
+    func create(_ title: String, course: URL, parent: URL?) throws -> MoodleLink {
+        guard let courseID = CampusPDFPlacement.course(course) else { throw CampusNotesError.invalid }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parentKey = parent.flatMap(CampusPDFPlacement.folder)
+        guard parent == nil || parentKey != nil else { throw CampusNotesError.invalid }
+        if let parent, parent.scheme == "campus-local", !contains(parent, course: course) { throw CampusNotesError.invalid }
+        if let existing = records.values.first(where: { $0.courseID == courseID && $0.parent == parentKey && $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) {
+            return existing.link
+        }
+        let value = CampusPersonalFolder(id: UUID().uuidString.lowercased(), courseID: courseID, parent: parentKey, title: name, date: Date())
+        guard value.valid else { throw CampusNotesError.invalid }
+        var next = records; next[value.id] = value
+        try commit(next)
+        lastPublish = .distantPast
+        if UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled") { try? publish(value) }
+        return value.link
+    }
+    func links(course: URL, parent: URL?, all: Bool) -> [MoodleLink] {
+        guard let courseID = CampusPDFPlacement.course(course) else { return [] }
+        let key = parent.flatMap(CampusPDFPlacement.folder)
+        guard parent == nil || key != nil else { return [] }
+        return records.values.filter { $0.courseID == courseID && (all || $0.parent == key) }
+            .sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }.map(\.link)
+    }
+    func ancestors(of url: URL, course: URL) -> [URL] {
+        guard let courseID = CampusPDFPlacement.course(course) else { return [] }
+        var result: [URL] = []
+        var key = CampusPDFPlacement.folder(url)
+        var seen = Set<String>()
+        while let current = key, seen.insert(current).inserted, result.count < 16,
+              let folder = records.values.first(where: { $0.courseID == courseID && $0.key == current }),
+              let parent = folder.parent {
+            if let parentURL = URL(string: parent.hasPrefix("campus-local:") ? parent : "https://www.moodle.tum.de" + parent) { result.append(parentURL) }
+            key = parent
+        }
+        return result
+    }
+    private func bytes(_ value: CampusPersonalFolder) throws -> Data {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(value)
+    }
+    private func name(_ value: CampusPersonalFolder, data: Data) -> String {
+        let stamp = String(format: "%016llx", value.date.timeIntervalSinceReferenceDate.bitPattern)
+        return value.documentID + "-folder-json-" + stamp + "-" + CampusProgress.hash(data) + ".json"
+    }
+    private func publish(_ value: CampusPersonalFolder) throws {
+        let data = try bytes(value)
+        let folder = spool.appendingPathComponent("outbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let target = folder.appendingPathComponent(name(value, data: data))
+        if !FileManager.default.fileExists(atPath: target.path) {
+            let envelope = CampusProgressEnvelope(documentID: value.documentID, title: "Personal folder",
+                version: .init(digest: CampusProgress.hash(data), kind: "folder", ext: "json", date: value.date, device: "CampusStream"), data: data)
+            try JSONEncoder().encode(envelope).write(to: target, options: .atomic)
+        }
+    }
+    func usbTick() {
+        guard UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled") else { return }
+        let fm = FileManager.default
+        do {
+            let inbox = spool.appendingPathComponent("inbox", isDirectory: true)
+            try fm.createDirectory(at: inbox, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            var next = records
+            var accepted: [(URL, String)] = []
+            let files = try fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                .filter { $0.lastPathComponent.contains("-folder-json-") && !badFiles.contains($0.lastPathComponent) }
+            for file in files.prefix(1000) {
+                do {
+                    let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                    guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= 8192 else { throw CampusNotesError.invalid }
+                    let envelope = try JSONDecoder().decode(CampusProgressEnvelope.self, from: Data(contentsOf: file))
+                    let value = try JSONDecoder().decode(CampusPersonalFolder.self, from: envelope.data)
+                    guard value.valid, value.documentID == envelope.documentID,
+                          envelope.version.kind == "folder", envelope.version.ext == "json",
+                          envelope.version.date == value.date, envelope.version.digest == CampusProgress.hash(envelope.data),
+                          name(value, data: envelope.data) == file.lastPathComponent else { throw CampusNotesError.invalid }
+                    if let old = next[value.id], old != value { throw CampusNotesError.invalid }
+                    next[value.id] = value
+                    accepted.append((file, value.id))
+                } catch is DecodingError { badFiles.insert(file.lastPathComponent) }
+                catch is CampusNotesError { badFiles.insert(file.lastPathComponent) }
+                catch { continue }
+            }
+            if next != records { try commit(next) }
+            for (file, id) in accepted {
+                if let value = records[id] { try publish(value); try fm.removeItem(at: file) }
+            }
+            if Date().timeIntervalSince(lastPublish) > 60 {
+                for value in records.values { try publish(value) }
+                lastPublish = Date()
+            }
+        } catch { lastPublish = .distantPast }
     }
 }

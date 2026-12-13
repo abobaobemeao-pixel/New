@@ -60,3 +60,16 @@ class MergeTests(unittest.TestCase):
         bad, blob = mark(3, b"external:2")
         with self.assertRaises(ValueError):
             verify(bad, blob)
+
+    def test_personal_folder_exchange(self):
+        fid = "12345678-1234-1234-1234-123456789abc"
+        doc = hashlib.sha256(("campus-folder-v1|" + fid).encode()).hexdigest()
+        f = {"id":fid,"courseID":"/course/view.php?id=42","title":"My notes","date":2.0}
+        data = json.dumps(f).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        name = f"{doc}-folder-json-{struct.pack('>d',2.0).hex()}-{digest}.json"
+        blob = json.dumps({"documentID":doc,"title":"Personal folder","version":{"digest":digest,"kind":"folder","ext":"json","date":2.0,"device":"CampusStream"},"data":base64.b64encode(data).decode()}).encode()
+        verify(name,blob)
+        self.assertEqual(plan({},newest([("outbox",name)]))[0][0][2],name)
+        with self.assertRaises(ValueError):
+            verify(name,blob.replace(b"My notes",b"Wrong") if b"My notes" in blob else blob.replace(digest.encode(),b"0"*64))

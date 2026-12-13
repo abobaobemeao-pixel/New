@@ -27,7 +27,7 @@ MARKER = b"CampusStreamUSB/1\n"
 LABEL = "de.lecturestream.usbsync"
 MAX = 96_000_000
 RAW_MAX = 64_000_000
-NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress)-(pdf|goodnotes|json)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
+NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder)-(pdf|goodnotes|json)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
 
 def atomic(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -50,7 +50,7 @@ def key(name):
     if not m:
         return None
     doc, kind, ext, stamp, digest = m.groups()
-    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind == "progress" and ext != "json"):
+    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder") and ext != "json"):
         return None
     date = struct.unpack(">d", bytes.fromhex(stamp))[0]
     if not math.isfinite(date):
@@ -99,6 +99,22 @@ def verify(name, blob):
         raise ValueError("Invalid PDF")
     if v["kind"] == "progress" and (len(blob) > 4096 or data not in (b"moodle:0", b"moodle:1", b"external:0", b"external:1")):
         raise ValueError("Invalid reading progress")
+    if v["kind"] == "folder":
+        if len(blob) > 8192:
+            raise ValueError("Folder metadata exceeds limit")
+        f = json.loads(data)
+        fid = f["id"]
+        course = f["courseID"]
+        parent = f.get("parent")
+        title = f["title"]
+        if not isinstance(fid, str) or str(uuid.UUID(fid)) != fid or not re.fullmatch(r"/course/view\.php\?id=[1-9][0-9]*", course):
+            raise ValueError("Invalid folder identity")
+        if parent is not None and (not isinstance(parent, str) or parent == "campus-local://folder/" + fid or not re.fullmatch(r"(?:/course/section\.php\?id=[1-9][0-9]*|/mod/folder/view\.php\?id=[1-9][0-9]*|campus-local://folder/[0-9a-f-]{36})", parent)):
+            raise ValueError("Invalid folder parent")
+        if not isinstance(title, str) or not title.strip() or len(title) > 480 or any(ord(c) < 32 or ord(c) == 127 for c in title):
+            raise ValueError("Invalid folder title")
+        if hashlib.sha256(("campus-folder-v1|" + fid).encode()).hexdigest() != body["documentID"] or float(f["date"]) != date:
+            raise ValueError("Folder identity mismatch")
 
 def local_entries():
     result = []

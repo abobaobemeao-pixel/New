@@ -69,7 +69,8 @@ struct MoodleLink: Identifiable, Equatable {
     }
     var id: String { url.absoluteString }
     var isCourse: Bool { url.path == "/course/view.php" && note == nil }
-    var isFolder: Bool { note == nil && ["/mod/folder/view.php", "/course/section.php"].contains(url.path) }
+    var isPersonalFolder: Bool { url.scheme == "campus-local" && url.host == "folder" }
+    var isFolder: Bool { note == nil && (isPersonalFolder || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
     var icon: String {
         if note != nil { return "text.alignleft" }
         if isCourse { return "books.vertical" }
@@ -1115,6 +1116,10 @@ struct MoodleScreen: View {
     @State private var expandedFolders = Set<URL>()
     @ObservedObject private var readingProgress = CampusProgress.shared
     @ObservedObject private var importedPDFs = CampusImportedPDFs.shared
+    @State private var newFolderName = ""
+    @State private var newFolderParent: MoodleLink?
+    @State private var newFolderCourse: URL?
+    @State private var creatingFolder = false
     @State private var importTarget: MoodleLink?
     @State private var importCourseURL: URL?
     @State private var pickingPDFs = false
@@ -1148,7 +1153,7 @@ struct MoodleScreen: View {
             var seen = Set<String>()
             let candidates: [MoodleLink]
             if !tokens.isEmpty {
-                let personal = model.currentCourse.map { importedPDFs.links(course: $0.url) } ?? []
+                let personal = model.currentCourse.map { importedPDFs.links(course: $0.url) + importedPDFs.folders(course: $0.url, all: true) } ?? []
                 candidates = model.links + model.indexedMaterials + saved + personal
             }
             else if !offline.online || model.links.isEmpty {
@@ -1156,7 +1161,8 @@ struct MoodleScreen: View {
                 candidates = model.links.isEmpty || currentSaved?.pages == nil ? model.links + saved : model.links
             }
             else { candidates = model.links }
-            source = candidates.filter { seen.insert(offline.materialKey($0.url)).inserted }
+            let personalRoots = tokens.isEmpty ? (model.currentCourse.map { importedPDFs.folders(course: $0.url) } ?? []) : []
+            source = (candidates + personalRoots).filter { seen.insert(offline.materialKey($0.url)).inserted }
         }
         guard !tokens.isEmpty else { return source }
         return source.filter { item in tokens.allSatisfy { item.searchKey.contains($0) } }
@@ -1194,17 +1200,29 @@ struct MoodleScreen: View {
         else {
             search = ""
             expandedFolders.insert(item.url)
-            if offline.online && model.inlineChildren(item.url) == nil { model.loadInlineFolder(item) }
+            if item.isPersonalFolder, let course = model.currentCourse {
+                for ancestor in importedPDFs.ancestors(of: item.url, course: course.url) {
+                    // Match real Moodle section URL variants already present in the course.
+                    let matches = courseRoots.filter { offline.materialKey($0.url) == offline.materialKey(ancestor) }
+                    expandedFolders.formUnion(matches.map(\.url))
+                    expandedFolders.insert(ancestor)
+                }
+            }
+            if !item.isPersonalFolder && offline.online && model.inlineChildren(item.url) == nil { model.loadInlineFolder(item) }
         }
     }
     private func folderChildren(_ item: MoodleLink) -> [MoodleLink]? {
+        if item.isPersonalFolder {
+            guard let course = model.currentCourse else { return [] }
+            return importedPDFs.folders(course: course.url, parent: item.url) + importedPDFs.links(course: course.url, folder: item.url)
+        }
         let local = ownedSectionItems(item)
         let remote: [MoodleLink]?
         if let saved = currentSaved, let page = offline.page(item.url, in: saved), !offline.online { remote = page }
         else if let children = model.inlineChildren(item.url) { remote = children }
         else if let saved = currentSaved { remote = offline.page(item.url, in: saved) }
         else { remote = nil }
-        let personal = model.currentCourse.map { importedPDFs.links(course: $0.url, folder: item.url) } ?? []
+        let personal = model.currentCourse.map { importedPDFs.folders(course: $0.url, parent: item.url) + importedPDFs.links(course: $0.url, folder: item.url) } ?? []
         guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
         var seen = Set<String>()
         return (local + (remote ?? []) + personal).filter { seen.insert(presentationKey($0)).inserted }
@@ -1373,7 +1391,12 @@ struct MoodleScreen: View {
                     removeCourse = nil
                 }
             }
-            .fileImporter(isPresented: $pickingPDFs, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+            .alert("New personal folder", isPresented: $creatingFolder) {
+            TextField("Folder name", text: $newFolderName)
+            Button("Create") { createFolder() }.disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) { newFolderParent = nil; newFolderCourse = nil }
+        } message: { Text("This folder is private to CampusStream.") }
+        .fileImporter(isPresented: $pickingPDFs, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
             defer { importTarget = nil; importCourseURL = nil }
             do {
                 guard let target = importTarget, let course = importCourseURL else { return }
@@ -1471,6 +1494,7 @@ struct MoodleScreen: View {
                     Label("Offline · downloaded materials remain available", systemImage: "wifi.slash").font(.caption).foregroundStyle(.secondary)
                 }
                 if let course = model.currentCourse {
+                    Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
                     if let saved = currentSaved {
                         let materials = saved.entries.filter { !$0.link.isFolder }
                         Text("Version \(saved.version) · \(materials.filter { offline.isViewed($0.url, course: saved.url) }.count)/\(materials.count) viewed")
@@ -1567,6 +1591,7 @@ struct MoodleScreen: View {
                         }
                             .contextMenu {
                                 if item.isFolder {
+                                    Button { requestFolder(in: item) } label: { Label("New folder here", systemImage: "folder.badge.plus") }
                                     Button { importPDFs(into: item) } label: { Label("Import PDFs into folder", systemImage: "doc.badge.plus") }
                                 }
                                 if item.isCourse {
@@ -1592,6 +1617,9 @@ struct MoodleScreen: View {
                             }
                         }
                         if item.isFolder && expandedFolders.contains(item.url) {
+                            Button { requestFolder(in: item) } label: {
+                                Label("New folder here", systemImage: "folder.badge.plus").font(.caption)
+                            }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
                             Button { importPDFs(into: item) } label: {
                                     Label("Import PDFs here", systemImage: "doc.badge.plus").font(.caption)
                                 }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
@@ -1622,6 +1650,22 @@ struct MoodleScreen: View {
         guard offline.online else { return }
         if let saved = currentSaved, !offline.busy { startSync(saved) }
         model.refresh()
+    }
+    private func requestFolder(in parent: MoodleLink? = nil) {
+        guard let course = model.currentCourse else { return }
+        newFolderParent = parent; newFolderCourse = course.url; newFolderName = ""; creatingFolder = true
+    }
+    private func createFolder() {
+        guard let course = newFolderCourse else { return }
+        do {
+            let folder = try importedPDFs.createFolder(newFolderName, course: course, parent: newFolderParent?.url)
+            if model.currentCourse?.url == course {
+                search = ""
+                if let parent = newFolderParent { expandedFolders.insert(parent.url) }
+                expandedFolders.insert(folder.url)
+            }
+        } catch { materialError = error.localizedDescription }
+        newFolderParent = nil; newFolderCourse = nil
     }
     private func importPDFs(into folder: MoodleLink) {
         guard folder.isFolder, let course = model.currentCourse else { return }
@@ -1742,6 +1786,7 @@ private struct MoodleFileSheet: View {
     @StateObject private var markup = CampusInlineMarkup()
     @State private var markupError: String?
     @State private var discardMarkup = false
+    @State private var deletePage = false
     private var current: MoodleFile { replacement ?? file }
     var body: some View {
         NavigationStack {
@@ -1770,6 +1815,10 @@ private struct MoodleFileSheet: View {
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if markup.editing {
+                            Button { markup.undoPageEdit() } label: { Label("Undo page change", systemImage: "arrow.uturn.backward") }
+                                .disabled(!markup.canUndoPage)
+                            Button { markup.redoPageEdit() } label: { Label("Redo page change", systemImage: "arrow.uturn.forward") }
+                                .disabled(!markup.canRedoPage)
                             Menu {
                                 Button {
                                     markup.insertBlankPaper()
@@ -1785,7 +1834,13 @@ private struct MoodleFileSheet: View {
                                     markup.pasteImage(onPage: false)
                                 } label: { Label("Insert image page after current page", systemImage: "photo.on.rectangle") }
                                 .disabled(!UIPasteboard.general.hasImages)
-                            } label: { Label("Insert", systemImage: "plus.circle") }
+                                Divider()
+                                Button(role: .destructive) {
+                                    markup.suspendTools()
+                                    deletePage = true
+                                } label: { Label("Delete current page", systemImage: "trash") }
+                                .disabled((markup.document?.pageCount ?? 0) <= 1)
+                            } label: { Label("Insert / Pages", systemImage: "plus.circle") }
                             Button("Save") {
                                 do {
                                     if let saved = try markup.save() { replacement = saved }
@@ -1816,6 +1871,13 @@ private struct MoodleFileSheet: View {
                 } message: {
                     Text("Unsaved handwriting, inserted pages and images will be discarded. Your last saved PDF will remain unchanged.")
                 }
+                .alert("Delete current page?", isPresented: $deletePage) {
+                    Button("Cancel", role: .cancel) { markup.resumeTools() }
+                    Button("Delete page", role: .destructive) {
+                        markup.deleteCurrentPage()
+                        markup.resumeTools()
+                    }
+                } message: { Text("You can undo this page deletion until you save. The original PDF is unchanged.") }
                 .onDisappear { markup.end() }
                 .alert("Markup", isPresented: Binding(get: { markupError != nil || markup.insertionError != nil }, set: {
                     if !$0 { markupError = nil; markup.insertionError = nil }
@@ -2219,6 +2281,15 @@ private final class CampusPencilStamp: PDFAnnotation {
     var editing: Bool { document != nil }
     private weak var activeView: PDFView?
     private var structureChanged = false
+    private struct PageEdit {
+        let page: PDFPage
+        let index: Int
+        let inserted: Bool
+    }
+    @Published private var undoPages: [PageEdit] = []
+    @Published private var redoPages: [PageEdit] = []
+    var canUndoPage: Bool { !undoPages.isEmpty }
+    var canRedoPage: Bool { !redoPages.isEmpty }
     private var generatedDocuments: [PDFDocument] = []
     private var session: CampusMarkupSession?
     private var drawings: [PDFPage: PKDrawing] = [:]
@@ -2239,7 +2310,11 @@ private final class CampusPencilStamp: PDFAnnotation {
         toolsSuspended = false
         // Explicit black ink, independent of the app's light/dark appearance.
         // Set once per editing session, not when switching PDF pages.
-        picker.selectedTool = PKInkingTool(.pen, color: .black, width: 2)
+        picker.stateAutosaveName = nil
+        picker.colorUserInterfaceStyle = .light
+        picker.overrideUserInterfaceStyle = .light
+        picker.selectedTool = PKInkingTool(.pen, color: UIColor(white: 0, alpha: 1), width: 2)
+        undoPages.removeAll(); redoPages.removeAll()
         structureChanged = false
         insertionError = nil
         for index in 0..<pdf.pageCount {
@@ -2274,13 +2349,55 @@ private final class CampusPencilStamp: PDFAnnotation {
         // Capture visible drawings before PDFKit refreshes the page layout.
         for (page, canvas) in canvases { drawings[page] = canvas.drawing }
         generatedDocuments.append(source)
-        document.insert(inserted, at: index + (after ? 1 : 0))
+        let edit = PageEdit(page: inserted, index: index + (after ? 1 : 0), inserted: true)
+        if applyPageEdit(edit, forward: true) {
+            undoPages.append(edit); redoPages.removeAll()
+        }
+    }
+    private func applyPageEdit(_ edit: PageEdit, forward: Bool) -> Bool {
+        guard let document else { return false }
+        for (page, canvas) in canvases { drawings[page] = canvas.drawing }
+        let insert = forward == edit.inserted
+        var destination: PDFPage?
+        if insert {
+            let index = min(max(0, edit.index), document.pageCount)
+            document.insert(edit.page, at: index)
+            destination = edit.page
+        } else {
+            guard document.pageCount > 1 else { return false }
+            let index = document.index(for: edit.page)
+            guard index >= 0, index < document.pageCount, document.page(at: index) === edit.page else { return false }
+            if let canvas = canvases.removeValue(forKey: edit.page) {
+                drawings[edit.page] = canvas.drawing
+                if responder === canvas {
+                    picker.setVisible(false, forFirstResponder: canvas)
+                    canvas.resignFirstResponder(); responder = nil
+                }
+                picker.removeObserver(canvas); canvas.delegate = nil
+            }
+            document.removePage(at: index)
+            destination = document.page(at: min(index, document.pageCount - 1))
+        }
         structureChanged = true
         structureRevision &+= 1
         if let view = activeView, view.document === document {
             view.layoutDocumentView()
-            view.go(to: inserted)
+            if let destination { view.go(to: destination) }
         }
+        return true
+    }
+    func deleteCurrentPage() {
+        guard let document, document.pageCount > 1, let page = insertionPage(nil) else { return }
+        let edit = PageEdit(page: page, index: document.index(for: page), inserted: false)
+        if applyPageEdit(edit, forward: true) { undoPages.append(edit); redoPages.removeAll() }
+    }
+    func undoPageEdit() {
+        guard let edit = undoPages.last, applyPageEdit(edit, forward: false) else { return }
+        undoPages.removeLast(); redoPages.append(edit)
+    }
+    func redoPageEdit() {
+        guard let edit = redoPages.last, applyPageEdit(edit, forward: true) else { return }
+        redoPages.removeLast(); undoPages.append(edit)
     }
     func insertBlankPaper(after supplied: PDFPage? = nil) {
         insertPaper(after: supplied, checkered: false)
@@ -2388,6 +2505,7 @@ private final class CampusPencilStamp: PDFAnnotation {
         guard let document, page.document === document else { return nil }
         if let canvas = canvases[page] { return canvas }
         let canvas = PKCanvasView(frame: .zero)
+        canvas.overrideUserInterfaceStyle = .light
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.isScrollEnabled = false
@@ -2457,7 +2575,7 @@ private final class CampusPencilStamp: PDFAnnotation {
         guard modified else { return nil }
         var added: [(PDFPage, PDFAnnotation)] = []
         defer { for (page, annotation) in added { page.removeAnnotation(annotation) } }
-        for (page, drawing) in drawings where !drawing.strokes.isEmpty {
+        for (page, drawing) in drawings where !drawing.strokes.isEmpty && page.document === document && document.index(for: page) < document.pageCount {
             let crop = page.bounds(for: .cropBox)
             // PDFKit overlays use page-local coordinates, including rotation
             // managed by PDFKit. Flip the drawing's upper-left origin for PDF.
@@ -2490,6 +2608,7 @@ private final class CampusPencilStamp: PDFAnnotation {
         document = nil
         activeView = nil
         generatedDocuments.removeAll()
+        undoPages.removeAll(); redoPages.removeAll()
         structureChanged = false
         insertionError = nil
         session?.cleanUp(); session = nil

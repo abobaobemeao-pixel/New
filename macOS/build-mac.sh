@@ -9,7 +9,6 @@ for size in 16 32 128 256 512; do
   sips -z "$double" "$double" build/icon/source.png --out "build/icon/AppIcon.iconset/icon_$size"x"$size@2x.png" >/dev/null
 done
 iconutil -c icns build/icon/AppIcon.iconset -o build/icon/AppIcon.icns
-xcodegen generate
 xcodebuild -project LectureStreamMac.xcodeproj -scheme LectureStreamMac \
   -configuration Release -destination 'generic/platform=macOS' \
   -derivedDataPath "$PWD/build/DerivedData" \

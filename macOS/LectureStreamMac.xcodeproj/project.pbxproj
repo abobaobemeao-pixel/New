@@ -1,0 +1,308 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		000000000000000000000011 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000010;
+		};
+		000000000000000000000010 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "API.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000013 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000012;
+		};
+		000000000000000000000012 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Downloads.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000015 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000014;
+		};
+		000000000000000000000014 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Login.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000017 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000016;
+		};
+		000000000000000000000016 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "MacApp.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000019 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000018;
+		};
+		000000000000000000000018 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Models.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000001B = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000001A;
+		};
+		00000000000000000000001A = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Moodle.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000001D = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000001C;
+		};
+		00000000000000000000001C = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "MoodleOffline.swift";
+			sourceTree = "<group>";
+		};
+		00000000000000000000001F = {
+			isa = PBXBuildFile;
+			fileRef = 00000000000000000000001E;
+		};
+		00000000000000000000001E = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Playback.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000021 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000020;
+		};
+		000000000000000000000020 = {
+			isa = PBXFileReference;
+			lastKnownFileType = sourcecode.swift;
+			path = "Store.swift";
+			sourceTree = "<group>";
+		};
+		000000000000000000000023 = {
+			isa = PBXBuildFile;
+			fileRef = 000000000000000000000022;
+		};
+		000000000000000000000022 = {
+			isa = PBXFileReference;
+			lastKnownFileType = text.xml;
+			path = "PrivacyInfo.xcprivacy";
+			sourceTree = "<group>";
+		};
+		000000000000000000000006 = {
+			isa = PBXFileReference;
+			explicitFileType = wrapper.application;
+			includeInIndex = 0;
+			path = CampusStream.app;
+			sourceTree = BUILT_PRODUCTS_DIR;
+		};
+		000000000000000000000003 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000004,
+				000000000000000000000005,
+			);
+			sourceTree = "<group>";
+		};
+		000000000000000000000004 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000010,
+				000000000000000000000012,
+				000000000000000000000014,
+				000000000000000000000016,
+				000000000000000000000018,
+				00000000000000000000001A,
+				00000000000000000000001C,
+				00000000000000000000001E,
+				000000000000000000000020,
+				000000000000000000000022,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		000000000000000000000005 = {
+			isa = PBXGroup;
+			children = (
+				000000000000000000000006,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		000000000000000000000007 = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000000000000000000000011,
+				000000000000000000000013,
+				000000000000000000000015,
+				000000000000000000000017,
+				000000000000000000000019,
+				00000000000000000000001B,
+				00000000000000000000001D,
+				00000000000000000000001F,
+				000000000000000000000021,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000008 = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				000000000000000000000023,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000009 = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		000000000000000000000002 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 00000000000000000000000B;
+			buildPhases = (
+				000000000000000000000007,
+				000000000000000000000009,
+				000000000000000000000008,
+			);
+			buildRules = ();
+			dependencies = ();
+			name = LectureStreamMac;
+			productName = CampusStream;
+			productReference = 000000000000000000000006;
+			productType = "com.apple.product-type.application";
+		};
+		000000000000000000000001 = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = YES; LastSwiftUpdateCheck = 1600; LastUpgradeCheck = 1600; TargetAttributes = { 000000000000000000000002 = { CreatedOnToolsVersion = 16.0; }; }; };
+			buildConfigurationList = 00000000000000000000000A;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (en, Base);
+			mainGroup = 000000000000000000000003;
+			productRefGroup = 000000000000000000000005;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				000000000000000000000002,
+			);
+		};
+		00000000000000000000000C = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = "NO";
+				CLANG_ENABLE_MODULES = "YES";
+				CLANG_ENABLE_OBJC_ARC = "YES";
+				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				SDKROOT = "macosx";
+				SWIFT_VERSION = "5.0";
+				GCC_C_LANGUAGE_STANDARD = "gnu17";
+				DEBUG_INFORMATION_FORMAT = "dwarf";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				ONLY_ACTIVE_ARCH = "YES";
+				ENABLE_TESTABILITY = "YES";
+			};
+			name = Debug;
+		};
+		00000000000000000000000D = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = "NO";
+				CLANG_ENABLE_MODULES = "YES";
+				CLANG_ENABLE_OBJC_ARC = "YES";
+				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				SDKROOT = "macosx";
+				SWIFT_VERSION = "5.0";
+				GCC_C_LANGUAGE_STANDARD = "gnu17";
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				SWIFT_COMPILATION_MODE = "wholemodule";
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				ONLY_ACTIVE_ARCH = "NO";
+			};
+			name = Release;
+		};
+		00000000000000000000000E = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "CampusStream";
+				PRODUCT_BUNDLE_IDENTIFIER = "de.lecturestream.mac";
+				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				SUPPORTED_PLATFORMS = "macosx";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
+				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
+				MARKETING_VERSION = "0.4.6";
+				CURRENT_PROJECT_VERSION = "4";
+				CODE_SIGN_STYLE = "Manual";
+				CODE_SIGN_IDENTITY = "-";
+				ENABLE_HARDENED_RUNTIME = "YES";
+				ENABLE_APP_SANDBOX = "NO";
+				SWIFT_VERSION = "5.0";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+			};
+			name = Debug;
+		};
+		00000000000000000000000F = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				PRODUCT_NAME = "CampusStream";
+				PRODUCT_BUNDLE_IDENTIFIER = "de.lecturestream.mac";
+				MACOSX_DEPLOYMENT_TARGET = "14.0";
+				SUPPORTED_PLATFORMS = "macosx";
+				GENERATE_INFOPLIST_FILE = "YES";
+				INFOPLIST_KEY_CFBundleDisplayName = "CampusStream";
+				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.education";
+				INFOPLIST_KEY_CFBundleIconFile = "AppIcon";
+				MARKETING_VERSION = "0.4.6";
+				CURRENT_PROJECT_VERSION = "4";
+				CODE_SIGN_STYLE = "Manual";
+				CODE_SIGN_IDENTITY = "-";
+				ENABLE_HARDENED_RUNTIME = "YES";
+				ENABLE_APP_SANDBOX = "NO";
+				SWIFT_VERSION = "5.0";
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+			};
+			name = Release;
+		};
+		00000000000000000000000A = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00000000000000000000000C,
+				00000000000000000000000D,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		00000000000000000000000B = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				00000000000000000000000E,
+				00000000000000000000000F,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+	};
+	rootObject = 000000000000000000000001;
+}

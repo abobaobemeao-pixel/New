@@ -16,7 +16,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version
-      - run: brew install xcodegen
+      - name: Validate checked-in Xcode project
+        run: |
+          plutil -lint macOS/LectureStreamMac.xcodeproj/project.pbxproj
+          xcodebuild -list -project macOS/LectureStreamMac.xcodeproj
+      - name: Package editable Mac source
+        run: |
+          mkdir -p "$RUNNER_TEMP/CampusStream-Xcode"
+          cp -R macOS/Sources macOS/LectureStreamMac.xcodeproj macOS/README.md "$RUNNER_TEMP/CampusStream-Xcode/"
+          ditto -c -k --keepParent "$RUNNER_TEMP/CampusStream-Xcode" "$RUNNER_TEMP/CampusStream-Xcode.zip"
+      - name: Upload Xcode project
+        uses: actions/upload-artifact@v4
+        with:
+          name: CampusStream-Xcode
+          path: ${{ runner.temp }}/CampusStream-Xcode.zip
+          if-no-files-found: error
       - name: Build universal macOS app and disk image
         run: bash macOS/build-mac.sh
       - name: Upload Mac installer

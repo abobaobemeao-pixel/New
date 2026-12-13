@@ -1767,6 +1767,19 @@ private struct MoodleFileSheet: View {
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if markup.editing {
+                            Menu {
+                                Button {
+                                    markup.insertGraphPaper()
+                                } label: { Label("Checkered page after current page", systemImage: "square.grid.3x3") }
+                                Button {
+                                    markup.pasteImage(onPage: true)
+                                } label: { Label("Paste image on current page", systemImage: "photo") }
+                                .disabled(!UIPasteboard.general.hasImages)
+                                Button {
+                                    markup.pasteImage(onPage: false)
+                                } label: { Label("Insert image page before current page", systemImage: "photo.on.rectangle") }
+                                .disabled(!UIPasteboard.general.hasImages)
+                            } label: { Label("Insert", systemImage: "plus.circle") }
                             Button("Save") {
                                 do {
                                     if let saved = try markup.save() { replacement = saved }
@@ -1791,14 +1804,16 @@ private struct MoodleFileSheet: View {
                         if !markup.editing { ShareLink(item: current.url) }
                     }
                 }
-                .confirmationDialog("Discard unsaved drawing changes?", isPresented: $discardMarkup) {
+                .confirmationDialog("Discard unsaved PDF edits?", isPresented: $discardMarkup) {
                     Button("Discard changes", role: .destructive) { markup.end() }
                     Button("Keep editing", role: .cancel) {}
                 }
                 .onDisappear { markup.end() }
-                .alert("Markup", isPresented: Binding(get: { markupError != nil }, set: { if !$0 { markupError = nil } })) {
-                    Button("OK") { markupError = nil }
-                } message: { Text(markupError ?? "") }
+                .alert("Markup", isPresented: Binding(get: { markupError != nil || markup.insertionError != nil }, set: {
+                    if !$0 { markupError = nil; markup.insertionError = nil }
+                })) {
+                    Button("OK") { markupError = nil; markup.insertionError = nil }
+                } message: { Text(markupError ?? markup.insertionError ?? "") }
                 .sheet(isPresented: $showNotes) { CampusNotesPanel(file: current, onViewPDF: { chosen in
                         replacement = chosen
                         showNotes = false
@@ -1963,7 +1978,7 @@ private struct MoodlePDFReader: View {
                     if markup.editing {
                         Text("Page \(page) of \(document.pageCount)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
-                        Text("Draw with Apple Pencil · scroll with fingers").font(.caption).foregroundStyle(.secondary)
+                        Text("Draw with Apple Pencil · long-press to insert").font(.caption).foregroundStyle(.secondary)
                     } else if showSearch {
                         Button { jump(selectedMatch - 1) } label: { Image(systemName: "chevron.up") }
                             .disabled(matches.isEmpty).accessibilityLabel("Previous match")
@@ -2053,6 +2068,7 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         let view = PDFView()
         view.backgroundColor = .secondarySystemBackground
         view.pageOverlayViewProvider = markup
+        context.coordinator.installMenu(on: view)
         view.document = document
         view.displayMode = .singlePageContinuous
         view.displayDirection = .vertical
@@ -2087,7 +2103,11 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             context.coordinator.appliedRevision = -1
         }
         view.isInMarkupMode = markup.editing
-        if markup.editing, let current = view.currentPage { markup.focus(page: current) }
+        context.coordinator.longPress?.isEnabled = markup.editing
+        if markup.editing {
+            markup.attach(view)
+            if let current = view.currentPage { markup.focus(page: current) }
+        }
         guard context.coordinator.appliedRevision != revision else { return }
         context.coordinator.appliedRevision = revision
         if let selection {
@@ -2103,12 +2123,69 @@ private struct MoodlePDFSurface: UIViewRepresentable {
     static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
         if let observer = coordinator.observer { NotificationCenter.default.removeObserver(observer) }
         coordinator.observer = nil
+        coordinator.uninstallMenu(from: view)
     }
-    final class Coordinator {
+    @MainActor final class Coordinator: NSObject, UIEditMenuInteractionDelegate, UIGestureRecognizerDelegate {
         var parent: MoodlePDFSurface
         var observer: NSObjectProtocol?
         var appliedRevision = -1
-        init(parent: MoodlePDFSurface) { self.parent = parent }
+        weak var pdfView: PDFView?
+        weak var longPress: UILongPressGestureRecognizer?
+        private var menu: UIEditMenuInteraction?
+        private weak var menuPage: PDFPage?
+        private var menuPoint = CGPoint.zero
+        init(parent: MoodlePDFSurface) { self.parent = parent; super.init() }
+        func installMenu(on view: PDFView) {
+            pdfView = view
+            let interaction = UIEditMenuInteraction(delegate: self)
+            view.addInteraction(interaction)
+            menu = interaction
+            let press = UILongPressGestureRecognizer(target: self, action: #selector(held(_:)))
+            press.minimumPressDuration = 0.55
+            press.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            press.cancelsTouchesInView = false
+            press.delegate = self
+            press.isEnabled = parent.markup.editing
+            view.addGestureRecognizer(press)
+            longPress = press
+        }
+        func uninstallMenu(from view: PDFView) {
+            if let longPress { view.removeGestureRecognizer(longPress) }
+            if let menu { view.removeInteraction(menu) }
+            menu = nil; pdfView = nil; menuPage = nil
+        }
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard parent.markup.editing, let view = pdfView else { return false }
+            return view.page(for: gestureRecognizer.location(in: view), nearest: false) != nil
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+        @objc private func held(_ gesture: UILongPressGestureRecognizer) {
+            guard gesture.state == .began, parent.markup.editing, let view = pdfView,
+                  let page = view.page(for: gesture.location(in: view), nearest: false),
+                  page.document === parent.markup.document else { return }
+            let point = gesture.location(in: view)
+            menuPage = page
+            menuPoint = view.convert(point, to: page)
+            menu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
+        }
+        func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            guard let page = menuPage, page.document === parent.markup.document else { return nil }
+            let point = menuPoint
+            let editor = parent.markup
+            let graph = UIAction(title: "Insert checkered page after", image: UIImage(systemName: "square.grid.3x3")) { _ in
+                editor.insertGraphPaper(after: page)
+            }
+            var actions: [UIMenuElement] = [graph]
+            if UIPasteboard.general.hasImages {
+                actions.append(UIAction(title: "Paste image here", image: UIImage(systemName: "photo")) { _ in
+                    editor.pasteImage(onPage: true, at: point, page: page)
+                })
+                actions.append(UIAction(title: "Insert image page before", image: UIImage(systemName: "photo.on.rectangle")) { _ in
+                    editor.pasteImage(onPage: false, page: page)
+                })
+            }
+            return UIMenu(children: actions)
+        }
     }
 }
 
@@ -2126,7 +2203,12 @@ private final class CampusPencilStamp: PDFAnnotation {
 }
 @MainActor private final class CampusInlineMarkup: NSObject, ObservableObject, PDFPageOverlayViewProvider, PKCanvasViewDelegate {
     @Published private(set) var document: PDFDocument?
+    @Published private(set) var structureRevision = 0
+    @Published var insertionError: String?
     var editing: Bool { document != nil }
+    private weak var activeView: PDFView?
+    private var structureChanged = false
+    private var generatedDocuments: [PDFDocument] = []
     private var session: CampusMarkupSession?
     private var drawings: [PDFPage: PKDrawing] = [:]
     private var canvases: [PDFPage: PKCanvasView] = [:]
@@ -2142,6 +2224,8 @@ private final class CampusPencilStamp: PDFAnnotation {
             work.cleanUp(); throw NSError(domain: "CampusStream.Markup", code: 1, userInfo: [NSLocalizedDescriptionKey: "This PDF could not be opened for drawing."])
         }
         session = work
+        structureChanged = false
+        insertionError = nil
         for index in 0..<pdf.pageCount {
             guard let page = pdf.page(at: index) else { continue }
             for annotation in page.annotations {
@@ -2153,6 +2237,129 @@ private final class CampusPencilStamp: PDFAnnotation {
             }
         }
         document = pdf
+    }
+    func attach(_ view: PDFView) { activeView = view }
+    private func insertionPage(_ supplied: PDFPage?) -> PDFPage? {
+        guard let document, let page = supplied ?? activeView?.currentPage,
+              page.document === document else {
+            insertionError = "Open a page in Markup before inserting."
+            return nil
+        }
+        return page
+    }
+    private func insertPage(data: Data, relativeTo page: PDFPage, after: Bool) {
+        guard let document, page.document === document,
+              let source = PDFDocument(data: data), let inserted = source.page(at: 0) else {
+            insertionError = "The new page could not be created."
+            return
+        }
+        let index = document.index(for: page)
+        guard index >= 0, index < document.pageCount else { return }
+        // Capture visible drawings before PDFKit refreshes the page layout.
+        for (page, canvas) in canvases { drawings[page] = canvas.drawing }
+        generatedDocuments.append(source)
+        document.insert(inserted, at: index + (after ? 1 : 0))
+        structureChanged = true
+        structureRevision &+= 1
+        if let view = activeView, view.document === document {
+            view.layoutDocumentView()
+            view.go(to: inserted)
+        }
+    }
+    func insertGraphPaper(after supplied: PDFPage? = nil) {
+        guard let page = insertionPage(supplied) else { return }
+        // A4 portrait, subtle 5 mm square grid, drawn as vector PDF content.
+        let paper = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
+        let data = UIGraphicsPDFRenderer(bounds: paper).pdfData { renderer in
+            renderer.beginPage()
+            let cg = renderer.cgContext
+            cg.setFillColor(UIColor.white.cgColor)
+            cg.fill(paper)
+            cg.setStrokeColor(UIColor(white: 0.88, alpha: 1).cgColor)
+            cg.setLineWidth(0.35)
+            let spacing: CGFloat = 72 * 5 / 25.4
+            var x: CGFloat = spacing
+            while x < paper.width {
+                cg.move(to: CGPoint(x: x, y: 0)); cg.addLine(to: CGPoint(x: x, y: paper.height))
+                x += spacing
+            }
+            var y: CGFloat = spacing
+            while y < paper.height {
+                cg.move(to: CGPoint(x: 0, y: y)); cg.addLine(to: CGPoint(x: paper.width, y: y))
+                y += spacing
+            }
+            cg.strokePath()
+        }
+        insertPage(data: data, relativeTo: page, after: true)
+    }
+    private func clipboardImage() -> UIImage? {
+        // Read image data only after the user explicitly chooses Paste.
+        guard let image = UIPasteboard.general.image,
+              image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0 else {
+            insertionError = "Copy an image or screenshot first, then choose Insert."
+            return nil
+        }
+        let scale = min(1, 2400 / max(image.size.width, image.size.height))
+        let size = CGSize(width: max(1, image.size.width * scale), height: max(1, image.size.height * scale))
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = false
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+    }
+    func pasteImage(onPage: Bool, at point: CGPoint? = nil, page supplied: PDFPage? = nil) {
+        guard let page = insertionPage(supplied), let image = clipboardImage() else { return }
+        if !onPage {
+            let paper = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
+            let available = paper.insetBy(dx: 24, dy: 24)
+            let ratio = min(available.width / image.size.width, available.height / image.size.height)
+            let size = CGSize(width: image.size.width * ratio, height: image.size.height * ratio)
+            let rect = CGRect(x: paper.midX - size.width / 2, y: paper.midY - size.height / 2, width: size.width, height: size.height)
+            let data = UIGraphicsPDFRenderer(bounds: paper).pdfData { renderer in
+                renderer.beginPage()
+                renderer.cgContext.setFillColor(UIColor.white.cgColor)
+                renderer.cgContext.fill(paper)
+                image.draw(in: rect)
+            }
+            insertPage(data: data, relativeTo: page, after: false)
+            return
+        }
+        let crop = page.bounds(for: .cropBox)
+        guard crop.width.isFinite, crop.height.isFinite, crop.width > 0, crop.height > 0 else {
+            insertionError = "This page has invalid dimensions."
+            return
+        }
+        // Long-press location was converted by PDFKit into page coordinates.
+        // Rotate the appearance back for pages displayed with /Rotate.
+        let rotation = ((page.rotation % 360) + 360) % 360
+        let rotated: UIImage
+        if rotation == 90 || rotation == 180 || rotation == 270 {
+            let angle = -CGFloat(rotation) * .pi / 180
+            let size = rotation == 180 ? image.size : CGSize(width: image.size.height, height: image.size.width)
+            let format = UIGraphicsImageRendererFormat(); format.scale = 1; format.opaque = false
+            rotated = UIGraphicsImageRenderer(size: size, format: format).image { renderer in
+                let cg = renderer.cgContext
+                cg.translateBy(x: size.width / 2, y: size.height / 2)
+                cg.rotate(by: angle)
+                image.draw(in: CGRect(x: -image.size.width / 2, y: -image.size.height / 2, width: image.size.width, height: image.size.height))
+            }
+        } else { rotated = image }
+        guard let bitmap = rotated.cgImage else { insertionError = "The image could not be decoded."; return }
+        let ratio = min(crop.width * 0.55 / rotated.size.width, crop.height * 0.55 / rotated.size.height)
+        let w = rotated.size.width * ratio, h = rotated.size.height * ratio
+        let anchor = point ?? CGPoint(x: crop.midX, y: crop.midY)
+        let x = min(max(anchor.x - w / 2, crop.minX), crop.maxX - w)
+        let y = min(max(anchor.y - h / 2, crop.minY), crop.maxY - h)
+        let stamp = CampusPencilStamp(bounds: CGRect(x: x, y: y, width: w, height: h), forType: .stamp, withProperties: nil)
+        stamp.image = bitmap
+        stamp.shouldPrint = true
+        // This is a separate image annotation, not an editable PencilKit stroke.
+        page.addAnnotation(stamp)
+        structureChanged = true
+        structureRevision &+= 1
+        activeView?.annotationsChanged(on: page)
     }
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
         guard let document, page.document === document else { return nil }
@@ -2204,7 +2411,7 @@ private final class CampusPencilStamp: PDFAnnotation {
     func save() throws -> MoodleFile? {
         guard let session, let document else { return nil }
         for (page, canvas) in canvases { drawings[page] = canvas.drawing }
-        let modified = drawings.contains { page, drawing in
+        let modified = structureChanged || drawings.contains { page, drawing in
             if let old = baseline[page] { return drawing.dataRepresentation() != old }
             return !drawing.strokes.isEmpty
         }
@@ -2232,7 +2439,7 @@ private final class CampusPencilStamp: PDFAnnotation {
             added.append((page, stamp))
         }
         let target = session.url.deletingLastPathComponent().appendingPathComponent("Edited.pdf")
-        guard document.write(to: target) else {
+        guard document.write(to: target), let saved = PDFDocument(url: target), saved.pageCount == document.pageCount else {
             throw NSError(domain: "CampusStream.Markup", code: 4, userInfo: [NSLocalizedDescriptionKey: "Could not save this PDF. Your drawing remains open."])
         }
         return try session.save(target)
@@ -2246,6 +2453,10 @@ private final class CampusPencilStamp: PDFAnnotation {
         for canvas in canvases.values { picker.removeObserver(canvas); canvas.delegate = nil }
         canvases.removeAll(); drawings.removeAll(); baseline.removeAll()
         document = nil
+        activeView = nil
+        generatedDocuments.removeAll()
+        structureChanged = false
+        insertionError = nil
         session?.cleanUp(); session = nil
     }
 }

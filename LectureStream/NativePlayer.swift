@@ -467,6 +467,10 @@ struct PlayerScreen: View {
                         .frame(height: min(geometry.size.width * 9 / 16, geometry.size.height * 0.72))
                         .background(.black)
 
+                        CampusPlayerLectureNotes(video: video, playback: playback, scope: downloads.scope)
+                            .padding(.horizontal)
+                        Divider().padding(.horizontal)
+
                         VStack(alignment: .leading, spacing: 13) {
                             Text(video.lecture.title).font(.title2.bold())
                             Text(video.courseName).font(.subheadline).foregroundStyle(.secondary)
@@ -570,9 +574,6 @@ struct PlayerScreen: View {
                             }
                         }.padding(.horizontal)
                         Divider().padding(.horizontal)
-                        CampusPlayerLectureNotes(video: video, playback: playback, scope: downloads.scope)
-                            .padding(.horizontal)
-                        Divider().padding(.horizontal)
                         Text("More lectures").font(.headline).padding(.horizontal)
                         ForEach(Array(store.videos.filter { $0.courseSlug == video.courseSlug && $0.id != video.id }.prefix(8))) { next in
                             VStack(alignment: .leading, spacing: 6) {
@@ -674,17 +675,19 @@ private struct CustomSpeedSheet: View {
     @ObservedObject var playback: NativePlayback
     let scope: String
     @ObservedObject private var notes = CampusLectureTextStore.shared
-    @State private var expanded = true
+    @AppStorage("lectureNotes.expanded") private var expanded = true
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Lecture notes", systemImage: "note.text").font(.headline)
-                Spacer()
-                Button {
-                    expanded.toggle()
-                } label: { Image(systemName: expanded ? "chevron.up" : "chevron.down") }
-                    .accessibilityLabel(expanded ? "Hide lecture notes" : "Show lecture notes")
-            }
+            Button {
+                expanded.toggle()
+            } label: {
+                HStack {
+                    Label("Lecture notes", systemImage: "note.text").font(.headline).foregroundStyle(.primary)
+                    Spacer()
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                }.contentShape(Rectangle())
+            }.buttonStyle(.plain)
+                .accessibilityLabel(expanded ? "Hide lecture notes" : "Show lecture notes")
             if expanded {
                 HStack {
                     Button {

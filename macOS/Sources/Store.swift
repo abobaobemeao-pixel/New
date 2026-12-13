@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 
 @MainActor final class Store: ObservableObject {
     let api = TUMAPI()
@@ -14,6 +15,18 @@ import SwiftUI
     @Published var library = LibraryData()
     @Published var showLogin = false
     @Published var player: Video?
+    private var bookmarkObserver: AnyCancellable?
+    init() {
+        bookmarkObserver = NotificationCenter.default.publisher(for: CampusBookmarkStore.didChange).sink { [weak self] _ in
+            Task { @MainActor in self?.refreshBookmarks() }
+        }
+    }
+    private func refreshBookmarks() {
+        let saved = CampusBookmarkStore.shared.videos(scope: downloads.scope)
+        guard saved != library.saved else { return }
+        library.saved = saved
+        persist()
+    }
     private var generation = 0
     private var loaded = false
     private var libraryKey: String { "library.\(downloads.scope)" }
@@ -38,7 +51,7 @@ import SwiftUI
             catch APIError.status(let n) where [401, 403, 404].contains(n) { nextAccount = nil }
             try Task.checkCancellation()
             guard ticket == generation else { return }
-            let changedAccount = account?.id != nextAccount?.id
+            let changedAccount = account?.id != nextAccount?.id || downloads.scope != (nextAccount.map { String($0.id) } ?? "guest")
             if changedAccount { courses = []; enrolled = []; liveVideos = []; player = nil }
             account = nextAccount
             downloads.setAccount(nextAccount?.id)
@@ -94,9 +107,16 @@ import SwiftUI
         return (a.lecture.date ?? .distantPast) > (b.lecture.date ?? .distantPast)
     } }
     func open(_ video: Video) { library.history.removeAll { $0.id == video.id }; library.history.insert(video.localCopy, at: 0); library.history = Array(library.history.prefix(150)); persist(); player = video }
-    func toggle(_ video: Video) { if isSaved(video) { library.saved.removeAll { $0.id == video.id } } else { library.saved.insert(video.localCopy, at: 0) }; persist() }
+    func toggle(_ video: Video) {
+        CampusBookmarkStore.shared.toggle(video, scope: downloads.scope)
+        refreshBookmarks()
+    }
     func isSaved(_ video: Video) -> Bool { library.saved.contains { $0.id == video.id } }
     func clearHistory() { library.history = []; persist() }
     private func persist() { if let data = try? JSONEncoder().encode(library) { UserDefaults.standard.set(data, forKey: libraryKey) } }
-    private func loadLibrary() { library = UserDefaults.standard.data(forKey: libraryKey).flatMap { try? JSONDecoder().decode(LibraryData.self, from: $0) } ?? LibraryData() }
+    private func loadLibrary() {
+        library = UserDefaults.standard.data(forKey: libraryKey).flatMap { try? JSONDecoder().decode(LibraryData.self, from: $0) } ?? LibraryData()
+        CampusBookmarkStore.shared.migrate(library.saved, scope: downloads.scope)
+        refreshBookmarks()
+    }
 }

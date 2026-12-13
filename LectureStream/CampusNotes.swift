@@ -26,6 +26,7 @@ private struct CampusPDFPlacement: Codable, Equatable {
     let folderKey: String
     let folderTitle: String
     let originalDigest: String
+    var importID: String? = nil
     static func moodleKey(_ url: URL, paths: Set<String>) -> String? {
         guard url.scheme == "https",
               ["moodle.tum.de", "www.moodle.tum.de"].contains(url.host?.lowercased() ?? ""),
@@ -47,7 +48,7 @@ private struct CampusPDFPlacement: Codable, Equatable {
         return folder(url) == key
     }
     var documentID: String {
-        SHA256.hash(data: Data(("campus-import-v1|" + courseID + "|" + folderKey + "|" + originalDigest).utf8))
+        SHA256.hash(data: Data(("campus-import-v1|" + courseID + "|" + folderKey + "|" + originalDigest + (importID.map { "|" + $0 } ?? "")).utf8))
             .map { String(format: "%02x", $0) }.joined()
     }
     var valid: Bool {
@@ -55,7 +56,7 @@ private struct CampusPDFPlacement: Codable, Equatable {
               Self.course(c) == courseID, Self.validFolderKey(folderKey),
               originalDigest.count == 64,
               originalDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
-              folderTitle.count <= 200 else { return false }
+              folderTitle.count <= 200, importID == nil || UUID(uuidString: importID!)?.uuidString.lowercased() == importID else { return false }
         return true
     }
 }
@@ -185,8 +186,8 @@ private enum CampusNotesError: LocalizedError {
         s.count == 64 && s.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
     private static func validVersion(_ v: CampusNoteVersion) -> Bool {
-        isDigest(v.digest) && ["original", "annotated"].contains(v.kind) &&
-        ["pdf", "goodnotes"].contains(v.ext) && (v.kind != "original" || v.ext == "pdf")
+        isDigest(v.digest) && ((v.kind == "file" && v.ext == "bin") ||
+            (["original", "annotated"].contains(v.kind) && ["pdf", "goodnotes"].contains(v.ext) && (v.kind != "original" || v.ext == "pdf")))
     }
     // Same resource ID on Mac and iPad; strip all session parameters and hosts.
     // Unknown origins use the actual PDF fingerprint instead of a filename.
@@ -384,18 +385,18 @@ private enum CampusNotesError: LocalizedError {
             returnSamples = next
         } catch { returnNotice = "GoodNotes return folder: " + error.localizedDescription }
     }
-    private func read(_ url: URL, maximum: Int) throws -> Data {
+    private func read(_ url: URL, maximum: Int, allowEmpty: Bool = false) throws -> Data {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard info.isRegularFile == true, let size = info.fileSize, size > 0 else { throw CampusNotesError.invalid }
+        let info = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+        guard info.isRegularFile == true, info.isSymbolicLink != true, let size = info.fileSize, size > 0 || allowEmpty else { throw CampusNotesError.invalid }
         guard size <= maximum else { throw CampusNotesError.tooLarge }
         let data = try Data(contentsOf: url)
         guard data.count <= maximum else { throw CampusNotesError.tooLarge }
         return data
     }
     private func validate(_ data: Data, version: CampusNoteVersion) throws {
-        guard Self.validVersion(version), !data.isEmpty, data.count <= maxBytes,
+        guard Self.validVersion(version), (!data.isEmpty || version.kind == "file"), data.count <= maxBytes,
               Self.hash(data) == version.digest else { throw CampusNotesError.invalid }
         if version.ext == "pdf" {
             guard data.prefix(1024).range(of: Data("%PDF-".utf8)) != nil else { throw CampusNotesError.invalid }
@@ -407,16 +408,23 @@ private enum CampusNotesError: LocalizedError {
         records = next
         CampusImportedPDFs.shared.changed()
     }
+    private func storageName(_ version: CampusNoteVersion, title: String) -> String {
+        if version.kind == "file" { return Self.safeTitle(title) }
+        return Self.safeTitle(title) + "." + version.ext
+    }
     func url(_ version: CampusNoteVersion, in record: CampusNoteRecord) -> URL? {
         guard Self.isDigest(record.id), Self.validVersion(version) else { return nil }
         let file = root.appendingPathComponent(record.id, isDirectory: true)
             .appendingPathComponent(version.id, isDirectory: true)
-            .appendingPathComponent(Self.safeTitle(record.title) + "." + version.ext)
+            .appendingPathComponent(storageName(version, title: record.title))
         return FileManager.default.fileExists(atPath: file.path) ? file : nil
     }
     private func add(_ payload: CampusNotePayload) throws -> Bool {
         guard Self.isDigest(payload.documentID) else { throw CampusNotesError.invalid }
         try validate(payload.data, version: payload.version)
+        if payload.version.kind == "file" {
+            guard let p = payload.placement, p.originalDigest == payload.version.digest else { throw CampusNotesError.invalid }
+        }
         if deletedIDs.contains(payload.documentID) { return false }
         if let placement = payload.placement, CampusPersonalFolders.shared.isDeletedKey(placement.folderKey) { return false }
         var next = records
@@ -456,7 +464,7 @@ private enum CampusNotesError: LocalizedError {
         let directory = root.appendingPathComponent(item.id, isDirectory: true)
             .appendingPathComponent(payload.version.id, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let target = directory.appendingPathComponent(Self.safeTitle(item.title) + "." + payload.version.ext)
+        let target = directory.appendingPathComponent(storageName(payload.version, title: item.title))
         try payload.data.write(to: target, options: .atomic)
         item.versions.removeAll { Self.slot($0) == slot }
         item.versions.append(payload.version)
@@ -469,21 +477,54 @@ private enum CampusNotesError: LocalizedError {
         return true
     }
     func importIntoFolder(_ files: [URL], course: URL, folder: MoodleLink) throws {
+        for file in files { try importFile(file, course: course, folder: folder, unique: false) }
+    }
+    private func importFile(_ file: URL, course: URL, folder: MoodleLink, unique: Bool) throws {
         guard let courseID = CampusPDFPlacement.course(course),
               let folderKey = CampusPDFPlacement.folder(folder.url),
               folder.url.scheme != "campus-local" || CampusPersonalFolders.shared.contains(folder.url, course: course) else { throw CampusNotesError.invalid }
-        for file in files {
-            guard file.pathExtension.lowercased() == "pdf" else { throw CampusNotesError.unsupported }
-            let bytes = try read(file, maximum: maxBytes)
+        let isPDF = file.pathExtension.lowercased() == "pdf"
+        let bytes = try read(file, maximum: maxBytes, allowEmpty: !isPDF)
+        if isPDF {
             guard let document = PDFDocument(data: bytes), document.pageCount > 0 else { throw CampusNotesError.invalid }
-            let digest = Self.hash(bytes)
-            let placement = CampusPDFPlacement(courseID: courseID, folderKey: folderKey,
-                folderTitle: String(folder.title.prefix(200)), originalDigest: digest)
-            let version = CampusNoteVersion(digest: digest, kind: "original", ext: "pdf", date: Date(), device: Self.device)
-            // Explicit re-import into the same folder is not a silent resurrection.
-            guard !deletedIDs.contains(placement.documentID) else { throw CampusNotesError.invalid }
-            _ = try add(CampusNotePayload(documentID: placement.documentID,
-                title: file.deletingPathExtension().lastPathComponent, version: version, data: bytes, placement: placement))
+        }
+        let digest = Self.hash(bytes)
+        var placement = CampusPDFPlacement(courseID: courseID, folderKey: folderKey,
+            folderTitle: String(folder.title.prefix(200)), originalDigest: digest)
+        if unique || !isPDF || deletedIDs.contains(placement.documentID) { placement.importID = UUID().uuidString.lowercased() }
+        let version = CampusNoteVersion(digest: digest, kind: isPDF ? "original" : "file", ext: isPDF ? "pdf" : "bin", date: Date(), device: Self.device)
+        _ = try add(CampusNotePayload(documentID: placement.documentID,
+            title: isPDF ? file.deletingPathExtension().lastPathComponent : file.lastPathComponent,
+            version: version, data: bytes, placement: placement))
+    }
+    // Copy an entire selected directory, including empty subdirectories.
+    // Do not follow symbolic links or import anything outside the selected tree.
+    func importDirectories(_ directories: [URL], course: URL, parent: URL?) throws {
+        var count = 0
+        let fm = FileManager.default
+        func visit(_ source: URL, parent: URL?, depth: Int) throws {
+            guard depth <= 16, count < 5000 else { throw CampusNotesError.tooLarge }
+            let info = try source.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            guard info.isDirectory == true, info.isSymbolicLink != true else { throw CampusNotesError.invalid }
+            count += 1
+            let folder = try CampusPersonalFolders.shared.create(source.lastPathComponent, course: course, parent: parent, reuseExisting: false)
+            let children = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey], options: [.skipsHiddenFiles])
+                .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+            for child in children {
+                guard count < 5000 else { throw CampusNotesError.tooLarge }
+                let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey])
+                if values.isSymbolicLink == true { continue }
+                if values.isDirectory == true { try visit(child, parent: folder.url, depth: depth + 1) }
+                else if values.isRegularFile == true {
+                    count += 1
+                    try importFile(child, course: course, folder: folder, unique: true)
+                }
+            }
+        }
+        for directory in directories {
+            let access = directory.startAccessingSecurityScopedResource()
+            defer { if access { directory.stopAccessingSecurityScopedResource() } }
+            try visit(directory, parent: parent, depth: 0)
         }
     }
     func importedLinks(course: URL, folder: URL?) -> [MoodleLink] {
@@ -493,15 +534,24 @@ private enum CampusNotesError: LocalizedError {
         return records.compactMap { record in
             guard let p = record.placement, p.valid, p.courseID == courseID, p.documentID == record.id,
                   key == nil || p.folderKey == key,
-                  pdf(id: record.id, annotated: true, source: nil) != nil || pdf(id: record.id, annotated: false, source: nil) != nil,
-                  let url = URL(string: "campus-local://pdf/" + record.id + ".pdf") else { return nil }
-            return MoodleLink(title: record.title + ".pdf", url: url, section: p.folderTitle)
+                  !deletedIDs.contains(record.id), !CampusPersonalFolders.shared.isDeletedKey(p.folderKey) else { return nil }
+            if let version = record.versions.first(where: { $0.kind == "file" }),
+               url(version, in: record) != nil, let link = URL(string: "campus-local://file/" + record.id) {
+                return MoodleLink(title: record.title, url: link, section: p.folderTitle)
+            }
+            guard pdf(id: record.id, annotated: true, source: nil) != nil || pdf(id: record.id, annotated: false, source: nil) != nil,
+                  let link = URL(string: "campus-local://pdf/" + record.id + ".pdf") else { return nil }
+            return MoodleLink(title: record.title + ".pdf", url: link, section: p.folderTitle)
         }
     }
     func importedFile(_ url: URL) -> MoodleFile? {
-        guard url.scheme == "campus-local", url.host == "pdf",
+        guard url.scheme == "campus-local", ["pdf", "file"].contains(url.host ?? ""),
               let item = record(url.deletingPathExtension().lastPathComponent),
+              !deletedIDs.contains(item.id),
               item.placement?.valid == true, item.placement?.documentID == item.id else { return nil }
+        if let version = item.versions.first(where: { $0.kind == "file" }), let local = self.url(version, in: item) {
+            return MoodleFile(url: local, studyID: item.id)
+        }
         return pdf(id: item.id, annotated: true, source: nil) ?? pdf(id: item.id, annotated: false, source: nil)
     }
     func register(_ file: MoodleFile) throws -> String {
@@ -571,7 +621,7 @@ private enum CampusNotesError: LocalizedError {
         for item in records where documentID == nil || item.id == documentID {
             for version in item.versions {
                 guard let url = url(version, in: item) else { throw CampusNotesError.missing }
-                let data = try read(url, maximum: maxBytes)
+                let data = try read(url, maximum: maxBytes, allowEmpty: version.kind == "file")
                 total += data.count
                 guard total <= maxBytes else { throw CampusNotesError.tooLarge }
                 try validate(data, version: version)
@@ -638,7 +688,7 @@ private enum CampusNotesError: LocalizedError {
         let target = outgoing.appendingPathComponent(name)
         let fm = FileManager.default
         if !fm.fileExists(atPath: target.path) {
-            let bytes = try read(source, maximum: maxBytes)
+            let bytes = try read(source, maximum: maxBytes, allowEmpty: version.kind == "file")
             try validate(bytes, version: version)
             let payload = CampusNotePayload(documentID: record.id, title: record.title, version: version, data: bytes, placement: record.placement)
             try JSONEncoder().encode(payload).write(to: target, options: .atomic)
@@ -737,7 +787,7 @@ private enum CampusNotesError: LocalizedError {
         } catch { usbStatus = "USB staging: " + error.localizedDescription }
     }
     func removePersonal(_ url: URL) throws {
-        guard url.scheme == "campus-local", url.host == "pdf",
+        guard url.scheme == "campus-local", ["pdf", "file"].contains(url.host ?? ""),
               let item = record(url.deletingPathExtension().lastPathComponent), item.placement != nil else { throw CampusNotesError.invalid }
         try remove(item)
     }
@@ -778,6 +828,9 @@ private enum CampusNotesError: LocalizedError {
     fileprivate func changed() { revision &+= 1 }
     func add(_ files: [URL], course: URL, folder: MoodleLink) throws {
         try CampusNoteLibrary.shared.importIntoFolder(files, course: course, folder: folder)
+    }
+    func importDirectories(_ directories: [URL], course: URL, parent: URL?) throws {
+        try CampusNoteLibrary.shared.importDirectories(directories, course: course, parent: parent)
     }
     func links(course: URL, folder: URL? = nil) -> [MoodleLink] {
         CampusNoteLibrary.shared.importedLinks(course: course, folder: folder)
@@ -1389,13 +1442,13 @@ private struct CampusPersonalFolder: Codable, Equatable {
         guard let id = CampusPDFPlacement.course(course), let key = CampusPDFPlacement.folder(url) else { return false }
         return records.values.contains { $0.courseID == id && $0.key == key } && !isDeletedKey(key)
     }
-    func create(_ title: String, course: URL, parent: URL?) throws -> MoodleLink {
+    func create(_ title: String, course: URL, parent: URL?, reuseExisting: Bool = true) throws -> MoodleLink {
         guard let courseID = CampusPDFPlacement.course(course) else { throw CampusNotesError.invalid }
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let parentKey = parent.flatMap(CampusPDFPlacement.folder)
         guard parent == nil || parentKey != nil else { throw CampusNotesError.invalid }
         if let parent, parent.scheme == "campus-local", !contains(parent, course: course) { throw CampusNotesError.invalid }
-        if let existing = records.values.first(where: { $0.courseID == courseID && !isDeletedKey($0.key) && $0.parent == parentKey && $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) {
+        if reuseExisting, let existing = records.values.first(where: { $0.courseID == courseID && !isDeletedKey($0.key) && $0.parent == parentKey && $0.title.localizedCaseInsensitiveCompare(name) == .orderedSame }) {
             return existing.link
         }
         let value = CampusPersonalFolder(id: UUID().uuidString.lowercased(), courseID: courseID, parent: parentKey, title: name, date: Date())

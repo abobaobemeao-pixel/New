@@ -27,7 +27,7 @@ MARKER = b"CampusStreamUSB/1\n"
 LABEL = "de.lecturestream.usbsync"
 MAX = 96_000_000
 RAW_MAX = 64_000_000
-NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted|file|rename|lecturenote)-(pdf|goodnotes|json|bin)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
+NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted|file|rename|lecturenote|bookmark)-(pdf|goodnotes|json|bin)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
 
 def atomic(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -50,7 +50,7 @@ def key(name):
     if not m:
         return None
     doc, kind, ext, stamp, digest = m.groups()
-    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted", "rename", "lecturenote") and ext != "json") or (kind == "file" and ext != "bin"):
+    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted", "rename", "lecturenote", "bookmark") and ext != "json") or (kind == "file" and ext != "bin"):
         return None
     date = struct.unpack(">d", bytes.fromhex(stamp))[0]
     if not math.isfinite(date):
@@ -106,6 +106,31 @@ def verify(name, blob):
         title = body["title"]
         if not isinstance(p, dict) or p.get("originalDigest") != v["digest"] or not title or title in (".", "..") or "/" in title or len(title.encode("utf-8")) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in title):
             raise ValueError("Invalid imported file")
+    if v["kind"] == "bookmark":
+        if len(blob) > 2_000_000 or date < 0:
+            raise ValueError("Bookmark envelope exceeds limits")
+        b = json.loads(data)
+        if not isinstance(b, dict):
+            raise ValueError("Invalid bookmark")
+        owner, category, item = b.get("account"), b.get("category"), b.get("itemID")
+        if not isinstance(owner, str) or not re.fullmatch(r"[0-9a-f]{64}", owner) or category not in ("watch", "lecture", "course") or type(item) is not int or item <= 0 or type(b.get("active")) is not bool:
+            raise ValueError("Invalid bookmark identity")
+        expected_id = hashlib.sha256(f"campus-bookmark-v1|{owner}|{category}|{item}".encode()).hexdigest()
+        if b.get("id") != expected_id or body["documentID"] != expected_id or type(b.get("date")) not in (int, float) or float(b["date"]) != date:
+            raise ValueError("Bookmark revision mismatch")
+        video, course = b.get("video"), b.get("course")
+        if not b["active"]:
+            if video is not None or course is not None:
+                raise ValueError("Invalid bookmark removal")
+        elif category == "course":
+            if video is not None or not isinstance(course, dict) or course.get("id") != item or course.get("lastRecording") is not None:
+                raise ValueError("Invalid course bookmark")
+            streams = course.get("streams") or []
+            if not isinstance(streams, list) or len(streams) > 250 or any(not isinstance(x, dict) or x.get("playlistUrl") is not None or x.get("hlsUrl") is not None for x in streams):
+                raise ValueError("Invalid course recording metadata")
+        else:
+            if course is not None or not isinstance(video, dict) or not isinstance(video.get("lecture"), dict) or video["lecture"].get("id") != item or video["lecture"].get("playlistUrl") is not None or video["lecture"].get("hlsUrl") is not None:
+                raise ValueError("Invalid lecture bookmark")
     if v["kind"] == "lecturenote":
         if len(blob) > 8_000_000 or date < 0:
             raise ValueError("Lecture note envelope exceeds limits")

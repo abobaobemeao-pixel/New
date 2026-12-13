@@ -753,6 +753,7 @@ private enum CampusNotesError: LocalizedError {
             CampusPersonalFolders.shared.usbTick()
             try CampusMaterialNames.shared.usbTick(inbox: incoming, outbox: outgoing)
             CampusLectureTextStore.shared.usbTick(inbox: incoming, outbox: outgoing)
+            CampusBookmarkStore.shared.usbTick(inbox: incoming, outbox: outgoing)
             let fm = FileManager.default
             for id in deletedIDs { try publishDeletion(id) }
             let deletions = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.contains("-deleted-json-") }
@@ -773,7 +774,7 @@ private enum CampusNotesError: LocalizedError {
             }
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") && !$0.lastPathComponent.contains("-rename-json-") && !$0.lastPathComponent.contains("-lecturenote-json-") }
+                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") && !$0.lastPathComponent.contains("-rename-json-") && !$0.lastPathComponent.contains("-lecturenote-json-") && !$0.lastPathComponent.contains("-bookmark-json-") }
             for file in files.filter({ !usbFailures.contains($0.lastPathComponent) }).prefix(100) {
                 do {
                     let bytes = try read(file, maximum: 96_000_000)
@@ -1939,5 +1940,179 @@ struct CampusLectureNoteSummary: Identifiable, Hashable {
                 }.padding(20).frame(minWidth: 280, minHeight: 240)
             }
         }
+    }
+}
+
+
+// A separate revision for every bookmark allows independent additions to merge.
+// Unbookmarking publishes a durable tombstone; older devices cannot resurrect it.
+private struct CampusBookmarkRecord: Codable, Equatable {
+    let id: String
+    let account: String
+    let category: String
+    let itemID: Int
+    let date: Date
+    let active: Bool
+    var video: Video? = nil
+    var course: Course? = nil
+}
+@MainActor final class CampusBookmarkStore: ObservableObject {
+    static let shared = CampusBookmarkStore()
+    @Published private var records: [String: CampusBookmarkRecord] = [:]
+    @Published private(set) var warning: String?
+    static let didChange = Notification.Name("CampusBookmarkStore.didChange")
+    private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CampusStream/Bookmarks", isDirectory: true)
+    private var file: URL { root.appendingPathComponent("index.json") }
+    private let limit = 2_000_000
+    private var readable = true
+    private var badFiles = Set<String>()
+    private init() {
+        if FileManager.default.fileExists(atPath: file.path) {
+            do {
+                let loaded = try JSONDecoder().decode([String: CampusBookmarkRecord].self, from: Data(contentsOf: file))
+                guard loaded.allSatisfy({ $0.key == $0.value.id && valid($0.value) }) else { throw CampusNotesError.invalid }
+                records = loaded
+            } catch {
+                readable = false
+                warning = "Bookmark storage could not be read; the original file was retained."
+            }
+        }
+    }
+    private func account(_ scope: String) -> String {
+        CampusProgress.hash(Data(("campus-bookmark-account-v1|" + scope).utf8))
+    }
+    private func key(_ account: String, _ category: String, _ itemID: Int) -> String {
+        CampusProgress.hash(Data(("campus-bookmark-v1|" + account + "|" + category + "|" + String(itemID)).utf8))
+    }
+    private func digest(_ value: String) -> Bool {
+        value.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    private func safeSlug(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 512 && !value.contains("/") && !value.contains("?") &&
+        !value.contains("#") && value != "." && value != ".." &&
+        !value.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) })
+    }
+    private func safeCourse(_ course: Course) -> Course {
+        let streams = course.recordings.prefix(250).map { Video(lecture: $0, courseName: course.name, courseSlug: course.slug).localCopy.lecture }
+        return Course(id: course.id, name: course.name, slug: course.slug, semester: course.semester,
+            streams: streams, lastRecording: nil, visibility: course.visibility)
+    }
+    private func valid(_ r: CampusBookmarkRecord) -> Bool {
+        guard digest(r.account), r.id == key(r.account, r.category, r.itemID), r.itemID > 0,
+              ["watch", "lecture", "course"].contains(r.category),
+              r.date.timeIntervalSinceReferenceDate.isFinite, r.date.timeIntervalSinceReferenceDate >= 0 else { return false }
+        if !r.active { return r.video == nil && r.course == nil }
+        if r.category == "course" {
+            guard let c = r.course, r.video == nil, c.id == r.itemID, safeSlug(c.slug),
+                  c.name.utf8.count <= 4000, c.lastRecording == nil, (c.streams?.count ?? 0) <= 250 else { return false }
+            return (c.streams ?? []).allSatisfy { $0.id > 0 && $0.hlsUrl == nil && $0.playlistUrl == nil }
+        }
+        guard let v = r.video, r.course == nil, v.id == r.itemID, safeSlug(v.courseSlug),
+              v.courseName.utf8.count <= 4000, v.lecture.title.utf8.count <= 4000 else { return false }
+        return v == v.localCopy
+    }
+    private func bytes(_ record: CampusBookmarkRecord) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(record)
+    }
+    private func commit(_ next: [String: CampusBookmarkRecord]) throws {
+        guard readable else { throw CampusNotesError.invalid }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(next).write(to: file, options: .atomic)
+        records = next
+        NotificationCenter.default.post(name: Self.didChange, object: nil)
+    }
+    private func matching(_ category: String, scope: String) -> [CampusBookmarkRecord] {
+        let owner = account(scope)
+        return records.values.filter { $0.account == owner && $0.category == category && $0.active }
+            .sorted { a, b in a.date == b.date ? a.itemID < b.itemID : a.date > b.date }
+    }
+    func videos(_ category: String = "watch", scope: String) -> [Video] {
+        matching(category, scope: scope).compactMap(\.video)
+    }
+    func courses(_ scope: String) -> [Course] { matching("course", scope: scope).compactMap(\.course) }
+    func contains(_ category: String, id: Int, scope: String) -> Bool {
+        records[key(account(scope), category, id)]?.active == true
+    }
+    private func put(_ category: String, itemID: Int, scope: String, video: Video?, course: Course?, seed: Bool = false) {
+        guard readable else { return }
+        let owner = account(scope)
+        let id = key(owner, category, itemID)
+        if seed && records[id] != nil { return }
+        let active = seed || records[id]?.active != true
+        let date = seed ? Date(timeIntervalSinceReferenceDate: 0) :
+            max(Date(), (records[id]?.date ?? .distantPast).addingTimeInterval(0.001))
+        let r = CampusBookmarkRecord(id: id, account: owner, category: category, itemID: itemID,
+            date: date, active: active, video: active ? video?.localCopy : nil,
+            course: active ? course.map(safeCourse) : nil)
+        do {
+            guard valid(r), try bytes(r).count <= limit / 2 else { throw CampusNotesError.invalid }
+            var next = records; next[id] = r
+            try commit(next)
+            warning = nil
+        } catch { warning = "Could not save bookmark: " + error.localizedDescription }
+    }
+    func toggle(_ video: Video, category: String = "watch", scope: String) {
+        put(category, itemID: video.id, scope: scope, video: video, course: nil)
+    }
+    func toggle(_ course: Course, scope: String) {
+        put("course", itemID: course.id, scope: scope, video: nil, course: course)
+    }
+    func migrate(_ videos: [Video], category: String = "watch", scope: String) {
+        for video in videos { put(category, itemID: video.id, scope: scope, video: video, course: nil, seed: true) }
+    }
+    func migrate(_ courses: [Course], scope: String) {
+        for course in courses { put("course", itemID: course.id, scope: scope, video: nil, course: course, seed: true) }
+    }
+    private func filename(_ r: CampusBookmarkRecord, _ data: Data) -> String {
+        r.id + "-bookmark-json-" + String(format: "%016llx", r.date.timeIntervalSinceReferenceDate.bitPattern) + "-" + CampusProgress.hash(data) + ".json"
+    }
+    func usbTick(inbox: URL, outbox: URL) {
+        guard readable else { return }
+        do {
+            let fm = FileManager.default
+            var next = records
+            var accepted: [URL] = []
+            for item in try fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                where item.lastPathComponent.contains("-bookmark-json-") && !badFiles.contains(item.lastPathComponent) {
+                do {
+                    let info = try item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                    guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= limit else { throw CampusNotesError.invalid }
+                    let e = try JSONDecoder().decode(CampusProgressEnvelope.self, from: Data(contentsOf: item))
+                    let r = try JSONDecoder().decode(CampusBookmarkRecord.self, from: e.data)
+                    guard valid(r), e.documentID == r.id, e.version.kind == "bookmark", e.version.ext == "json",
+                          e.version.date == r.date, e.version.digest == CampusProgress.hash(e.data),
+                          filename(r, e.data) == item.lastPathComponent, try bytes(r) == e.data else { throw CampusNotesError.invalid }
+                    if let old = next[r.id] {
+                        let oldDigest = CampusProgress.hash(try bytes(old))
+                        if r.date > old.date || (r.date == old.date && e.version.digest > oldDigest) { next[r.id] = r }
+                    } else { next[r.id] = r }
+                    accepted.append(item)
+                } catch {
+                    badFiles.insert(item.lastPathComponent)
+                    warning = "An invalid bookmark transfer was ignored."
+                }
+            }
+            if next != records { try commit(next) }
+            let existing = try fm.contentsOfDirectory(at: outbox, includingPropertiesForKeys: nil)
+            for r in records.values {
+                let data = try bytes(r)
+                let name = filename(r, data)
+                let url = outbox.appendingPathComponent(name)
+                if !fm.fileExists(atPath: url.path) {
+                    let envelope = CampusProgressEnvelope(documentID: r.id, title: "Lecture bookmark",
+                        version: .init(digest: CampusProgress.hash(data), kind: "bookmark", ext: "json", date: r.date, device: "CampusStream"), data: data)
+                    let encoded = try JSONEncoder().encode(envelope)
+                    guard encoded.count <= limit else { throw CampusNotesError.tooLarge }
+                    try encoded.write(to: url, options: .atomic)
+                }
+                for old in existing where old.lastPathComponent.hasPrefix(r.id + "-bookmark-json-") && old.lastPathComponent != name {
+                    try? fm.removeItem(at: old)
+                }
+            }
+            for item in accepted { try fm.removeItem(at: item) }
+        } catch { warning = "Bookmark USB sync failed: " + error.localizedDescription }
     }
 }

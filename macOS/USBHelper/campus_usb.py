@@ -27,7 +27,7 @@ MARKER = b"CampusStreamUSB/1\n"
 LABEL = "de.lecturestream.usbsync"
 MAX = 96_000_000
 RAW_MAX = 64_000_000
-NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted|file|rename)-(pdf|goodnotes|json|bin)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
+NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted|file|rename|lecturenote)-(pdf|goodnotes|json|bin)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
 
 def atomic(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -50,7 +50,7 @@ def key(name):
     if not m:
         return None
     doc, kind, ext, stamp, digest = m.groups()
-    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted", "rename") and ext != "json") or (kind == "file" and ext != "bin"):
+    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted", "rename", "lecturenote") and ext != "json") or (kind == "file" and ext != "bin"):
         return None
     date = struct.unpack(">d", bytes.fromhex(stamp))[0]
     if not math.isfinite(date):
@@ -106,6 +106,12 @@ def verify(name, blob):
         title = body["title"]
         if not isinstance(p, dict) or p.get("originalDigest") != v["digest"] or not title or title in (".", "..") or "/" in title or len(title.encode("utf-8")) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in title):
             raise ValueError("Invalid imported file")
+    if v["kind"] == "lecturenote":
+        if len(blob) > 8_000_000 or date < 0:
+            raise ValueError("Lecture note envelope exceeds limits")
+        note = json.loads(data)
+        if not isinstance(note, dict) or note.get("id") != body["documentID"] or type(note.get("date")) not in (int, float) or float(note["date"]) != date or not isinstance(note.get("text"), str) or len(note["text"].encode("utf-8")) > 1_048_576:
+            raise ValueError("Invalid lecture note")
     if v["kind"] == "rename":
         if len(blob) > 8192:
             raise ValueError("Rename metadata exceeds limit")

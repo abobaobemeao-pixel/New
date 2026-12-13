@@ -1,6 +1,7 @@
 import SwiftUI
 import WebKit
 import PDFKit
+import UniformTypeIdentifiers
 import UIKit
 import QuickLook
 
@@ -1111,6 +1112,10 @@ struct MoodleScreen: View {
     }
     @State private var search = ""
     @State private var expandedFolders = Set<URL>()
+    @ObservedObject private var importedPDFs = CampusImportedPDFs.shared
+    @State private var importTarget: MoodleLink?
+    @State private var importCourseURL: URL?
+    @State private var pickingPDFs = false
     @State private var confirmReset = false
     @State private var showNoteLibrary = false
     @State private var pendingStudyPDF: MoodleFile?
@@ -1140,7 +1145,10 @@ struct MoodleScreen: View {
             let saved = currentSaved.map { offline.materialsForDisplay(in: $0) } ?? []
             var seen = Set<String>()
             let candidates: [MoodleLink]
-            if !tokens.isEmpty { candidates = model.links + model.indexedMaterials + saved }
+            if !tokens.isEmpty {
+                let personal = model.currentCourse.map { importedPDFs.links(course: $0.url) } ?? []
+                candidates = model.links + model.indexedMaterials + saved + personal
+            }
             else if !offline.online || model.links.isEmpty {
                 // Older downloads lack page snapshots; use their grouped manifest until re-synced.
                 candidates = model.links.isEmpty || currentSaved?.pages == nil ? model.links + saved : model.links
@@ -1194,9 +1202,10 @@ struct MoodleScreen: View {
         else if let children = model.inlineChildren(item.url) { remote = children }
         else if let saved = currentSaved { remote = offline.page(item.url, in: saved) }
         else { remote = nil }
-        guard !local.isEmpty || remote != nil else { return nil }
+        let personal = model.currentCourse.map { importedPDFs.links(course: $0.url, folder: item.url) } ?? []
+        guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
         var seen = Set<String>()
-        return (local + (remote ?? [])).filter { seen.insert(presentationKey($0)).inserted }
+        return (local + (remote ?? []) + personal).filter { seen.insert(presentationKey($0)).inserted }
     }
     private func sectionKey(_ name: String) -> String {
         let cleaned = name.replacingOccurrences(of: #"(?i)^(Einklappen|Ausklappen|Collapse|Expand)\s+"#, with: "", options: .regularExpression)
@@ -1362,7 +1371,19 @@ struct MoodleScreen: View {
                     removeCourse = nil
                 }
             }
-            .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
+            .fileImporter(isPresented: $pickingPDFs, allowedContentTypes: [.pdf], allowsMultipleSelection: true) { result in
+            defer { importTarget = nil; importCourseURL = nil }
+            do {
+                guard let target = importTarget, let course = importCourseURL else { return }
+                let files = try result.get()
+                try importedPDFs.add(files, course: course, folder: target)
+                if model.currentCourse?.url == course {
+                    search = ""
+                    expandedFolders.insert(target.url)
+                }
+            } catch { materialError = error.localizedDescription }
+        }
+        .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
                 Button("OK") { materialError = nil }
             } message: { Text(materialError ?? "") }
             .sheet(isPresented: $showNoteLibrary, onDismiss: {
@@ -1543,6 +1564,9 @@ struct MoodleScreen: View {
                         }
                         }
                             .contextMenu {
+                                if item.isFolder {
+                                    Button { importPDFs(into: item) } label: { Label("Import PDFs into folder", systemImage: "doc.badge.plus") }
+                                }
                                 if item.isCourse {
                                     Button(offline.course(for: item.url) == nil ? "Download course" : "Sync settings") { configureSync(item) }.disabled(!offline.online || offline.busy)
                                     if let saved = offline.course(for: item.url) {
@@ -1566,7 +1590,10 @@ struct MoodleScreen: View {
                             }
                         }
                         if item.isFolder && expandedFolders.contains(item.url) {
-                            if let children = folderChildren(item) {
+                            Button { importPDFs(into: item) } label: {
+                                    Label("Import PDFs here", systemImage: "doc.badge.plus").font(.caption)
+                                }.buttonStyle(.borderless).padding(.leading, CGFloat(min(row.depth + 1, 8)) * 18)
+                                if let children = folderChildren(item) {
                                 if children.isEmpty { Text("Empty folder").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 7)) * 18) }
                             } else if !offline.online {
                                 Text("Folder not synchronized").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 7)) * 18)
@@ -1594,7 +1621,18 @@ struct MoodleScreen: View {
         if let saved = currentSaved, !offline.busy { startSync(saved) }
         model.refresh()
     }
+    private func importPDFs(into folder: MoodleLink) {
+        guard folder.isFolder, let course = model.currentCourse else { return }
+        importTarget = folder
+        importCourseURL = course.url
+        pickingPDFs = true
+    }
     private func openItem(_ item: MoodleLink) {
+        if item.url.scheme == "campus-local" {
+            if let file = importedPDFs.file(item.url) { model.preview = file }
+            else { materialError = "This imported PDF is not available on this device." }
+            return
+        }
         if item.isCourse {
             search = ""; expandedNotes = []; expandedFolders = []; showDownloaded = false
             if let saved = offline.course(for: item.url) {
@@ -1684,6 +1722,7 @@ struct MoodleScreen: View {
     }
     private func materialKind(_ item: MoodleLink) -> String {
         let path = item.url.path
+        if item.url.scheme == "campus-local" { return "Personal PDF · Available offline" }
         if path.hasPrefix("/pluginfile.php/") || path.contains("/mod/resource/") { return "Document" }
         if path.contains("/mod/folder/") || path == "/course/section.php" { return "Folder / section" }
         if path.contains("/mod/assign/") { return "Assignment" }

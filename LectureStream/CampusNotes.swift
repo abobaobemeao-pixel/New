@@ -20,16 +20,49 @@ private struct CampusNoteVersion: Codable, Identifiable, Equatable {
     var id: String { kind + "-" + digest + "-" + ext }
     var label: String { kind == "original" ? "Original PDF" : ext == "goodnotes" ? "Editable GoodNotes file" : "Annotated PDF" }
 }
+// Immutable placement, keyed by Moodle course ID and folder activity ID.
+private struct CampusPDFPlacement: Codable, Equatable {
+    let courseID: String
+    let folderKey: String
+    let folderTitle: String
+    let originalDigest: String
+    static func moodleKey(_ url: URL, paths: Set<String>) -> String? {
+        guard url.scheme == "https",
+              ["moodle.tum.de", "www.moodle.tum.de"].contains(url.host?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+              paths.contains(url.path),
+              let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+              let id = Int(raw), id > 0 else { return nil }
+        return url.path + "?id=" + String(id)
+    }
+    static func course(_ url: URL) -> String? { moodleKey(url, paths: ["/course/view.php"]) }
+    static func folder(_ url: URL) -> String? { moodleKey(url, paths: ["/course/section.php", "/mod/folder/view.php"]) }
+    var documentID: String {
+        SHA256.hash(data: Data(("campus-import-v1|" + courseID + "|" + folderKey + "|" + originalDigest).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+    var valid: Bool {
+        guard let c = URL(string: "https://moodle.tum.de" + courseID),
+              let f = URL(string: "https://moodle.tum.de" + folderKey),
+              Self.course(c) == courseID, Self.folder(f) == folderKey,
+              originalDigest.count == 64,
+              originalDigest.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              folderTitle.count <= 200 else { return false }
+        return true
+    }
+}
 private struct CampusNoteRecord: Codable, Identifiable, Equatable {
     let id: String
     var title: String
     var versions: [CampusNoteVersion]
+    var placement: CampusPDFPlacement? = nil
 }
 private struct CampusNotePayload: Codable {
     let documentID: String
     let title: String
     let version: CampusNoteVersion
     let data: Data
+    var placement: CampusPDFPlacement? = nil
 }
 private struct CampusNoteArchive: Codable {
     let format: Int
@@ -359,6 +392,7 @@ private enum CampusNotesError: LocalizedError {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(next).write(to: indexURL, options: .atomic)
         records = next
+        CampusImportedPDFs.shared.changed()
     }
     func url(_ version: CampusNoteVersion, in record: CampusNoteRecord) -> URL? {
         guard Self.isDigest(record.id), Self.validVersion(version) else { return nil }
@@ -371,21 +405,33 @@ private enum CampusNotesError: LocalizedError {
         guard Self.isDigest(payload.documentID) else { throw CampusNotesError.invalid }
         try validate(payload.data, version: payload.version)
         var next = records
-        var item = record(payload.documentID) ?? CampusNoteRecord(id: payload.documentID, title: Self.safeTitle(payload.title), versions: [])
+        if let placement = payload.placement {
+            guard placement.valid, placement.documentID == payload.documentID,
+                  payload.version.kind != "original" || payload.version.digest == placement.originalDigest else { throw CampusNotesError.invalid }
+        }
+        var item = record(payload.documentID) ?? CampusNoteRecord(id: payload.documentID, title: Self.safeTitle(payload.title), versions: [], placement: payload.placement)
+        if let placement = payload.placement, let existing = item.placement, existing != placement {
+            // Folder title may change on Moodle, but placement identity must not.
+            guard existing.documentID == placement.documentID else { throw CampusNotesError.invalid }
+        }
         let previous = item
+        let recoveredPlacement = item.placement == nil && payload.placement != nil
+        if recoveredPlacement { item.placement = payload.placement }
         let slot = Self.slot(payload.version)
         if let latest = item.versions.filter({ Self.slot($0) == slot }).sorted(by: Self.newer).first,
            url(latest, in: item) != nil {
             if latest.id == payload.version.id {
                 // A re-export of identical bytes need not duplicate the file.
                 // Converge metadata so the USB helper does not resend it forever.
-                if Self.newer(payload.version, latest) {
+                if Self.newer(payload.version, latest) || recoveredPlacement {
                     item.versions.removeAll { Self.slot($0) == slot }
-                    item.versions.append(payload.version)
+                    item.versions.append(Self.newer(payload.version, latest) ? payload.version : latest)
                     item.versions.sort(by: Self.newer)
                     if let i = next.firstIndex(where: { $0.id == item.id }) { next[i] = item }
                     try saveIndex(next)
-                    if usbEnabled { do { try publishUSB(item, version: payload.version) } catch { usbStatus = "USB staging failed: " + error.localizedDescription } }
+                    if usbEnabled, let chosen = item.versions.first(where: { Self.slot($0) == slot }) {
+                        do { try publishUSB(item, version: chosen) } catch { usbStatus = "USB staging failed: " + error.localizedDescription }
+                    }
                 }
                 return false
             }
@@ -406,6 +452,39 @@ private enum CampusNotesError: LocalizedError {
         prune(previous, keeping: item)
         if usbEnabled { do { try publishUSB(item, version: payload.version) } catch { usbStatus = "USB staging failed: " + error.localizedDescription } }
         return true
+    }
+    func importIntoFolder(_ files: [URL], course: URL, folder: MoodleLink) throws {
+        guard let courseID = CampusPDFPlacement.course(course),
+              let folderKey = CampusPDFPlacement.folder(folder.url) else { throw CampusNotesError.invalid }
+        for file in files {
+            guard file.pathExtension.lowercased() == "pdf" else { throw CampusNotesError.unsupported }
+            let bytes = try read(file, maximum: maxBytes)
+            guard let document = PDFDocument(data: bytes), document.pageCount > 0 else { throw CampusNotesError.invalid }
+            let digest = Self.hash(bytes)
+            let placement = CampusPDFPlacement(courseID: courseID, folderKey: folderKey,
+                folderTitle: String(folder.title.prefix(200)), originalDigest: digest)
+            let version = CampusNoteVersion(digest: digest, kind: "original", ext: "pdf", date: Date(), device: Self.device)
+            _ = try add(CampusNotePayload(documentID: placement.documentID,
+                title: file.deletingPathExtension().lastPathComponent, version: version, data: bytes, placement: placement))
+        }
+    }
+    func importedLinks(course: URL, folder: URL?) -> [MoodleLink] {
+        guard let courseID = CampusPDFPlacement.course(course) else { return [] }
+        let key = folder.flatMap(CampusPDFPlacement.folder)
+        if folder != nil && key == nil { return [] }
+        return records.compactMap { record in
+            guard let p = record.placement, p.valid, p.courseID == courseID, p.documentID == record.id,
+                  key == nil || p.folderKey == key,
+                  pdf(id: record.id, annotated: true, source: nil) != nil || pdf(id: record.id, annotated: false, source: nil) != nil,
+                  let url = URL(string: "campus-local://pdf/" + record.id + ".pdf") else { return nil }
+            return MoodleLink(title: record.title + ".pdf", url: url, section: p.folderTitle)
+        }
+    }
+    func importedFile(_ url: URL) -> MoodleFile? {
+        guard url.scheme == "campus-local", url.host == "pdf",
+              let item = record(url.deletingPathExtension().lastPathComponent),
+              item.placement?.valid == true, item.placement?.documentID == item.id else { return nil }
+        return pdf(id: item.id, annotated: true, source: nil) ?? pdf(id: item.id, annotated: false, source: nil)
     }
     func register(_ file: MoodleFile) throws -> String {
         // A selected annotated PDF is a library view, never a new original.
@@ -449,7 +528,7 @@ private enum CampusNotesError: LocalizedError {
         }
         let stamp = max(Date(), (current?.date ?? .distantPast).addingTimeInterval(0.001))
         let version = CampusNoteVersion(digest: Self.hash(bytes), kind: "annotated", ext: "pdf", date: stamp, device: Self.device)
-        _ = try add(CampusNotePayload(documentID: item.id, title: item.title, version: version, data: bytes))
+        _ = try add(CampusNotePayload(documentID: item.id, title: item.title, version: version, data: bytes, placement: item.placement))
         guard let updated = record(item.id), let chosen = updated.versions.first(where: { $0.kind == "annotated" && $0.ext == "pdf" }),
               let saved = url(chosen, in: updated) else { throw CampusNotesError.missing }
         return MoodleFile(url: saved, studyID: item.id, isAnnotation: true)
@@ -466,7 +545,7 @@ private enum CampusNotesError: LocalizedError {
         let modified = (try? file.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         let stamp = min(modified ?? Date(), Date())
         let v = CampusNoteVersion(digest: Self.hash(data), kind: "annotated", ext: ext, date: stamp, device: Self.device)
-        return try add(CampusNotePayload(documentID: item.id, title: item.title, version: v, data: data))
+        return try add(CampusNotePayload(documentID: item.id, title: item.title, version: v, data: data, placement: item.placement))
     }
     func archive(documentID: String?) throws -> Data {
         var payloads: [CampusNotePayload] = []
@@ -478,7 +557,7 @@ private enum CampusNotesError: LocalizedError {
                 total += data.count
                 guard total <= maxBytes else { throw CampusNotesError.tooLarge }
                 try validate(data, version: version)
-                payloads.append(CampusNotePayload(documentID: item.id, title: item.title, version: version, data: data))
+                payloads.append(CampusNotePayload(documentID: item.id, title: item.title, version: version, data: data, placement: item.placement))
             }
         }
         guard !payloads.isEmpty else { throw CampusNotesError.missing }
@@ -543,7 +622,7 @@ private enum CampusNotesError: LocalizedError {
         if !fm.fileExists(atPath: target.path) {
             let bytes = try read(source, maximum: maxBytes)
             try validate(bytes, version: version)
-            let payload = CampusNotePayload(documentID: record.id, title: record.title, version: version, data: bytes)
+            let payload = CampusNotePayload(documentID: record.id, title: record.title, version: version, data: bytes, placement: record.placement)
             try JSONEncoder().encode(payload).write(to: target, options: .atomic)
             try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
         }
@@ -608,6 +687,20 @@ private enum CampusNotesError: LocalizedError {
 }
 // Explicit library selections are passed directly to the reader. Only
 // ordinary Moodle material opens call preferred(), never View original.
+// Observable bridge: the notes store remains private, and both course views
+// update when an incoming USB envelope changes the local library.
+@MainActor final class CampusImportedPDFs: ObservableObject {
+    static let shared = CampusImportedPDFs()
+    @Published private(set) var revision = 0
+    fileprivate func changed() { revision &+= 1 }
+    func add(_ files: [URL], course: URL, folder: MoodleLink) throws {
+        try CampusNoteLibrary.shared.importIntoFolder(files, course: course, folder: folder)
+    }
+    func links(course: URL, folder: URL? = nil) -> [MoodleLink] {
+        CampusNoteLibrary.shared.importedLinks(course: course, folder: folder)
+    }
+    func file(_ url: URL) -> MoodleFile? { CampusNoteLibrary.shared.importedFile(url) }
+}
 @MainActor enum CampusStudyPDF {
     static func savedAnnotation(for source: URL) -> MoodleFile? {
         CampusNoteLibrary.shared.savedPDF(source: source)

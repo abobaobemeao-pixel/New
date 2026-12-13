@@ -7,14 +7,16 @@ import WebKit
     @Published var error: String?
     @Published var automaticPending = false
     private var automaticAttempted = false
+    private var inspectingForm = false
     private var automaticTimeout: Task<Void, Never>?
     weak var webView: WKWebView?
     init(automatic: Bool = false) { automaticPending = automatic }
     func startAutomaticTimeout() {
         guard automaticPending, automaticTimeout == nil else { return }
         automaticTimeout = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            try? await Task.sleep(nanoseconds: 45_000_000_000)
             guard !Task.isCancelled else { return }
+            self?.error = "Automatic sign-in did not finish. You can continue on the official sign-in page."
             self?.showManualLogin()
         }
     }
@@ -23,13 +25,31 @@ import WebKit
         automaticTimeout?.cancel(); automaticTimeout = nil
     }
     func tryAutomaticLogin(_ web: WKWebView) async {
-        guard automaticPending else { return }
-        guard !automaticAttempted, CampusUniversityAccount.trustedIdentityPage(web.url) else {
-            showManualLogin(); return
+        guard automaticPending, !inspectingForm, let url = web.url else { return }
+        guard CampusUniversityAccount.trustedIdentityPage(url) else {
+            // Approved intermediate pages may redirect without a password form.
+            // Let the bounded timeout handle an unknown or manual challenge.
+            return
+        }
+        inspectingForm = true
+        defer { inspectingForm = false }
+        let hasPassword = (try? await web.evaluateJavaScript("!!document.querySelector('input[type=password]:not([disabled])')")) as? Bool
+        guard automaticPending, web.url == url, hasPassword == true else { return }
+        guard !automaticAttempted else {
+            error = "The university sign-in form requires your attention."
+            showManualLogin()
+            return
         }
         automaticAttempted = true
         let submitted = await CampusUniversityAccount.shared.submitOfficialLogin(in: web)
-        if !submitted { showManualLogin() }
+        if !submitted && web.url == url && !web.isLoading {
+            // WebKit can interrupt the JS result when form submission navigates.
+            // Do not immediately cancel the automatic session on that race.
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard automaticPending, web.url == url, !web.isLoading else { return }
+            error = "Automatic password submission could not be confirmed. Continue on the official sign-in page."
+            showManualLogin()
+        }
     }
     func reload() { error = nil; webView?.reload() }
 }
@@ -82,11 +102,11 @@ struct OfficialWebView: NSViewRepresentable {
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
         func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
         private func failed(_ error: Error) {
+            let failure = error as NSError
+            if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled { return }
             parent.state.loading = false
-            if (error as NSError).code != NSURLErrorCancelled {
-                parent.state.showManualLogin()
-                parent.state.error = error.localizedDescription
-            }
+            parent.state.showManualLogin()
+            parent.state.error = error.localizedDescription
         }
     }
 }
@@ -106,7 +126,6 @@ struct WebPanel: View {
             if let error = state.error { Text(error).font(.footnote).foregroundStyle(.orange).padding(10) }
             ZStack {
                 OfficialWebView(url: url, state: state, onLoaded: onLoaded)
-                    .opacity(state.automaticPending ? 0 : 1)
                     .allowsHitTesting(!state.automaticPending)
                     .accessibilityHidden(state.automaticPending)
                 if state.automaticPending {
@@ -115,6 +134,7 @@ struct WebPanel: View {
                         Text("Signing in securely…")
                         Button("Use manual sign-in") { state.showManualLogin() }
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .windowBackgroundColor))
                 }
             }
         }
@@ -131,18 +151,26 @@ struct LoginScreen: View {
             VStack(spacing: 0) {
                 Text("CampusStream uses the official university sign-in. Saved credentials remain in Apple Keychain; manual verification may be required.")
                     .font(.footnote).foregroundStyle(.secondary).padding()
-                WebPanel(url: URL(string: "https://tum.live/login")!, state: web, onLoaded: {
-                    // Manual sign-in stays open until the user presses Continue.
-                    guard web.automaticPending, web.host == "tum.live",
-                          let url = web.webView?.url, !url.path.hasPrefix("/login") else { return }
-                    Task { await verify(automatic: true) }
-                })
+                WebPanel(url: URL(string: "https://tum.live/login")!, state: web)
                 if let message { Text(message).font(.footnote).foregroundStyle(.secondary).padding(8) }
                 Button { Task { await verify() } } label: {
                     HStack { if checking { ProgressView().tint(.white) }; Text("I've signed in — continue").bold() }.frame(maxWidth: .infinity)
                 }.buttonStyle(.borderedProminent).disabled(checking).padding()
             }.navigationTitle("TUM sign in")
-                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { store.showLogin = false } } }
+                .task { await monitorAutomaticLogin() }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { store.showLogin = false } } }
+        }
+    }
+    private func monitorAutomaticLogin() async {
+        while web.automaticPending && !Task.isCancelled {
+            // Wait for the browser to finish navigation and for WebKit cookies
+            // to reach the API. A valid users/me response, not the URL path,
+            // determines whether authentication succeeded.
+            if let browser = web.webView, !browser.isLoading,
+               browser.url?.host?.lowercased() == "tum.live" {
+                await verify(automatic: true)
+            }
+            do { try await Task.sleep(nanoseconds: 750_000_000) } catch { return }
         }
     }
     private func verify(automatic: Bool = false) async {
@@ -161,7 +189,11 @@ struct LoginScreen: View {
                 message = store.error ?? "Could not finish loading your courses. Try Continue again."
                 return
             }
+            web.showManualLogin()
             store.showLogin = false
-        } catch { if !automatic { web.showManualLogin(); message = "Sign-in could not be verified. \(error.localizedDescription)" } }
+        } catch {
+            if Task.isCancelled { return }
+            if !automatic { web.showManualLogin(); message = "Sign-in could not be verified. \(error.localizedDescription)" }
+        }
     }
 }

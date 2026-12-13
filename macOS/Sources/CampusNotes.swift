@@ -52,9 +52,6 @@ private enum CampusNotesError: LocalizedError {
     @Published private(set) var usbEnabled = UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled")
     @Published private(set) var usbStatus = "Automatic USB sync is off."
     @Published private(set) var returnNotice = ""
-    // Shortcut names are local to the device; they can refer to different
-    // GoodNotes notebook actions on Mac and iPad and are not USB-synced.
-    @Published private var notebookShortcuts: [String: String] = UserDefaults.standard.dictionary(forKey: "CampusNotes.notebookShortcuts") as? [String: String] ?? [:]
     @Published private(set) var pendingReturns: [URL] = []
     private var returnSamples: [URL: ReturnSample] = [:]
     private struct ReturnSample: Equatable {
@@ -174,22 +171,6 @@ private enum CampusNotesError: LocalizedError {
         return name.isEmpty || name == "." || name == ".." ? "Document" : name
     }
     func record(_ id: String?) -> CampusNoteRecord? { records.first { $0.id == id } }
-    func shortcutName(_ id: String) -> String { notebookShortcuts[id] ?? "" }
-    func setShortcut(_ name: String, for id: String) {
-        guard record(id) != nil else { return }
-        let value = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
-        if value.isEmpty { notebookShortcuts.removeValue(forKey: id) }
-        else { notebookShortcuts[id] = value }
-        UserDefaults.standard.set(notebookShortcuts, forKey: "CampusNotes.notebookShortcuts")
-    }
-    func shortcutURL(_ id: String) -> URL? {
-        let name = shortcutName(id)
-        guard !name.isEmpty else { return nil }
-        var c = URLComponents()
-        c.scheme = "shortcuts"; c.host = "run-shortcut"
-        c.queryItems = [URLQueryItem(name: "name", value: name)]
-        return c.url
-    }
     // A readable title plus a stable full document identifier. Preserve the
     // prefix in GoodNotes; the title can be edited without losing association.
     private func taggedName(_ record: CampusNoteRecord, ext: String) -> String {
@@ -541,8 +522,6 @@ private enum CampusNotesError: LocalizedError {
     }
     func remove(_ item: CampusNoteRecord) throws {
         try saveIndex(records.filter { $0.id != item.id })
-        notebookShortcuts.removeValue(forKey: item.id)
-        UserDefaults.standard.set(notebookShortcuts, forKey: "CampusNotes.notebookShortcuts")
         try? FileManager.default.removeItem(at: root.appendingPathComponent(item.id, isDirectory: true))
         try? FileManager.default.removeItem(at: handoffDirectory.appendingPathComponent(item.id, isDirectory: true))
         // Deletions are local only; a still-present copy on the peer can return.
@@ -602,9 +581,6 @@ private struct CampusNoteTransfer: FileDocument {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var library = CampusNoteLibrary.shared
     @State private var selection: String?
-    @Environment(\.openURL) private var openURL
-    @State private var shortcutDraft = ""
-    @State private var editingShortcut: String?
     @State private var importing = false
     @State private var importTransfer = false
     @State private var importingID: String?
@@ -661,20 +637,6 @@ private struct CampusNoteTransfer: FileDocument {
                         }
                         if let item {
                             Section(item.title) {
-                                if let link = library.shortcutURL(item.id) {
-                                    Button {
-                                        openURL(link) { accepted in
-                                            if !accepted { message = "Shortcuts could not open this link. Check that the saved shortcut still exists." }
-                                        }
-                                    } label: { Label("Open existing GoodNotes notebook", systemImage: "arrow.up.right.square") }
-                                    .buttonStyle(.borderless)
-                                    Text("Linked shortcut: " + library.shortcutName(item.id)).font(.caption).foregroundStyle(.secondary)
-                                }
-                                Button {
-                                    shortcutDraft = library.shortcutName(item.id)
-                                    editingShortcut = item.id
-                                } label: { Label(library.shortcutName(item.id).isEmpty ? "Link existing GoodNotes notebook…" : "Change notebook shortcut…", systemImage: "link") }
-                                Text("Create a shortcut in Apple's Shortcuts app with GoodNotes' action to open this exact notebook (if offered), then enter the shortcut's name here. This opens GoodNotes, not an imported copy. The link is stored on this device only.").font(.caption).foregroundStyle(.secondary)
                                 if let original = item.versions.first(where: { $0.kind == "original" }),
                                    let url = library.handoff(original, in: item) {
                                     goodNotesButton(url, title: "Import original into GoodNotes")
@@ -696,7 +658,6 @@ private struct CampusNoteTransfer: FileDocument {
                                                 if version.ext == "pdf", let onViewPDF {
                                                     Button("View PDF") {
                                                         onViewPDF(MoodleFile(url: url, studyID: item.id, isAnnotation: version.kind == "annotated"))
-                                                        dismiss()
                                                     }.buttonStyle(.borderless)
                                                 }
                                                 if let tagged = library.handoff(version, in: item) {
@@ -765,20 +726,6 @@ private struct CampusNoteTransfer: FileDocument {
             case .success: message = "Transfer saved. Copy it through Finder or Files."
             case .failure(let error): message = error.localizedDescription
             }
-        }
-        .alert("Link an existing notebook", isPresented: Binding(get: { editingShortcut != nil }, set: { if !$0 { editingShortcut = nil } })) {
-            TextField("Exact shortcut name", text: $shortcutDraft)
-            Button("Save") {
-                if let id = editingShortcut { library.setShortcut(shortcutDraft, for: id) }
-                editingShortcut = nil
-            }
-            Button("Remove link", role: .destructive) {
-                if let id = editingShortcut { library.setShortcut("", for: id) }
-                editingShortcut = nil
-            }
-            Button("Cancel", role: .cancel) { editingShortcut = nil }
-        } message: {
-            Text("In Shortcuts, create a shortcut using the GoodNotes action for this notebook. Enter its exact name. No GoodNotes file is imported.")
         }
         .confirmationDialog("Choose the original lecture", isPresented: Binding(get: { assigningReturn != nil }, set: { if !$0 { assigningReturn = nil } })) {
             ForEach(library.records) { record in

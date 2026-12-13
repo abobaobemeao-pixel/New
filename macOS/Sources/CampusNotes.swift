@@ -49,6 +49,21 @@ private enum CampusNotesError: LocalizedError {
 @MainActor private final class CampusNoteLibrary: ObservableObject {
     static let shared = CampusNoteLibrary()
     @Published private(set) var records: [CampusNoteRecord] = []
+    @Published private(set) var usbEnabled = UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled")
+    @Published private(set) var usbStatus = "Automatic USB sync is off."
+    private var usbPrepared = false
+    private var usbFailures = Set<String>()
+    private var usbRoot: URL {
+        #if os(iOS)
+        return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CampusStreamUSB", isDirectory: true)
+        #else
+        return root.deletingLastPathComponent().appendingPathComponent("CampusStreamUSB", isDirectory: true)
+        #endif
+    }
+    private var outgoing: URL { usbRoot.appendingPathComponent("outbox", isDirectory: true) }
+    private var incoming: URL { usbRoot.appendingPathComponent("inbox", isDirectory: true) }
+    private var marker: URL { usbRoot.appendingPathComponent("enabled", isDirectory: false) }
     private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("CampusStream/StudyNotes", isDirectory: true)
     private let maxBytes = 64_000_000
@@ -191,6 +206,7 @@ private enum CampusNotesError: LocalizedError {
         next.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
         try saveIndex(next)
         prune(previous, keeping: item)
+        if usbEnabled { do { try publishUSB(item, version: payload.version) } catch { usbStatus = "USB staging failed: " + error.localizedDescription } }
         return true
     }
     func register(_ file: MoodleFile) throws -> String {
@@ -248,9 +264,103 @@ private enum CampusNotesError: LocalizedError {
         }
         return count
     }
+    // The app owns outbox; the USB helper owns inbox. Both use immutable,
+    // individually verified envelopes and atomic rename, never a shared live index.
+    private func usbName(_ id: String, _ v: CampusNoteVersion) -> String {
+        let stamp = String(format: "%016llx", v.date.timeIntervalSinceReferenceDate.bitPattern)
+        return id + "-" + v.kind + "-" + v.ext + "-" + stamp + "-" + v.digest + ".json"
+    }
+    private func prepareUSB() throws {
+        let fm = FileManager.default
+        for directory in [usbRoot, outgoing, incoming] {
+            try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try Data("CampusStreamUSB/1\n".utf8).write(to: marker, options: .atomic)
+        usbPrepared = true
+    }
+    func setUSB(_ enabled: Bool) {
+        if enabled {
+            do {
+                try prepareUSB()
+                usbEnabled = true
+                UserDefaults.standard.set(true, forKey: "CampusNotes.usbEnabled")
+                usbTick()
+            } catch { usbStatus = error.localizedDescription }
+        } else {
+            do {
+                if FileManager.default.fileExists(atPath: marker.path) { try FileManager.default.removeItem(at: marker) }
+                usbEnabled = false; usbPrepared = false
+                UserDefaults.standard.set(false, forKey: "CampusNotes.usbEnabled")
+                usbStatus = "Automatic USB sync is off."
+            } catch { usbStatus = "Could not disable USB sharing: " + error.localizedDescription }
+        }
+    }
+    private func publishUSB(_ record: CampusNoteRecord, version: CampusNoteVersion) throws {
+        if !usbPrepared { try prepareUSB() }
+        guard let source = url(version, in: record) else { throw CampusNotesError.missing }
+        let name = usbName(record.id, version)
+        let target = outgoing.appendingPathComponent(name)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: target.path) {
+            let bytes = try read(source, maximum: maxBytes)
+            try validate(bytes, version: version)
+            let payload = CampusNotePayload(documentID: record.id, title: record.title, version: version, data: bytes)
+            try JSONEncoder().encode(payload).write(to: target, options: .atomic)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+        }
+        let prefix = record.id + "-" + version.kind + "-" + version.ext + "-"
+        for file in try fm.contentsOfDirectory(at: outgoing, includingPropertiesForKeys: nil)
+            where file.lastPathComponent.hasPrefix(prefix) && file.pathExtension == "json" && file != target {
+            try? fm.removeItem(at: file)
+        }
+    }
+    func usbTick() {
+        guard usbEnabled else { return }
+        do {
+            if !usbPrepared { try prepareUSB() }
+            let fm = FileManager.default
+            var applied = 0
+            let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
+                .filter { $0.pathExtension == "json" }
+            for file in files.prefix(100) {
+                guard !usbFailures.contains(file.lastPathComponent) else { continue }
+                do {
+                    let bytes = try read(file, maximum: 96_000_000)
+                    let payload = try JSONDecoder().decode(CampusNotePayload.self, from: bytes)
+                    guard Self.isDigest(payload.documentID), Self.validVersion(payload.version),
+                          payload.version.date.timeIntervalSinceReferenceDate.isFinite,
+                          usbName(payload.documentID, payload.version) == file.lastPathComponent else { throw CampusNotesError.invalid }
+                    if try add(payload) { applied += 1 }
+                    // Receipt stays staged until the local current copy is safely published.
+                    if let item = record(payload.documentID),
+                       let current = item.versions.first(where: { Self.slot($0) == Self.slot(payload.version) }) {
+                        try publishUSB(item, version: current)
+                        try fm.removeItem(at: file)
+                    }
+                } catch {
+                    // A corrupt envelope is not allowed to replace a valid original.
+                    // Retry transient I/O errors on the next foreground pass.
+                    if error is CampusNotesError || error is DecodingError { usbFailures.insert(file.lastPathComponent) }
+                    usbStatus = "A USB file could not be imported: " + error.localizedDescription
+                }
+            }
+            // Also publishes notes created before upgrading or enabling the feature.
+            for item in records {
+                for version in item.versions { try publishUSB(item, version: version) }
+            }
+            if applied > 0 { usbStatus = "Imported \(applied) updated note files over USB." }
+            else if usbFailures.isEmpty { usbStatus = "Notes ready for automatic USB exchange." }
+        } catch { usbStatus = "USB staging: " + error.localizedDescription }
+    }
     func remove(_ item: CampusNoteRecord) throws {
         try saveIndex(records.filter { $0.id != item.id })
         try? FileManager.default.removeItem(at: root.appendingPathComponent(item.id, isDirectory: true))
+        // Deletions are local only; a still-present copy on the peer can return.
+        if let files = try? FileManager.default.contentsOfDirectory(at: outgoing, includingPropertiesForKeys: nil) {
+            for file in files where file.lastPathComponent.hasPrefix(item.id + "-") && file.pathExtension == "json" {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 }
 private struct CampusNoteTransfer: FileDocument {
@@ -262,6 +372,22 @@ private struct CampusNoteTransfer: FileDocument {
         data = bytes
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
+}
+
+// Attach this modifier to the campus root, not just the notes panel.
+// iPadOS suspends the app in the background; incoming files are imported
+// automatically when it becomes active again.
+@MainActor struct CampusUSBObserver: ViewModifier {
+    @Environment(\.scenePhase) private var phase
+    func body(content: Content) -> some View {
+        content.task(id: phase) {
+            guard phase == .active else { return }
+            while !Task.isCancelled {
+                CampusNoteLibrary.shared.usbTick()
+                do { try await Task.sleep(nanoseconds: 5_000_000_000) } catch { break }
+            }
+        }
+    }
 }
 
 @MainActor struct CampusNotesPanel: View {
@@ -343,7 +469,18 @@ private struct CampusNoteTransfer: FileDocument {
                                 Button("Remove local document and versions", role: .destructive) { removing = item }
                             }
                         }
-                        Section("USB / file transfer") {
+                        Section("Automatic USB synchronization") {
+                            Toggle("Automatically sync study notes over USB", isOn: Binding(
+                                get: { library.usbEnabled }, set: { library.setUSB($0) }))
+                            Text(library.usbStatus).font(.caption).foregroundStyle(.secondary)
+                            #if os(macOS)
+                            CampusUSBSetupView()
+                            #else
+                            Text("Enable once, then connect to your trusted Mac after importing a GoodNotes export. The Mac helper transfers files even while CampusStream is closed. Received files appear automatically when the app is next active.").font(.caption).foregroundStyle(.secondary)
+                            #endif
+                            Text("Only the chosen trusted device and CampusStream's shared sync folder are used. No network service. Latest export wins; deletions are not propagated.").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Section("Manual USB / file transfer") {
                             Button { export(nil) } label: { Label("Export all study documents", systemImage: "arrow.up.document") }
                                 .disabled(library.records.isEmpty)
                             Button {
@@ -457,5 +594,45 @@ private struct CampusNotesPDFView: NSViewRepresentable {
         return view
     }
     func updateNSView(_ view: PDFView, context: Context) {}
+}
+#endif
+
+
+#if os(macOS)
+@MainActor private struct CampusUSBSetupView: View {
+    @State private var status = "Helper not configured"
+    @State private var running = false
+    private var directory: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("CampusStream/USBHelper", isDirectory: true)
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("One-time setup: enable USB sync in both apps, connect and unlock only your intended iPad, and trust this Mac. The installer uses a local Python 3 virtual environment, installs pymobiledevice3, and registers a per-user login agent. Python 3.11+ and internet are needed once.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Button("Set up automatic USB sync…") {
+                    if let script = Bundle.main.url(forResource: "setup-usb-sync", withExtension: "command", subdirectory: "USBHelper") {
+                        NSWorkspace.shared.open(script)
+                    } else { status = "Setup script not in this Xcode build. Run macOS/USBHelper/setup-usb-sync.command from the source archive." }
+                }
+                Button("Stop background helper") {
+                    let proc = Process()
+                    proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+                    proc.arguments = ["bootout", "gui/\(getuid())/de.lecturestream.usbsync"]
+                    try? proc.run()
+                    status = "Stop requested. Disable USB synchronization on both devices to prevent further exchange."
+                }
+                Spacer()
+            }
+            Text(status).font(.caption).foregroundStyle(.secondary)
+        }.task {
+            while !Task.isCancelled {
+                if let data = try? Data(contentsOf: directory.appendingPathComponent("status.txt")),
+                   let text = String(data: data, encoding: .utf8) { status = text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                do { try await Task.sleep(nanoseconds: 3_000_000_000) } catch { break }
+            }
+        }
+    }
 }
 #endif

@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+"""CampusStream USB exchange. Only a selected trusted app's VendDocuments.
+No network listener, no app installation, no reading pairing secrets or private libraries.
+"""
+import argparse
+import asyncio
+import base64
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import time
+import uuid
+import plistlib
+
+os.umask(0o077)
+HOME = Path.home()
+SUPPORT = HOME / "Library/Application Support/CampusStream"
+HELPER = SUPPORT / "USBHelper"
+LOCAL = SUPPORT / "CampusStreamUSB"
+REMOTE = "/Documents/CampusStreamUSB"
+MARKER = b"CampusStreamUSB/1\n"
+LABEL = "de.lecturestream.usbsync"
+MAX = 96_000_000
+RAW_MAX = 64_000_000
+NAME = re.compile(r"([0-9a-f]{64})-(original|annotated)-(pdf|goodnotes)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
+
+def atomic(path, data):
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp = path.parent / (".partial-" + uuid.uuid4().hex)
+    try:
+        with temp.open("xb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+def status(message):
+    atomic(HELPER / "status.txt", (message + "\n").encode())
+    print(message, flush=True)
+
+def key(name):
+    m = NAME.fullmatch(name)
+    if not m:
+        return None
+    doc, kind, ext, stamp, digest = m.groups()
+    if kind == "original" and ext != "pdf":
+        return None
+    date = struct.unpack(">d", bytes.fromhex(stamp))[0]
+    if not math.isfinite(date):
+        return None
+    return (doc, kind, ext), (date, digest)
+
+def newest(entries):
+    """entries: (folder, filename). Outbox wins equal timestamps/digests."""
+    found = {}
+    for folder, name in entries:
+        k = key(name)
+        if k is None:
+            continue
+        slot, revision = k
+        if slot not in found or revision > found[slot][0] or (
+                revision == found[slot][0] and folder == "outbox"):
+            found[slot] = (revision, folder, name)
+    return found
+
+def plan(left, right):
+    """Only newer files cross the cable; no deletion or replacement of an outbox."""
+    pull, push = [], []
+    for slot in left.keys() | right.keys():
+        l, r = left.get(slot), right.get(slot)
+        if l is None or (r is not None and r[0] > l[0]):
+            pull.append(r)
+        elif r is None or l[0] > r[0]:
+            push.append(l)
+    return pull, push
+
+def verify(name, blob):
+    if len(blob) > MAX or key(name) is None:
+        raise ValueError("Invalid USB envelope size/name")
+    body = json.loads(blob)
+    v = body["version"]
+    data = base64.b64decode(body["data"], validate=True)
+    if not data or len(data) > RAW_MAX or hashlib.sha256(data).hexdigest() != v["digest"]:
+        raise ValueError("USB checksum mismatch")
+    date = float(v["date"])
+    if not math.isfinite(date):
+        raise ValueError("Invalid date")
+    expected = f'{body["documentID"]}-{v["kind"]}-{v["ext"]}-{struct.pack(">d", date).hex()}-{v["digest"]}.json'
+    if expected != name or not isinstance(body["title"], str) or not isinstance(v["device"], str):
+        raise ValueError("USB metadata mismatch")
+    if v["ext"] == "pdf" and b"%PDF-" not in data[:1024]:
+        raise ValueError("Invalid PDF")
+
+def local_entries():
+    result = []
+    for folder in ("outbox", "inbox"):
+        directory = LOCAL / folder
+        if directory.is_dir():
+            result.extend((folder, p.name) for p in directory.iterdir()
+                          if p.is_file() and not p.is_symlink() and key(p.name))
+    return newest(result)
+
+def local_read(folder, name):
+    p = LOCAL / folder / name
+    if p.is_symlink() or p.stat().st_size > MAX:
+        raise ValueError("Unsafe local envelope")
+    return p.read_bytes()
+
+async def remote_entries(afc, remote):
+    items = []
+    for folder in ("outbox", "inbox"):
+        path = f"{remote}/{folder}"
+        items.extend((folder, name) for name in await afc.listdir(path) if key(name))
+    return newest(items)
+
+async def remote_read(afc, path):
+    info = await afc.stat(path)
+    if int(info["st_size"]) > MAX or info.get("st_ifmt") == "S_IFLNK":
+        raise ValueError("Unsafe remote envelope")
+    data = await afc.get_file_contents(path)
+    if len(data) > MAX:
+        raise ValueError("Remote file exceeds limit")
+    return data
+
+async def remote_root(afc):
+    # VendDocuments commonly exposes /Documents; some versions root directly there.
+    for prefix in (REMOTE, "/CampusStreamUSB"):
+        try:
+            if await afc.get_file_contents(prefix + "/enabled") == MARKER:
+                return prefix
+        except Exception:
+            pass
+    return None
+
+async def prune_remote_inbox(afc, remote, name):
+    slot, rev = key(name)
+    for old in await afc.listdir(remote + "/inbox"):
+        parsed = key(old)
+        if parsed and parsed[0] == slot and parsed[1] < rev:
+            try:
+                await afc.rm(remote + "/inbox/" + old)
+            except Exception:
+                pass
+
+def prune_local_inbox(name):
+    slot, rev = key(name)
+    for p in (LOCAL / "inbox").iterdir():
+        parsed = key(p.name)
+        if parsed and parsed[0] == slot and parsed[1] < rev and p.is_file() and not p.is_symlink():
+            p.unlink(missing_ok=True)
+
+async def exchange(config):
+    from pymobiledevice3.usbmux import list_devices
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    if not (LOCAL / "enabled").is_file() or (LOCAL / "enabled").read_bytes() != MARKER:
+        return "USB sync disabled on Mac."
+    devices = [d for d in await list_devices() if d.connection_type == "USB" and d.serial == config["serial"]]
+    if not devices:
+        return "Waiting for your configured iPad over USB."
+    # Explicit USB, selected device only, no unsolicited trust prompts.
+    async with await create_using_usbmux(serial=config["serial"], connection_type="USB", autopair=False) as lockdown:
+        async with await HouseArrestService.create(lockdown, config["bundle"], documents_only=True) as afc:
+            remote = await remote_root(afc)
+            if not remote:
+                return "Enable automatic USB synchronization in CampusStream on iPad."
+            left, right = local_entries(), await remote_entries(afc, remote)
+            pull, push = plan(left, right)
+            received = sent = 0
+            for _, folder, name in pull:
+                if not (LOCAL / "enabled").exists() or await remote_root(afc) != remote:
+                    return "USB sync disabled; stopped."
+                blob = await remote_read(afc, f"{remote}/{folder}/{name}")
+                verify(name, blob)
+                atomic(LOCAL / "inbox" / name, blob)
+                prune_local_inbox(name)
+                received += 1
+            for _, folder, name in push:
+                if not (LOCAL / "enabled").exists() or await remote_root(afc) != remote:
+                    return "USB sync disabled; stopped."
+                blob = local_read(folder, name)
+                verify(name, blob)
+                temp = remote + "/inbox/.partial-" + uuid.uuid4().hex
+                final = remote + "/inbox/" + name
+                try:
+                    await afc.set_file_contents(temp, blob)
+                    # Verify actual received bytes before publishing the name.
+                    copied = await remote_read(afc, temp)
+                    if hashlib.sha256(copied).digest() != hashlib.sha256(blob).digest():
+                        raise ValueError("USB write verification failed")
+                    await afc.rename(temp, final)
+                    await prune_remote_inbox(afc, remote, name)
+                    sent += 1
+                finally:
+                    try:
+                        await afc.rm(temp)
+                    except Exception:
+                        pass
+            if sent or received:
+                return f"USB: {received} received, {sent} sent. Notes appear when the apps are active."
+            return "iPad connected · study notes up to date."
+
+async def setup():
+    from pymobiledevice3.usbmux import list_devices
+    from pymobiledevice3.lockdown import create_using_usbmux
+    from pymobiledevice3.services.house_arrest import HouseArrestService
+    devices = [d for d in await list_devices() if d.connection_type == "USB"]
+    if len(devices) != 1:
+        raise RuntimeError("Connect exactly one intended unlocked iPad using USB.")
+    device = devices[0]
+    print("Found one USB device. This setup authorizes only this device and its CampusStream app.")
+    bundle = input("CampusStream bundle identifier [de.lecturestream.app]: ").strip() or "de.lecturestream.app"
+    if not re.fullmatch(r"[A-Za-z0-9.-]{3,200}", bundle) or not bundle.startswith("de.lecturestream.app"):
+        raise ValueError("Enter CampusStream's exact bundle ID, including any Sideloadly suffix.")
+    if input("Enable automatic exchange of your study notes with this device? [y/N]: ").lower().strip() != "y":
+        raise RuntimeError("Setup cancelled.")
+    if not (LOCAL / "enabled").exists():
+        raise RuntimeError("Enable automatic USB synchronization in CampusStream on Mac first.")
+    async with await create_using_usbmux(serial=device.serial, connection_type="USB", autopair=False) as lockdown:
+        async with await HouseArrestService.create(lockdown, bundle, documents_only=True) as afc:
+            if not await remote_root(afc):
+                raise RuntimeError("Enable USB sync on iPad, then try again. Confirm the installed bundle ID.")
+    atomic(HELPER / "config.json", json.dumps({"serial": device.serial, "bundle": bundle}).encode())
+    agent = HOME / "Library/LaunchAgents" / (LABEL + ".plist")
+    plist = {"Label": LABEL, "ProgramArguments": [str(HELPER / "venv/bin/python"), str(HELPER / "campus_usb.py"), "--run"],
+             "RunAtLoad": True, "KeepAlive": True, "ThrottleInterval": 15,
+             "ProcessType": "Background",
+             "StandardOutPath": str(HELPER / "helper.log"), "StandardErrorPath": str(HELPER / "helper.log")}
+    atomic(agent, plistlib.dumps(plist))
+    domain = f"gui/{os.getuid()}"
+    subprocess.run(["/bin/launchctl", "bootout", f"{domain}/{LABEL}"], capture_output=True)
+    subprocess.run(["/bin/launchctl", "enable", f"{domain}/{LABEL}"], check=True)
+    subprocess.run(["/bin/launchctl", "bootstrap", domain, str(agent)], check=True)
+    print("Automatic USB sync helper enabled. You may close this window.")
+
+async def run():
+    config = json.loads((HELPER / "config.json").read_text())
+    previous = None
+    while True:
+        try:
+            msg = await asyncio.wait_for(exchange(config), timeout=180)
+        except Exception as e:
+            # Do not log paths, documents, serial numbers or pairing information.
+            msg = f"USB unavailable ({type(e).__name__}). Check trust, lock state and CampusStream installation."
+        if msg != previous:
+            status(msg)
+            previous = msg
+        await asyncio.sleep(10)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--setup", action="store_true")
+    group.add_argument("--run", action="store_true")
+    args = parser.parse_args()
+    asyncio.run(setup() if args.setup else run())

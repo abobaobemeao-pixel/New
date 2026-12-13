@@ -9,6 +9,7 @@ import AVFoundation
         Window("CampusStream", id: "main") {
             MacCampusRoot().environmentObject(store).environmentObject(store.downloads)
                 .frame(minWidth: 850, minHeight: 540)
+                .modifier(CampusUSBObserver())
                 .tint(Color(red: 0.13, green: 0.46, blue: 0.94))
         }.defaultSize(width: 1280, height: 800)
     }

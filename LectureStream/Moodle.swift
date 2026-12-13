@@ -1177,6 +1177,8 @@ struct MoodleScreen: View {
     @State private var includeLarge = false
     @State private var removeCourse: OfflineMoodleCourse?
     @State private var materialError: String?
+    @State private var deletingMaterial: MoodleLink?
+    @State private var deletingFromCourse: OfflineMoodleCourse?
     @State private var expandedNotes: Set<String> = []
     init(model: MoodleBrowserModel, onCampus: @escaping () -> Void) {
         self.model = model
@@ -1479,6 +1481,25 @@ struct MoodleScreen: View {
                 }
             } catch { materialError = error.localizedDescription }
         }
+        .confirmationDialog("Remove this material?", isPresented: Binding(get: { deletingMaterial != nil }, set: { if !$0 { deletingMaterial = nil; deletingFromCourse = nil } }), titleVisibility: .visible) {
+            if let item = deletingMaterial {
+                Button(item.url.scheme == "campus-local" ? "Delete permanently" : "Remove local downloads", role: .destructive) {
+                    let course = deletingFromCourse
+                    deletingMaterial = nil; deletingFromCourse = nil
+                    do {
+                        if item.url.scheme == "campus-local" { try importedPDFs.delete(item.url) }
+                        else if let course { try offline.removeDownloads(item, in: course) }
+                        expandedFolders.remove(item.url)
+                        model.preview = nil
+                    } catch { materialError = error.localizedDescription }
+                }
+            }
+            Button("Cancel", role: .cancel) { deletingMaterial = nil; deletingFromCourse = nil }
+        } message: {
+            Text(deletingMaterial?.url.scheme == "campus-local"
+                ? "This permanently deletes the personal material, including any nested personal files and annotations, and propagates the deletion to your other updated device."
+                : "Only local Moodle downloads are removed. Moodle synchronization can restore them. Personal files and saved annotations are kept.")
+        }
         .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
                 Button("OK") { materialError = nil }
             } message: { Text(materialError ?? "") }
@@ -1661,6 +1682,19 @@ struct MoodleScreen: View {
                         }
                         }
                             .contextMenu {
+                                    if item.url.scheme == "campus-local" && (item.url.host == "pdf" || item.isPersonalFolder) {
+                                        Button(role: .destructive) {
+                                            deletingFromCourse = nil
+                                            deletingMaterial = item
+                                        } label: { Label(item.isFolder ? "Delete personal folder" : "Delete personal PDF", systemImage: "trash") }
+                                    } else if !item.isCourse, item.note == nil, let saved = currentSaved, item.url.scheme == "https",
+                                              item.isFolder || offline.entry(item.url, in: saved).flatMap({ offline.localURL($0, course: saved) }) != nil {
+                                        Button(role: .destructive) {
+                                            deletingFromCourse = saved
+                                            deletingMaterial = item
+                                        } label: { Label(item.isFolder ? "Remove folder downloads" : "Remove download", systemImage: "trash") }
+                                        .disabled(offline.busy)
+                                    }
                                 if item.isFolder {
                                     if item.isPageActivity {
                                         Button("Open activity on Moodle") { model.open(item.url) }.disabled(!offline.online)
@@ -1872,6 +1906,7 @@ private struct MoodleFileSheet: View {
     @StateObject private var markup = CampusInlineMarkup()
     @State private var markupError: String?
     @State private var discardMarkup = false
+    @State private var showCheckboxEditor = false
     @State private var deletePage = false
     private var current: MoodleFile { replacement ?? file }
     var body: some View {
@@ -1946,6 +1981,7 @@ private struct MoodleFileSheet: View {
                                 do { try markup.begin(current) }
                                 catch { markupError = error.localizedDescription }
                             } label: { Label("Markup", systemImage: "pencil.tip.crop.circle") }
+                            Button { showCheckboxEditor = true } label: { Label("Fill / tick", systemImage: "checkmark.square") }
                             Button { showNotes = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                         }
                         if !markup.editing { ShareLink(item: current.url) }
@@ -1970,6 +2006,9 @@ private struct MoodleFileSheet: View {
                 })) {
                     Button("OK") { markupError = nil; markup.insertionError = nil }
                 } message: { Text(markupError ?? markup.insertionError ?? "") }
+                .fullScreenCover(isPresented: $showCheckboxEditor) {
+                    CampusPDFCheckEditor(file: current, onSave: { replacement = $0 })
+                }
                 .sheet(isPresented: $showNotes) { CampusNotesPanel(file: current, onViewPDF: { chosen in
                         replacement = chosen
                         showNotes = false

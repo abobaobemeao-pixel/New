@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# Fail if the mobile and desktop HLS implementations drift apart.
+python3 - <<'CHECK'
+from pathlib import Path
+def download_code(path, stop):
+    code = Path(path).read_text()
+    return code[code.index("    private func assemble"):code.index(stop)]
+mac = download_code("macOS/Sources/Downloads.swift", "        let helper = Bundle.main")
+ios = download_code("LectureStream/Downloads.swift", "        try await Self.remux")
+if mac != ios:
+    raise SystemExit("Mobile and desktop HLS download code differ")
+print("HLS download code matches macOS")
+CHECK
 bash scripts/build-av.sh macosx
 base="$PWD/build/av-macosx"
 # Compile the mobile store and its actual C bridge on the Mac test runner.

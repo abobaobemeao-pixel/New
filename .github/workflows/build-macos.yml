@@ -1,7 +1,7 @@
 name: Build CampusStream macOS
 on:
   push:
-    branches: [main]
+    branches: [main, native-stream-download]
     paths:
       - 'macOS/**'
       - '.github/workflows/build-macos.yml'

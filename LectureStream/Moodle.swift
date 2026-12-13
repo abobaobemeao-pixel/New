@@ -69,10 +69,14 @@ struct MoodleLink: Identifiable, Equatable {
         searchKey = MoodleSearch.normalized(title + " " + section + " " + (url.lastPathComponent.removingPercentEncoding ?? url.lastPathComponent) + " " + (note?.searchText ?? ""))
     }
     var id: String { url.absoluteString }
-    var isCourse: Bool { url.path == "/course/view.php" && note == nil }
+    var isCourseTab: Bool {
+        note == nil && (section == "Course tabs" || (url.path == "/course/view.php" &&
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "section" }) == true))
+    }
+    var isCourse: Bool { url.path == "/course/view.php" && note == nil && !isCourseTab }
     var isPersonalFolder: Bool { url.scheme == "campus-local" && url.host == "folder" }
     var isPageActivity: Bool { note == nil && url.path == "/mod/page/view.php" }
-    var isFolder: Bool { note == nil && (isPersonalFolder || isPageActivity || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
+    var isFolder: Bool { note == nil && (isPersonalFolder || isPageActivity || isCourseTab || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
     var icon: String {
         if note != nil { return "text.alignleft" }
         if isCourse { return "books.vertical" }
@@ -624,6 +628,34 @@ struct MoodleFile: Identifiable {
                               getComputedStyle(el).visibility !== 'hidden';
           const clean = s => (s || '').replace(/\s+/g,' ').trim();
           const seen = new Set(), output = [];
+          // Some Moodle course formats expose actual section URLs in a tab bar.
+          // Keep the published order and distinguish sections of one course by number.
+          const pageURL = new URL(location.href);
+          const tabPage = path === '/course/view.php' && pageURL.searchParams.has('section');
+          const tabSelector = '.nav-tabs a[href], .tabtree a[href], [role="tablist"] a[href], .onetopic a[href], .format-onetopic .nav-link[href]';
+          const tabs = [];
+          if (path === '/course/view.php') {
+            for (const a of root.querySelectorAll(tabSelector)) {
+              let u; try { u = new URL(a.href, location.href); } catch { continue; }
+              if (u.origin !== location.origin || u.searchParams.has('sesskey') || u.searchParams.has('edit')) continue;
+              const n = u.searchParams.get('section');
+              const sameCourse = u.pathname === '/course/view.php' && u.searchParams.get('id') === pageURL.searchParams.get('id');
+              if (sameCourse && n !== null && /^\d+$/.test(n)) {
+                u.search = '?id=' + pageURL.searchParams.get('id') + '&section=' + n;
+              } else if (sameCourse && /^#section-\d+$/.test(u.hash)) {
+                u.search = '?id=' + pageURL.searchParams.get('id') + '&section=' + u.hash.slice(9);
+              } else if (u.pathname === '/course/section.php' && /^\d+$/.test(u.searchParams.get('id') || '')) {
+                u.search = '?id=' + u.searchParams.get('id');
+              } else { continue; }
+              u.hash = '';
+              const title = clean(a.innerText || a.textContent || a.getAttribute('aria-label'));
+              if (!title || title.length > 200 || tabs.some(t => t.url === u.href)) continue;
+              tabs.push({title,url:u.href,section:'Course tabs',hidden:null,visibilityAction:null});
+            }
+            if (!tabPage) {
+              for (const tab of tabs) { output.push(tab); seen.add(new URL(tab.url).pathname + new URL(tab.url).search); }
+            }
+          }
           function sectionName(a) {
             const section = a.closest('li.section, .course-section, [data-for="section"], .section.main, [id^="section-"]');
             if (!section) return 'Course materials';
@@ -651,11 +683,16 @@ struct MoodleFile: Identifiable {
             const material = /^\/mod\/[a-z_]+\/view\.php$/.test(u.pathname) ||
                 u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
             if (inCourse ? !material : !course) return;
+            if (inCourse && a.closest(tabSelector)) return;
+            if (tabPage) {
+              const selected = document.getElementById('section-' + pageURL.searchParams.get('section'));
+              if (selected && !selected.contains(a)) return;
+            }
             if (inCourse && !u.pathname.startsWith('/pluginfile.php/') && !u.searchParams.get('id')) return;
             // Course sections belong at the course root; previous/next
             // chapter links on section pages are not folder children.
             if (u.pathname === '/course/section.php') {
-              if (path !== '/course/view.php') return;
+              if (path !== '/course/view.php' || tabPage) return;
               if (a.closest('nav, [role=navigation], .section-navigation, .sectionnavigation, .activity-navigation, #course-index, #courseindex, .courseindex, .drawer, .breadcrumb, .pagination')) return;
               const caption = clean(a.innerText || a.textContent || '');
               if (/^[◀◄‹«←]|[▶►›»→]$/.test(caption)) return;
@@ -1255,6 +1292,28 @@ struct MoodleScreen: View {
     @State private var importTarget: MoodleLink?
     @State private var importCourseURL: URL?
     @State private var pickingPDFs = false
+    @State private var selectedCourseTab: URL?
+    private var courseTabs: [MoodleLink] { courseRoots.filter(\.isCourseTab) }
+    private var selectedTab: MoodleLink? { courseTabs.first { $0.url == selectedCourseTab } }
+    @ViewBuilder private var courseTabBar: some View {
+        if !courseTabs.isEmpty {
+            ScrollView(.horizontal, showsIndicators: true) {
+                HStack(spacing: 6) {
+                    Button("All") { selectedCourseTab = nil }
+                        .buttonStyle(.bordered).tint(selectedTab == nil ? .accentColor : .secondary)
+                    ForEach(courseTabs) { tab in
+                        Button {
+                            selectedCourseTab = tab.url
+                            search = ""
+                            expandedFolders.insert(tab.url)
+                            if offline.online { model.loadInlineFolder(tab) }
+                        } label: { Text(displayName(tab)).lineLimit(1) }
+                            .buttonStyle(.bordered).tint(selectedTab?.url == tab.url ? .accentColor : .secondary)
+                    }
+                }.padding(.vertical, 4)
+            }.accessibilityLabel("Moodle course tabs")
+        }
+    }
     @State private var importingDirectory = false
     private struct MaterialRename: Identifiable {
         let id = UUID()
@@ -1387,11 +1446,11 @@ struct MoodleScreen: View {
         return roots
     }
     private func ownedSectionItems(_ folder: MoodleLink) -> [MoodleLink] {
-        guard folder.url.path == "/course/section.php", folder.isFolder else { return [] }
+        guard (folder.url.path == "/course/section.php" || folder.isCourseTab), folder.isFolder else { return [] }
         let name = sectionKey(folder.title)
         guard !name.isEmpty else { return [] }
         return courseRoots.filter { item in
-            !(item.isFolder && item.url.path == "/course/section.php") && sectionKey(item.section) == name
+            !item.isCourseTab && !(item.isFolder && item.url.path == "/course/section.php") && sectionKey(item.section) == name
         }
     }
     private func renameKey(_ item: MoodleLink) -> String {
@@ -1430,6 +1489,10 @@ struct MoodleScreen: View {
     }
     private var grouped: [(name: String, items: [MoodleLink])] {
         var values = filtered
+        if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let tab = selectedTab {
+            // Keep the root row for import, rename, delete and offline controls.
+            return [(name: displayName(tab), items: [tab])]
+        }
         if model.courseTitle != nil && search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let folders = values.filter { $0.isFolder }
             // A material shown inside an expandable chapter must never be
@@ -1742,6 +1805,7 @@ struct MoodleScreen: View {
                     Label("Offline · downloaded materials remain available", systemImage: "wifi.slash").font(.caption).foregroundStyle(.secondary)
                 }
                 if let course = model.currentCourse {
+                    courseTabBar
                     Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
                     
                     Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
@@ -1979,6 +2043,7 @@ struct MoodleScreen: View {
             return
         }
         if item.isCourse {
+            selectedCourseTab = nil
             search = ""; expandedNotes = []; expandedFolders = []; showDownloaded = false
             if let saved = offline.course(for: item.url) {
                 model.showCachedCourse(item, materials: offline.page(item.url, in: saved) ?? offline.materialsForDisplay(in: saved), loadOnline: offline.online)
@@ -2287,7 +2352,7 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
         guard let url, url.scheme == "https", url.user == nil, url.password == nil,
               url.port == nil || url.port == 443,
               ["moodle.tum.de", "www.moodle.tum.de"].contains(url.host?.lowercased() ?? "") else { return false }
-        let allowedPaths = fresh ? ["/course/view.php", "/mod/folder/view.php", "/course/section.php", "/mod/resource/view.php", "/mod/page/view.php"] : ["/mod/folder/view.php", "/course/section.php", "/mod/page/view.php"]
+        let allowedPaths = fresh ? ["/course/view.php", "/mod/folder/view.php", "/course/section.php", "/mod/resource/view.php", "/mod/page/view.php"] : ["/course/view.php", "/mod/folder/view.php", "/course/section.php", "/mod/page/view.php"]
         guard allowedPaths.contains(url.path),
               let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
               items.contains(where: { $0.name == "id" && Int($0.value ?? "") != nil }),

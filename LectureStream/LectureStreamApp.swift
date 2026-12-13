@@ -3,12 +3,13 @@ import SwiftUI
 @main struct LectureStreamApp: App {
     @StateObject private var store = Store()
     var body: some Scene {
-        WindowGroup { RootView().environmentObject(store).environmentObject(store.downloads).tint(Color(red: 0.13, green: 0.46, blue: 0.94)) }
+        WindowGroup { CampusRoot().environmentObject(store).environmentObject(store.downloads).tint(Color(red: 0.13, green: 0.46, blue: 0.94)) }
     }
 }
 struct RootView: View {
     @EnvironmentObject var store: Store
     @StateObject private var playback = NativePlayback()
+    var onCampus: () -> Void
     var body: some View {
         TabView {
             NavigationStack { HomeView() }.tabItem { Label("Home", systemImage: "house.fill") }
@@ -16,6 +17,12 @@ struct RootView: View {
             NavigationStack { SearchView() }.tabItem { Label("Search", systemImage: "magnifyingglass") }
             NavigationStack { LibraryView() }.tabItem { Label("Library", systemImage: "bookmark.fill") }
             NavigationStack { ProfileView() }.tabItem { Label("You", systemImage: "person.crop.circle") }
+        }.safeAreaInset(edge: .top, spacing: 0) {
+            HStack {
+                Button(action: onCampus) { Label("Campus", systemImage: "square.grid.2x2") }
+                Spacer()
+                Text("TUM Live").font(.subheadline.bold())
+            }.padding(.horizontal).padding(.vertical, 8).background(.bar)
         }.task { await store.start() }
         .sheet(isPresented: $store.showLogin) { LoginScreen() }
         .fullScreenCover(item: $store.player, onDismiss: { playback.stop() }) { video in

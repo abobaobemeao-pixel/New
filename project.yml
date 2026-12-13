@@ -5,8 +5,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "0.3.4"
-    CURRENT_PROJECT_VERSION: "7"
+    MARKETING_VERSION: "0.4.0"
+    CURRENT_PROJECT_VERSION: "8"
 targets:
   LectureStream:
     type: application
@@ -15,7 +15,7 @@ targets:
     info:
       path: LectureStream-Info.plist
       properties:
-        CFBundleDisplayName: LectureStream
+        CFBundleDisplayName: CampusStream
         UILaunchScreen: {}
         UIBackgroundModes: [audio]
     settings:
@@ -23,7 +23,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: de.lecturestream.app
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_CFBundleDisplayName: LectureStream
+        INFOPLIST_KEY_CFBundleDisplayName: CampusStream
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     scheme:

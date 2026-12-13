@@ -1762,12 +1762,18 @@ private struct MoodleFileSheet: View {
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
                         Button(markup.editing ? "Cancel" : "Done") {
-                            if markup.editing { discardMarkup = true } else { dismiss() }
+                            if markup.editing {
+                                markup.suspendTools()
+                                discardMarkup = true
+                            } else { dismiss() }
                         }
                     }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if markup.editing {
                             Menu {
+                                Button {
+                                    markup.insertBlankPaper()
+                                } label: { Label("Blank page after current page", systemImage: "doc") }
                                 Button {
                                     markup.insertGraphPaper()
                                 } label: { Label("Checkered page after current page", systemImage: "square.grid.3x3") }
@@ -1777,7 +1783,7 @@ private struct MoodleFileSheet: View {
                                 .disabled(!UIPasteboard.general.hasImages)
                                 Button {
                                     markup.pasteImage(onPage: false)
-                                } label: { Label("Insert image page before current page", systemImage: "photo.on.rectangle") }
+                                } label: { Label("Insert image page after current page", systemImage: "photo.on.rectangle") }
                                 .disabled(!UIPasteboard.general.hasImages)
                             } label: { Label("Insert", systemImage: "plus.circle") }
                             Button("Save") {
@@ -1804,9 +1810,11 @@ private struct MoodleFileSheet: View {
                         if !markup.editing { ShareLink(item: current.url) }
                     }
                 }
-                .confirmationDialog("Discard unsaved PDF edits?", isPresented: $discardMarkup) {
+                .alert("Discard unsaved PDF edits?", isPresented: $discardMarkup) {
+                    Button("Keep editing", role: .cancel) { markup.resumeTools() }
                     Button("Discard changes", role: .destructive) { markup.end() }
-                    Button("Keep editing", role: .cancel) {}
+                } message: {
+                    Text("Unsaved handwriting, inserted pages and images will be discarded. Your last saved PDF will remain unchanged.")
                 }
                 .onDisappear { markup.end() }
                 .alert("Markup", isPresented: Binding(get: { markupError != nil || markup.insertionError != nil }, set: {
@@ -2175,12 +2183,15 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             let graph = UIAction(title: "Insert checkered page after", image: UIImage(systemName: "square.grid.3x3")) { _ in
                 editor.insertGraphPaper(after: page)
             }
-            var actions: [UIMenuElement] = [graph]
+            let blank = UIAction(title: "Insert blank page after", image: UIImage(systemName: "doc")) { _ in
+                editor.insertBlankPaper(after: page)
+            }
+            var actions: [UIMenuElement] = [blank, graph]
             if UIPasteboard.general.hasImages {
                 actions.append(UIAction(title: "Paste image here", image: UIImage(systemName: "photo")) { _ in
                     editor.pasteImage(onPage: true, at: point, page: page)
                 })
-                actions.append(UIAction(title: "Insert image page before", image: UIImage(systemName: "photo.on.rectangle")) { _ in
+                actions.append(UIAction(title: "Insert image page after", image: UIImage(systemName: "photo.on.rectangle")) { _ in
                     editor.pasteImage(onPage: false, page: page)
                 })
             }
@@ -2213,6 +2224,7 @@ private final class CampusPencilStamp: PDFAnnotation {
     private var drawings: [PDFPage: PKDrawing] = [:]
     private var canvases: [PDFPage: PKCanvasView] = [:]
     private let picker = PKToolPicker()
+    private var toolsSuspended = false
     private weak var responder: PKCanvasView?
     private static let drawingKey = PDFAnnotationKey(rawValue: "CampusStreamPencilDrawingV1")
     private var baseline: [PDFPage: Data] = [:]
@@ -2224,6 +2236,10 @@ private final class CampusPencilStamp: PDFAnnotation {
             work.cleanUp(); throw NSError(domain: "CampusStream.Markup", code: 1, userInfo: [NSLocalizedDescriptionKey: "This PDF could not be opened for drawing."])
         }
         session = work
+        toolsSuspended = false
+        // Explicit black ink, independent of the app's light/dark appearance.
+        // Set once per editing session, not when switching PDF pages.
+        picker.selectedTool = PKInkingTool(.pen, color: .black, width: 2)
         structureChanged = false
         insertionError = nil
         for index in 0..<pdf.pageCount {
@@ -2266,15 +2282,22 @@ private final class CampusPencilStamp: PDFAnnotation {
             view.go(to: inserted)
         }
     }
+    func insertBlankPaper(after supplied: PDFPage? = nil) {
+        insertPaper(after: supplied, checkered: false)
+    }
     func insertGraphPaper(after supplied: PDFPage? = nil) {
+        insertPaper(after: supplied, checkered: true)
+    }
+    private func insertPaper(after supplied: PDFPage?, checkered: Bool) {
         guard let page = insertionPage(supplied) else { return }
-        // A4 portrait, subtle 5 mm square grid, drawn as vector PDF content.
+        // A4 portrait, optionally with a subtle 5 mm square vector grid.
         let paper = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
         let data = UIGraphicsPDFRenderer(bounds: paper).pdfData { renderer in
             renderer.beginPage()
             let cg = renderer.cgContext
             cg.setFillColor(UIColor.white.cgColor)
             cg.fill(paper)
+            guard checkered else { return }
             cg.setStrokeColor(UIColor(white: 0.88, alpha: 1).cgColor)
             cg.setLineWidth(0.35)
             let spacing: CGFloat = 72 * 5 / 25.4
@@ -2323,7 +2346,7 @@ private final class CampusPencilStamp: PDFAnnotation {
                 renderer.cgContext.fill(paper)
                 image.draw(in: rect)
             }
-            insertPage(data: data, relativeTo: page, after: false)
+            insertPage(data: data, relativeTo: page, after: true)
             return
         }
         let crop = page.bounds(for: .cropBox)
@@ -2400,8 +2423,24 @@ private final class CampusPencilStamp: PDFAnnotation {
             drawings[page] = canvasView.drawing
         }
     }
+    func suspendTools() {
+        toolsSuspended = true
+        if let responder {
+            picker.setVisible(false, forFirstResponder: responder)
+            responder.resignFirstResponder()
+        }
+        responder = nil
+    }
+    func resumeTools() {
+        toolsSuspended = false
+        // Wait for the alert dismissal to complete before reclaiming focus.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            guard let self, let page = self.activeView?.currentPage else { return }
+            self.focus(page: page)
+        }
+    }
     func focus(page: PDFPage) {
-        guard editing, page.document === document,
+        guard editing, !toolsSuspended, page.document === document,
               let canvas = canvases[page], canvas.window != nil, responder !== canvas else { return }
         if let responder { picker.setVisible(false, forFirstResponder: responder) }
         responder = canvas
@@ -2445,11 +2484,7 @@ private final class CampusPencilStamp: PDFAnnotation {
         return try session.save(target)
     }
     func end() {
-        if let responder {
-            picker.setVisible(false, forFirstResponder: responder)
-            responder.resignFirstResponder()
-        }
-        responder = nil
+        suspendTools()
         for canvas in canvases.values { picker.removeObserver(canvas); canvas.delegate = nil }
         canvases.removeAll(); drawings.removeAll(); baseline.removeAll()
         document = nil

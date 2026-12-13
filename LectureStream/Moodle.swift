@@ -631,7 +631,8 @@ struct MoodleFile: Identifiable {
           // Some Moodle course formats expose actual section URLs in a tab bar.
           // Keep the published order and distinguish sections of one course by number.
           const pageURL = new URL(location.href);
-          const tabPage = path === '/course/view.php' && pageURL.searchParams.has('section');
+          const tabPage = false; // worker substitutes true only when reading a selected tab
+          const selectedSection = tabPage ? document.getElementById('section-' + pageURL.searchParams.get('section')) : null;
           const tabSelector = '.nav-tabs a[href], .tabtree a[href], [role="tablist"] a[href], .onetopic a[href], .format-onetopic .nav-link[href]';
           const tabs = [];
           if (path === '/course/view.php') {
@@ -641,9 +642,11 @@ struct MoodleFile: Identifiable {
               const n = u.searchParams.get('section');
               const sameCourse = u.pathname === '/course/view.php' && u.searchParams.get('id') === pageURL.searchParams.get('id');
               if (sameCourse && n !== null && /^\d+$/.test(n)) {
-                u.search = '?id=' + pageURL.searchParams.get('id') + '&section=' + n;
+                u.search = '?id=' + pageURL.searchParams.get('id') + '&section=' + Number(n);
               } else if (sameCourse && /^#section-\d+$/.test(u.hash)) {
-                u.search = '?id=' + pageURL.searchParams.get('id') + '&section=' + u.hash.slice(9);
+                u.search = '?id=' + pageURL.searchParams.get('id') + '&section=' + Number(u.hash.slice(9));
+              } else if (sameCourse && !u.hash && n === null && Array.from(u.searchParams.keys()).every(k => k === 'id')) {
+                u.search = '?id=' + pageURL.searchParams.get('id') + '&section=0';
               } else if (u.pathname === '/course/section.php' && /^\d+$/.test(u.searchParams.get('id') || '')) {
                 u.search = '?id=' + u.searchParams.get('id');
               } else { continue; }
@@ -684,10 +687,7 @@ struct MoodleFile: Identifiable {
                 u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
             if (inCourse ? !material : !course) return;
             if (inCourse && a.closest(tabSelector)) return;
-            if (tabPage) {
-              const selected = document.getElementById('section-' + pageURL.searchParams.get('section'));
-              if (selected && !selected.contains(a)) return;
-            }
+            if (selectedSection && !selectedSection.contains(a)) return;
             if (inCourse && !u.pathname.startsWith('/pluginfile.php/') && !u.searchParams.get('id')) return;
             // Course sections belong at the course root; previous/next
             // chapter links on section pages are not folder children.
@@ -931,11 +931,16 @@ struct MoodleFile: Identifiable {
         if filters != index.filters { filters = index.filters }
         let path = page.path
         if path == "/course/view.php" {
-            selectedCourseURL = page
+            var root = URLComponents(url: page, resolvingAgainstBaseURL: false)
+            let courseQuery = root?.queryItems?.filter { $0.name == "id" }
+            root?.queryItems = courseQuery
+            root?.fragment = nil
+            let courseURL = root?.url ?? page
+            selectedCourseURL = courseURL
             if !index.title.isEmpty { courseTitle = index.title }
             courseRootLinks = parsed
-            rootCache[page] = parsed
-            if let cached = courseIndexes[page], indexedMaterials != cached { indexedMaterials = cached }
+            rootCache[courseURL] = parsed
+            if let cached = courseIndexes[courseURL], indexedMaterials != cached { indexedMaterials = cached }
             // Warm the folder index once a course has loaded, before the user types.
             if !parsed.isEmpty { searchCourse() }
         } else if path.hasPrefix("/my") || (path == "/" && parsed.contains(where: \.isCourse)) {
@@ -1293,7 +1298,12 @@ struct MoodleScreen: View {
     @State private var importCourseURL: URL?
     @State private var pickingPDFs = false
     @State private var selectedCourseTab: URL?
-    private var courseTabs: [MoodleLink] { courseRoots.filter(\.isCourseTab) }
+    private var courseTabs: [MoodleLink] {
+        guard model.courseTitle != nil else { return [] }
+        let roots = courseRoots
+        if roots.contains(where: \.isCourseTab) { return roots.filter(\.isCourseTab) }
+        return currentSaved.flatMap { offline.page($0.url, in: $0) }?.filter(\.isCourseTab) ?? []
+    }
     private var selectedTab: MoodleLink? { courseTabs.first { $0.url == selectedCourseTab } }
     @ViewBuilder private var courseTabBar: some View {
         if !courseTabs.isEmpty {
@@ -2375,18 +2385,22 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
             let valid = try? await web.evaluateJavaScript("!document.querySelector('form#login, input[type=password], .errorbox, [data-rel=fatalerror]') && !!document.querySelector('#region-main, main')") as? Bool
             guard valid == true else { return nil }
         }
+        let readingTab = url.path == "/course/view.php" &&
+            URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "section" }) == true
+        let script = readingTab ? MoodleBrowserModel.indexScript.replacingOccurrences(of: "const tabPage = false;", with: "const tabPage = true;") : MoodleBrowserModel.indexScript
         // Moodle folder trees can be created shortly after navigation completes.
         for delay: UInt64 in [0, 350_000_000] {
             if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
             guard !Task.isCancelled else { return nil }
-            if let raw = try? await web.evaluateJavaScript(MoodleBrowserModel.indexScript) as? String,
+            if let raw = try? await web.evaluateJavaScript(script) as? String,
                let data = raw.data(using: .utf8),
                let index = try? JSONDecoder().decode(MoodlePageIndex.self, from: data) {
                 let children = index.links.compactMap { link -> MoodleLink? in
                     guard let u = URL(string: link.url), u.scheme == "https",
                           ["moodle.tum.de", "www.moodle.tum.de"].contains(u.host?.lowercased() ?? ""),
                           u.user == nil, u.password == nil, u.port == nil || u.port == 443 else { return nil }
-                    if u.path == "/course/section.php", u.fragment?.hasPrefix("campus-note-") != true, url.path != "/course/view.php" { return nil }
+                    if link.section == "Course tabs" && readingTab { return nil }
+                    if u.path == "/course/section.php", u.fragment?.hasPrefix("campus-note-") != true, url.path != "/course/view.php" || readingTab { return nil }
                     return MoodleLink(title: link.title, url: u, section: link.section, note: link.note)
                 }
                 if !children.isEmpty { return children }

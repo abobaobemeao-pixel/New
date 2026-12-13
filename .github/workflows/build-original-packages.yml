@@ -1,0 +1,128 @@
+name: Build exact uploaded CampusStream packages
+on:
+  push:
+    branches: [campusstream-apple]
+    paths:
+      - 'New-campusstream-offline-067 2.zip'
+      - 'CampusStream-Xcode 6(1).zip'
+      - '.github/workflows/build-original-packages.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    outputs:
+      ready: ${{ steps.check.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: bash
+        run: |
+          if [[ ! -f 'New-campusstream-offline-067 2.zip' || ! -f 'CampusStream-Xcode 6(1).zip' ]]; then
+            echo "Both original archives must be uploaded; no compilation will start."
+            echo 'ready=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo '4d38fff8df8d7f2c50b97cb23edb34ef460aa649e219abb9fca3c41a00ead2e8  New-campusstream-offline-067 2.zip' | sha256sum -c
+          echo 'a0de73ba024bc1e73908835686e9929e05e77ab01a78eba4ac1cf531e1b85292  CampusStream-Xcode 6(1).zip' | sha256sum -c
+          echo 'ready=true' >> "$GITHUB_OUTPUT"
+  build:
+    needs: verify
+    if: needs.verify.outputs.ready == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macOS
+            arch: arm64
+            runner: macos-15
+          - platform: macOS
+            arch: x86_64
+            runner: macos-15-intel
+          - platform: iOS-iPadOS
+            arch: arm64
+            runner: macos-15-intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      BUILD_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract original source archives
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/original"
+          unzip -q 'New-campusstream-offline-067 2.zip' -d "$RUNNER_TEMP/original"
+          unzip -q 'CampusStream-Xcode 6(1).zip' -d "$RUNNER_TEMP/original"
+          root="$RUNNER_TEMP/original/New-campusstream-offline-067"
+          mac="$RUNNER_TEMP/original/CampusStream-Xcode 2"
+          echo "SOURCE_ROOT=$root" >> "$GITHUB_ENV"
+          echo "FFMPEG_ARCHIVE=$mac/source.tar.gz" >> "$GITHUB_ENV"
+          if [[ "$PLATFORM" == macOS ]]; then
+            # The standalone Mac ZIP is authoritative for all overlapping files.
+            rm -rf "$root/macOS/Sources" "$root/macOS/LectureStreamMac.xcodeproj" "$root/macOS/Tests" "$root/macOS/USBHelper"
+            cp -R "$mac/Sources" "$mac/LectureStreamMac.xcodeproj" "$mac/Tests" "$mac/USBHelper" "$root/macOS/"
+            cp "$mac/build-remux.sh" "$root/macOS/"
+          fi
+      - name: Configure only build scripts and deployment target
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          root = pathlib.Path(os.environ['SOURCE_ROOT'])
+          archive = os.environ['FFMPEG_ARCHIVE']
+          if os.environ['PLATFORM'] == 'macOS':
+              arch = os.environ['BUILD_ARCH']
+              for name in ['build-mac.sh', 'build-remux.sh', 'LectureStreamMac.xcodeproj/project.pbxproj']:
+                  p = root / 'macOS' / name
+                  s = p.read_text().replace(r'14\.5', r'14\.0').replace('14.5', '14.0')
+                  if name == 'build-mac.sh':
+                      s = s.replace('arm64', arch)
+                  if name == 'build-remux.sh':
+                      s = s.replace('arch=arm64', 'arch=' + arch)
+                      s = re.sub(r'^curl .* -o source\.tar\.gz$', 'cp "$FFMPEG_ARCHIVE" source.tar.gz', s, flags=re.M)
+                  p.write_text(s)
+          else:
+              p = root / 'scripts/build-av.sh'
+              s = p.read_text()
+              s = re.sub(r'^curl .* -o source\.tar\.gz$', 'cp "$FFMPEG_ARCHIVE" source.tar.gz', s, flags=re.M)
+              p.write_text(s)
+          PY
+      - name: Compile macOS Sonoma application
+        if: matrix.platform == 'macOS'
+        shell: bash
+        run: |
+          cd "$SOURCE_ROOT"
+          xcodebuild -version
+          python3 -m unittest discover -s macOS/USBHelper -p 'test_*.py'
+          bash macOS/build-mac.sh
+      - name: Compile iPhone and iPad application
+        if: matrix.platform == 'iOS-iPadOS'
+        shell: bash
+        run: |
+          cd "$SOURCE_ROOT"
+          xcodebuild -version
+          brew list xcodegen >/dev/null 2>&1 || brew install xcodegen
+          bash scripts/build-ipa.sh
+          mkdir -p build/Source
+          cp "$GITHUB_WORKSPACE/New-campusstream-offline-067 2.zip" build/Source/
+          cp build/av-iphoneos/source.tar.gz build/av-iphoneos/COPYING.LGPLv2.1 build/Source/
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'macOS'
+        with:
+          name: CampusStream-macOS-14-${{ matrix.arch }}
+          path: |
+            ${{ env.SOURCE_ROOT }}/macOS/build/CampusStream-macOS.dmg
+            ${{ env.SOURCE_ROOT }}/macOS/build/CampusStream-macOS.zip
+            ${{ env.SOURCE_ROOT }}/macOS/build/FFmpeg-source/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.platform == 'iOS-iPadOS'
+        with:
+          name: CampusStream-iOS-iPadOS-unsigned
+          path: |
+            ${{ env.SOURCE_ROOT }}/build/LectureStream.ipa
+            ${{ env.SOURCE_ROOT }}/build/Source/
+          if-no-files-found: error

@@ -233,7 +233,7 @@ private enum CampusNotesError: LocalizedError {
     }
     func alternatePDF(_ file: MoodleFile) -> MoodleFile? {
         guard file.url.pathExtension.lowercased() == "pdf",
-              let id = existingID(for: file, allowHash: false) else { return nil }
+              let id = existingID(for: file, allowHash: true) else { return nil }
         return pdf(id: id, annotated: !file.isAnnotation, source: file.source)
     }
     private static var device: String {

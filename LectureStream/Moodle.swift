@@ -2775,3 +2775,204 @@ private struct MoodleNativeTable: View {
         }
     }
 }
+
+
+// The form editor works on a private copy of the latest study PDF.
+// Native widgets retain their PDF field values; printed boxes use portable vector ink.
+@MainActor private struct CampusPDFCheckEditor: View {
+    let file: MoodleFile
+    let onSave: (MoodleFile) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var session: CampusMarkupSession?
+    @State private var document: PDFDocument?
+    @State private var markMode = false
+    @State private var markSize = 12.0
+    @State private var error: String?
+    @State private var confirmDiscard = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Button("Cancel") { confirmDiscard = true }
+                Spacer()
+                Text("Fill / tick PDF").font(.headline)
+                Spacer()
+                Button("Save") { save() }.fontWeight(.semibold).disabled(document == nil)
+            }.padding(12)
+            Divider()
+            HStack(spacing: 12) {
+                Picker("Mode", selection: $markMode) {
+                    Text("PDF form").tag(false)
+                    Text("Checkmarks").tag(true)
+                }.pickerStyle(.segmented).frame(maxWidth: 350)
+                if markMode {
+                    Text("Size").font(.caption)
+                    Slider(value: $markSize, in: 8...30, step: 1).frame(maxWidth: 130)
+                }
+            }.padding(10)
+            Text(markMode ? "Tap or click a printed box to add a blue checkmark. Select it again to remove it." :
+                "Select the PDF's interactive fields and checkboxes, then Save.")
+                .font(.caption).foregroundStyle(.secondary).padding(.horizontal, 12).padding(.bottom, 8)
+            Divider()
+            if let document {
+                CampusPDFCheckSurface(document: document, markMode: markMode, markSize: CGFloat(markSize))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task {
+            guard session == nil else { return }
+            do {
+                let working = try CampusMarkupSession.begin(file)
+                guard let loaded = PDFDocument(url: working.url), !loaded.isLocked, loaded.pageCount > 0 else {
+                    working.cleanUp()
+                    throw NSError(domain: "CampusStream.PDFForm", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not open the working PDF."])
+                }
+                session = working
+                document = loaded
+            } catch { self.error = error.localizedDescription }
+        }
+        .interactiveDismissDisabled()
+        .onDisappear { session?.cleanUp() }
+        .alert("Discard PDF edits?", isPresented: $confirmDiscard) {
+            Button("Discard", role: .destructive) { dismiss() }
+            Button("Keep editing", role: .cancel) {}
+        } message: { Text("Your last saved PDF will remain unchanged.") }
+        .alert("PDF editing", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
+            Button("OK") { error = nil }
+        } message: { Text(error ?? "") }
+    }
+
+    private func save() {
+        guard let session, let document else { return }
+        do {
+            // End editing of any focused native form field before serialization.
+            #if os(macOS)
+            NSApp.keyWindow?.makeFirstResponder(nil)
+            #else
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+            #endif
+            let edited = session.url.deletingLastPathComponent().appendingPathComponent("Filled.pdf")
+            guard document.write(to: edited) else {
+                throw NSError(domain: "CampusStream.PDFForm", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not write the edited PDF."])
+            }
+            // Uses the same conflict detection and USB staging as Apple Pencil markup.
+            let saved = try session.save(edited)
+            onSave(saved)
+            dismiss()
+        } catch { self.error = error.localizedDescription }
+    }
+}
+
+@MainActor private enum CampusPDFCheckInk {
+    static let marker = "CampusStream vector checkmark v1"
+    static func toggle(in view: PDFView, at point: CGPoint, size: CGFloat) {
+        guard let page = view.page(for: point, nearest: false) else { return }
+        let p = view.convert(point, to: page)
+        if let old = page.annotations.reversed().first(where: {
+            $0.contents == marker && $0.bounds.insetBy(dx: -3, dy: -3).contains(p)
+        }) {
+            page.removeAnnotation(old)
+            view.annotationsChanged(on: page)
+            return
+        }
+        // Do not cover a native widget with ink; use PDF form mode for those.
+        guard !page.annotations.contains(where: { $0.type == "Widget" && $0.bounds.contains(p) }) else { return }
+        let r = CGRect(x: p.x - size / 2, y: p.y - size / 2, width: size, height: size)
+        guard page.bounds(for: .cropBox).contains(r) else { return }
+        let mark = PDFAnnotation(bounds: r, forType: .ink, withProperties: nil)
+        mark.contents = marker
+        mark.shouldPrint = true
+        let border = PDFBorder()
+        border.lineWidth = max(1.2, size * 0.13)
+        mark.border = border
+        #if os(macOS)
+        mark.color = NSColor(red: 0.03, green: 0.30, blue: 0.80, alpha: 1)
+        let path = NSBezierPath()
+        #else
+        mark.color = UIColor(red: 0.03, green: 0.30, blue: 0.80, alpha: 1)
+        let path = UIBezierPath()
+        #endif
+        path.move(to: CGPoint(x: size * 0.16, y: size * 0.47))
+        #if os(macOS)
+        path.line(to: CGPoint(x: size * 0.40, y: size * 0.23))
+        path.line(to: CGPoint(x: size * 0.84, y: size * 0.77))
+        #else
+        path.addLine(to: CGPoint(x: size * 0.40, y: size * 0.23))
+        path.addLine(to: CGPoint(x: size * 0.84, y: size * 0.77))
+        #endif
+        mark.add(path)
+        page.addAnnotation(mark)
+        view.annotationsChanged(on: page)
+    }
+}
+
+#if os(macOS)
+private struct CampusPDFCheckSurface: NSViewRepresentable {
+    let document: PDFDocument
+    let markMode: Bool
+    let markSize: CGFloat
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.document = document
+        view.displayMode = .singlePageContinuous
+        view.autoScales = true
+        let gesture = NSClickGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.clicked(_:)))
+        gesture.isEnabled = markMode
+        view.addGestureRecognizer(gesture)
+        context.coordinator.view = view
+        context.coordinator.gesture = gesture
+        context.coordinator.size = markSize
+        return view
+    }
+    func updateNSView(_ view: PDFView, context: Context) {
+        context.coordinator.gesture?.isEnabled = markMode
+        context.coordinator.size = markSize
+    }
+    @MainActor final class Coordinator: NSObject {
+        weak var view: PDFView?
+        weak var gesture: NSClickGestureRecognizer?
+        var size: CGFloat = 12
+        @objc func clicked(_ gesture: NSClickGestureRecognizer) {
+            guard gesture.state == .ended, let view else { return }
+            CampusPDFCheckInk.toggle(in: view, at: gesture.location(in: view), size: size)
+        }
+    }
+}
+#else
+private struct CampusPDFCheckSurface: UIViewRepresentable {
+    let document: PDFDocument
+    let markMode: Bool
+    let markSize: CGFloat
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.document = document
+        view.displayMode = .singlePageContinuous
+        view.autoScales = true
+        let gesture = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
+        gesture.isEnabled = markMode
+        gesture.cancelsTouchesInView = true
+        view.addGestureRecognizer(gesture)
+        context.coordinator.view = view
+        context.coordinator.gesture = gesture
+        context.coordinator.size = markSize
+        return view
+    }
+    func updateUIView(_ view: PDFView, context: Context) {
+        context.coordinator.gesture?.isEnabled = markMode
+        context.coordinator.size = markSize
+    }
+    @MainActor final class Coordinator: NSObject {
+        weak var view: PDFView?
+        weak var gesture: UITapGestureRecognizer?
+        var size: CGFloat = 12
+        @objc func tapped(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, let view else { return }
+            CampusPDFCheckInk.toggle(in: view, at: gesture.location(in: view), size: size)
+        }
+    }
+}
+#endif

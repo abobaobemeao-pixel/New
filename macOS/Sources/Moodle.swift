@@ -1207,6 +1207,9 @@ struct MacMoodleWorkspace: View {
     @State private var checkboxSavedURL: URL?
     private var checkboxEditing: Bool { checkboxSession != nil }
     @State private var hideMaterialSidebar = false
+    private let compactSidebarWidth: CGFloat = 300
+    @State private var materialSidebarWidth: CGFloat = 300
+    @State private var sidebarDragStart: CGFloat?
     @State private var expandedNotes: Set<String> = []
     @FocusState private var searchFocused: Bool
 
@@ -1442,18 +1445,40 @@ struct MacMoodleWorkspace: View {
                     .allowsHitTesting(!model.nativeMode && !offlineMode && !showExternal)
                     .accessibilityHidden(model.nativeMode || offlineMode || showExternal)
                 if model.nativeMode || offlineMode || showExternal {
-                    if hideMaterialSidebar && model.preview != nil {
-                        reader.frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                    HSplitView {
-                        Group {
-                            if showExternal {
-                                ExternalCoursesView(onOpen: { model.preview = $0 }, onClose: { showExternal = false; model.preview = nil })
-                            } else if offlineMode { offlineBrowser }
-                            else { browser }
-                        }.frame(minWidth: 310, idealWidth: 430).disabled(checkboxEditing)
-                        reader.frame(minWidth: 420)
-                    }.background(Color(nsColor: .windowBackgroundColor))
+                    GeometryReader { geometry in
+                        let showSidebar = !hideMaterialSidebar || model.preview == nil
+                        let maxSidebarWidth = max(220, min(520, geometry.size.width - 420))
+                        HStack(spacing: 0) {
+                            if showSidebar {
+                                Group {
+                                    if showExternal {
+                                        ExternalCoursesView(onOpen: { model.preview = $0 }, onClose: { showExternal = false; model.preview = nil })
+                                    } else if offlineMode { offlineBrowser }
+                                    else { browser }
+                                }
+                                .frame(width: min(materialSidebarWidth, maxSidebarWidth))
+                                .disabled(checkboxEditing)
+                                Rectangle()
+                                    .fill(Color.secondary.opacity(0.25))
+                                    .frame(width: 1)
+                                    .frame(width: 6)
+                                    .contentShape(Rectangle())
+                                    .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                                        .onChanged { value in
+                                            if sidebarDragStart == nil {
+                                                sidebarDragStart = min(materialSidebarWidth, maxSidebarWidth)
+                                            }
+                                            let start = sidebarDragStart ?? compactSidebarWidth
+                                            materialSidebarWidth = min(maxSidebarWidth, max(220, start + value.translation.width))
+                                        }
+                                        .onEnded { _ in sidebarDragStart = nil })
+                                    .help("Drag to resize course sidebar")
+                                    .disabled(checkboxEditing)
+                            }
+                            // The reader remains in one structural position across sidebar toggles.
+                            reader.frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                        .background(Color(nsColor: .windowBackgroundColor))
                     }
                 }
             }
@@ -1999,7 +2024,13 @@ struct MacMoodleWorkspace: View {
         VStack(spacing: 0) {
             if let file = model.preview {
                 HStack {
-                    Button { hideMaterialSidebar.toggle() } label: {
+                    Button {
+                        if hideMaterialSidebar {
+                            materialSidebarWidth = compactSidebarWidth
+                            sidebarDragStart = nil
+                        }
+                        hideMaterialSidebar.toggle()
+                    } label: {
                         Image(systemName: "sidebar.left")
                     }.help(hideMaterialSidebar ? "Show course sidebar" : "Hide course sidebar").disabled(checkboxEditing)
                     Image(systemName: "doc.richtext").foregroundStyle(.secondary)

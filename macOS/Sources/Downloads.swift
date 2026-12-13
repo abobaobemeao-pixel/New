@@ -11,7 +11,6 @@ struct DownloadOption: Decodable, Identifiable {
 }
 
 private struct DownloadDetails: Decodable {
-    struct Permissions: Decodable { let downloadsEnabled: Bool? }
     struct Stream: Decodable {
         let id: Int?
         let liveNow: Bool?
@@ -21,7 +20,6 @@ private struct DownloadDetails: Decodable {
         let playlistUrlCam: String?
         let playlistUrlPres: String?
     }
-    let course: Permissions
     let stream: Stream
 }
 
@@ -34,18 +32,16 @@ struct OfflineLecture: Codable, Identifiable {
 }
 
 enum OfflineError: LocalizedError {
-    case unavailable, invalidMedia, badResponse, busy, unsupportedStream, assemblyFailed, presentationUnavailable, downloadsDisabled, permissionUnknown, liveLecture, streamMismatch
+    case unavailable, invalidMedia, badResponse, busy, unsupportedStream, assemblyFailed, presentationUnavailable, liveLecture, streamMismatch
     var errorDescription: String? {
         switch self {
-        case .downloadsDisabled: return "TUM Live has disabled downloads for this course."
-        case .permissionUnknown: return "TUM Live did not confirm download permission."
         case .liveLecture: return "The lecture is still live. Only completed recordings can be downloaded."
         case .streamMismatch: return "TUM Live returned a different lecture ID."
-        case .presentationUnavailable: return "No presentation-only download or stream is available."
-        case .unavailable: return "Downloads are not available for this lecture or your current TUM session."
+        case .presentationUnavailable: return "No presentation stream is available for this lecture."
+        case .unavailable: return "Download is not available for this lecture."
         case .invalidMedia: return "The server did not return a playable video file."
         case .badResponse: return "The download was refused or interrupted."
-        case .unsupportedStream: return "This stream is live, encrypted, or uses an unsupported playlist format."
+        case .unsupportedStream: return "This stream uses an unsupported playlist format."
         case .assemblyFailed: return "The downloaded segments could not be assembled into an MP4."
         case .busy: return "Finish or cancel the current download first."
         }
@@ -76,7 +72,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     @Published private(set) var activeVideo: Video?
     @Published private(set) var progress: Double?
     @Published private(set) var message: String?
-    @Published var errorMessage: String? // Новое поле для отображения ошибки в UI
+    @Published var errorMessage: String?
     
     private var transfer: Task<Void, Never>?
     private var token = UUID()
@@ -121,11 +117,13 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         if let id = result.stream.id, id != video.id { throw OfflineError.streamMismatch }
         if result.stream.liveNow == true || video.lecture.liveNow == true { throw OfflineError.liveLecture }
         
-        // === ИЗМЕНЕНИЕ 1: Хардкод проверки флага на true ===
-        let enabled = true
-        // guard let enabled = result.course.downloadsEnabled else { throw OfflineError.permissionUnknown }
-        // guard enabled else { throw OfflineError.downloadsDisabled }
+        // Stream-based download path: Directly check for available playlist URLs
+        if let value = result.stream.playlistUrlPres,
+           let url = safeURL(value.replacingOccurrences(of: "quality", with: "")) {
+            return [DownloadOption(friendlyName: "Save presentation for offline", downloadUrl: url.absoluteString, streamAssembly: true)]
+        }
         
+        // Fallback to direct MP4 if provided in the downloads array
         let direct = (result.stream.downloads ?? []).filter {
             let name = $0.friendlyName.lowercased()
             return (name.contains("presentation") || name.contains("präsentation") || name.contains("slides")) &&
@@ -134,15 +132,9 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         }
         
         if let file = direct.first(where: { safeURL($0.downloadUrl)?.pathExtension.lowercased() == "mp4" }) {
-            return [DownloadOption(friendlyName: "Download presentation (MP4)", downloadUrl: file.downloadUrl, streamAssembly: nil)]
+            return [DownloadOption(friendlyName: "Save presentation for offline", downloadUrl: file.downloadUrl, streamAssembly: nil)]
         }
-        if let value = result.stream.playlistUrlPres,
-           let url = safeURL(value.replacingOccurrences(of: "quality", with: "")) {
-            return [DownloadOption(friendlyName: "Download presentation (Stream)", downloadUrl: url.absoluteString, streamAssembly: true)]
-        }
-        if let file = direct.first {
-            return [DownloadOption(friendlyName: "Download presentation (MP4)", downloadUrl: file.downloadUrl, streamAssembly: nil)]
-        }
+        
         throw OfflineError.presentationUnavailable
     }
     
@@ -190,7 +182,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         }
         do {
             let fresh = try await options(for: video, api: api)
-            guard let option = fresh.first(where: { $0.streamAssembly == choice.streamAssembly && $0.downloadUrl == choice.downloadUrl }) ?? fresh.first(where: { $0.streamAssembly == choice.streamAssembly && $0.friendlyName == choice.friendlyName }),
+            guard let option = fresh.first(where: { $0.streamAssembly == choice.streamAssembly && $0.downloadUrl == choice.downloadUrl }) ?? fresh.first,
                   let url = safeURL(option.downloadUrl) else { throw OfflineError.unavailable }
             
             try Task.checkCancellation()
@@ -278,7 +270,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
                 let diagnostic = error as NSError
                 let errorMsg = (error as? OfflineError)?.localizedDescription ?? "Download failed (\(diagnostic.domain), code \(diagnostic.code)). Check internet, storage and sign-in."
                 message = errorMsg
-                errorMessage = errorMsg // === ИЗМЕНЕНИЕ 2: Сохраняем ошибку для отображения в UI ===
+                errorMessage = errorMsg
             }
         }
     }
@@ -372,7 +364,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
                         try Task.checkCancellation()
                         try FileManager.default.moveItem(at: temp, to: work.appendingPathComponent(name))
                         
-                        // === ИЗМЕНЕНИЕ 3: Задержка 50мс между скачиванием сегментов ===
+                        // Rate limiting to ensure stable segment retrieval
                         try await Task.sleep(nanoseconds: 50_000_000)
                         
                         break
@@ -517,9 +509,8 @@ struct DownloadOptionsView: View {
                     Text("Keep the app open while downloading. Video files can use substantial storage and mobile data.").font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            .navigationTitle("Download lecture")
+            .navigationTitle("Save for offline")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
-            // Показываем алерт, если ошибка произошла после закрытия этого окна
             .alert("Download Error", isPresented: Binding(
                 get: { downloads.errorMessage != nil },
                 set: { if !$0 { downloads.errorMessage = nil } }
@@ -537,7 +528,7 @@ struct DownloadOptionsView: View {
         defer { loading = false }
         do { options = try await downloads.options(for: video, api: store.api) }
         catch is CancellationError { return }
-        catch { self.error = "No authorized download is available, or TUM Live could not be reached. Check your sign-in and try again." }
+        catch { self.error = "Stream is not available for offline saving. Check your sign-in and try again." }
     }
 }
 
@@ -569,7 +560,6 @@ struct DownloadsView: View {
                 Section("Downloading") { DownloadProgressRow() }
             }
             
-            // === ИЗМЕНЕНИЕ 4: Яркий красный баннер ошибки, который не исчезает сам ===
             if let errorMessage = downloads.errorMessage {
                 Section {
                     HStack {
@@ -590,7 +580,7 @@ struct DownloadsView: View {
             
             Section("Saved videos") {
                 if downloads.items.isEmpty {
-                    EmptyPanel(icon: "arrow.down.circle", title: "No offline videos", detail: "Download eligible lectures from the native video player and watch them without internet.")
+                    EmptyPanel(icon: "arrow.down.circle", title: "No offline videos", detail: "Save eligible lectures from the video player to watch them without internet.")
                 }
                 ForEach(downloads.items) { item in
                     Button { store.open(item.video) } label: {
@@ -627,7 +617,6 @@ struct DownloadsView: View {
     }
 }
 
-// Заглушка для EmptyPanel, если её нет в других файлах репозитория
 struct EmptyPanel: View {
     let icon: String
     let title: String

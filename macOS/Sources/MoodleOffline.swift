@@ -27,6 +27,9 @@ struct OfflineMoodleCourse: Codable, Identifiable {
     var version = 0
     var lastChecked: Date?
     var entries: [OfflineMoodleEntry] = []
+    // Page snapshots preserve the same weekly sections and folder hierarchy offline.
+    // Optional for migration from earlier manifests.
+    var pages: [String: [OfflineMoodleEntry]]?
 }
 private enum OfflineSyncError: Error, Equatable { case invalid, unavailable, large, webPage }
 private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
@@ -109,6 +112,16 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         return url.path + "?" + (url.query ?? "")
     }
     private func markKey(_ url: URL, course: URL) -> String { id(for: course) + "|" + materialKey(url) }
+    func page(_ url: URL, in course: OfflineMoodleCourse) -> [MoodleLink]? {
+        course.pages?[materialKey(url)]?.map { $0.link }
+    }
+    private func snapshot(_ links: [MoodleLink]) -> [OfflineMoodleEntry] {
+        links.map { link in
+            var item = OfflineMoodleEntry(url: link.url, title: link.title, section: link.section)
+            item.note = link.note
+            return item
+        }
+    }
     func entry(_ url: URL, in course: OfflineMoodleCourse) -> OfflineMoodleEntry? {
         let key = materialKey(url)
         return course.entries.first { materialKey($0.url) == key }
@@ -200,6 +213,8 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         do {
             guard let roots = await readPage(course.url) else { throw OfflineSyncError.unavailable }
             try valid(t)
+            var pages = saved.pages ?? [:]
+            pages[materialKey(course.url)] = snapshot(roots)
             var queue = roots
             var seen = Set<URL>()
             var material: [MoodleLink] = []
@@ -214,6 +229,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
                     traversed += 1
                     status = "Reading course folders (\(traversed))…"
                     if let children = await readPage(link.url) {
+                        pages[materialKey(link.url)] = snapshot(children)
                         for child in children {
                             queue.append(MoodleLink(title: child.title, url: child.url,
                                 section: link.section + " / " + link.title, note: child.note))
@@ -224,6 +240,10 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
             }
             if !queue.isEmpty { failed += 1 }
             try valid(t)
+            let structureChanged = saved.pages != nil && saved.pages?.mapValues({ $0.map { $0.link } }) != pages.mapValues({ $0.map { $0.link } })
+            saved.pages = pages
+            if structureChanged { saved.version += 1; versionAdvanced = true }
+            try commit(saved)
             let config = URLSessionConfiguration.ephemeral
             config.urlCache = nil
             config.requestCachePolicy = .reloadIgnoringLocalCacheData

@@ -425,7 +425,7 @@ private struct MacDownloadDialog: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Keep LectureStream running until the download finishes. Only authorized files are offered.").font(.caption).foregroundStyle(.secondary)
+                Text("Choose Assemble stream (MP4) to combine video pieces using native macOS media tools. Keep CampusStream running until the download finishes.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }

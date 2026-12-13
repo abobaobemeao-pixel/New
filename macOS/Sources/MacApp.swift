@@ -163,7 +163,16 @@ struct DesktopRoot: View {
                 }
                 if current == .history && !store.library.history.isEmpty { Button("Clear history") { store.clearHistory() }.buttonStyle(.borderless) }
                 if current == .downloads {
-                    if let message = downloads.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    if let failed = downloads.failedVideo {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Label(failed.lecture.title, systemImage: "exclamationmark.triangle").font(.caption.bold())
+                            Text(downloads.message ?? "Download failed").font(.caption).foregroundStyle(.secondary)
+                            HStack {
+                                Button("Retry") { downloads.retry(api: store.api) }.disabled(downloads.activeVideo != nil)
+                                Button("Dismiss") { downloads.clearFailure() }
+                            }.buttonStyle(.borderless)
+                        }
+                    } else if let message = downloads.message { Text(message).font(.caption).foregroundStyle(.secondary) }
                     if let active = downloads.activeVideo {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(active.lecture.title).font(.caption.bold())
@@ -411,6 +420,13 @@ private struct MacDownloadDialog: View {
             Text(video.lecture.title).foregroundStyle(.secondary)
             if downloads.localURL(for: video) != nil {
                 Label("Already available offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            } else if downloads.activeVideo?.id == video.id {
+                if let progress = downloads.progress { ProgressView(value: progress) } else { ProgressView("Downloading…") }
+                Button("Cancel download", role: .destructive) { downloads.cancel() }
+            } else if downloads.failedVideo?.id == video.id {
+                Text(downloads.message ?? "Download failed").font(.callout).foregroundStyle(.secondary)
+                Button("Retry download") { downloads.retry(api: store.api) }
+                Button("Choose another download") { downloads.clearFailure(); Task { await load() } }
             } else if loading {
                 ProgressView("Checking availability…")
             } else if let error {
@@ -420,7 +436,7 @@ private struct MacDownloadDialog: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(choices) { choice in
-                            Button { downloads.begin(video: video, choice: choice, api: store.api); dismiss() } label: {
+                            Button { downloads.begin(video: video, choice: choice, api: store.api) } label: {
                                 Label(choice.friendlyName.isEmpty ? "Video" : choice.friendlyName, systemImage: "arrow.down.circle")
                             }.buttonStyle(.borderedProminent).disabled(downloads.activeVideo != nil)
                         }

@@ -7,6 +7,13 @@ struct DownloadOption: Decodable, Identifiable {
     let friendlyName: String
     let downloadUrl: String
     var id: String { downloadUrl }
+    private enum CodingKeys: String, CodingKey { case friendlyName, downloadUrl, downloadURL }
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        friendlyName = try c.decodeIfPresent(String.self, forKey: .friendlyName) ?? "Video"
+        if let url = try c.decodeIfPresent(String.self, forKey: .downloadUrl) { downloadUrl = url }
+        else { downloadUrl = try c.decode(String.self, forKey: .downloadURL) }
+    }
 }
 private struct DownloadDetails: Decodable {
     struct Permissions: Decodable { let downloadsEnabled: Bool? }
@@ -22,13 +29,15 @@ struct OfflineLecture: Codable, Identifiable {
     var id: Int { video.id }
 }
 private enum OfflineError: LocalizedError {
-    case unavailable, invalidMedia, badResponse, busy
+    case unavailable, invalidMedia, badResponse, busy, http(Int), playlist
     var errorDescription: String? {
         switch self {
         case .unavailable: return "Downloads are not available for this lecture or your current TUM session."
         case .invalidMedia: return "The server did not return a playable video file."
         case .badResponse: return "The download was refused or interrupted. Try signing in again or retry later."
         case .busy: return "Finish or cancel the current download first."
+        case .http(let code): return "TUM Live download returned HTTP \(code). Check sign-in or retry."
+        case .playlist: return "This option returns an HLS playlist, not a downloadable video. Choose an authorized MP4 option if available."
         }
     }
 }
@@ -57,6 +66,13 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     @Published private(set) var activeVideo: Video?
     @Published private(set) var progress: Double?
     @Published private(set) var message: String?
+    @Published private(set) var failedVideo: Video?
+    private var failedChoice: DownloadOption?
+    func retry(api: TUMAPI) {
+        guard let video = failedVideo, let choice = failedChoice else { return }
+        begin(video: video, choice: choice, api: api)
+    }
+    func clearFailure() { failedVideo = nil; failedChoice = nil; message = nil }
     private var transfer: Task<Void, Never>?
     private var token = UUID()
 
@@ -69,7 +85,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         let next = id.map { String($0) } ?? "guest"
         guard scope != next else { return }
         cancel()
-        message = nil
+        clearFailure()
         scope = next
         UserDefaults.standard.set(next, forKey: "offline.lastScope")
         restore()
@@ -81,7 +97,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             UserDefaults.standard.removeObject(forKey: metadataKey)
         }
         setAccount(nil)
-        message = nil
+        clearFailure()
     }
     func localURL(for video: Video) -> URL? {
         guard let item = items.first(where: { $0.id == video.id && $0.video.courseSlug == video.courseSlug }) else { return nil }
@@ -107,7 +123,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         token = ticket
         activeVideo = video.localCopy
         progress = nil
-        message = nil
+        clearFailure()
         transfer = Task { [weak self] in
             guard let self else { return }
             await self.perform(video: video, choice: choice, api: api, ticket: ticket)
@@ -161,10 +177,19 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             let (temporary, response) = try await session.download(for: URLRequest(url: url), delegate: delegate)
             try Task.checkCancellation()
             guard token == ticket else { return }
-            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                  http.url?.scheme == "https" else { throw OfflineError.badResponse }
+            guard let http = response as? HTTPURLResponse, http.url?.scheme == "https" else { throw OfflineError.badResponse }
+            guard http.statusCode == 200 else { throw OfflineError.http(http.statusCode) }
             let mime = (http.mimeType ?? "").lowercased()
-            guard mime.hasPrefix("video/") || ["application/octet-stream", "application/mp4", "binary/octet-stream"].contains(mime) else { throw OfflineError.invalidMedia }
+            let handle = try FileHandle(forReadingFrom: temporary)
+            let prefix = try handle.read(upToCount: 4096) ?? Data()
+            try handle.close()
+            if http.url?.pathExtension.lowercased() == "m3u8" || mime.contains("mpegurl") || prefix.starts(with: Data("#EXTM3U".utf8)) {
+                throw OfflineError.playlist
+            }
+            // Some download servers send generic or missing MIME types. Reject
+            // HTML/login responses, then let AVFoundation validate actual media.
+            guard !mime.contains("html"), !mime.contains("json"),
+                  mime.hasPrefix("video/") || mime.isEmpty || ["application/octet-stream", "application/mp4", "binary/octet-stream", "text/plain", "application/force-download"].contains(mime) else { throw OfflineError.invalidMedia }
             var folder = directory
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             var exclude = URLResourceValues(); exclude.isExcludedFromBackup = true
@@ -195,7 +220,10 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         } catch {
             if token == ticket {
                 // Avoid leaking signed URLs in error messages.
-                message = (error as? OfflineError)?.localizedDescription ?? "Download failed. Check your internet connection, available storage, and TUM sign-in."
+                failedVideo = video.localCopy
+                failedChoice = choice
+                let ns = error as NSError
+                message = (error as? OfflineError)?.localizedDescription ?? (error as? APIError)?.localizedDescription ?? "Download failed (\(ns.domain == NSURLErrorDomain ? "network" : "file/media") error \(ns.code)). Check connection, storage and sign-in."
             }
         }
     }
@@ -230,6 +258,10 @@ struct DownloadOptionsView: View {
                     Text("Open it from Library → Downloads without an internet connection.").foregroundStyle(.secondary)
                 } else if downloads.activeVideo?.id == video.id {
                     DownloadProgressRow()
+                } else if downloads.failedVideo?.id == video.id {
+                    Text(downloads.message ?? "Download failed").foregroundStyle(.secondary)
+                    Button("Retry download") { downloads.retry(api: store.api) }
+                    Button("Choose another download") { downloads.clearFailure(); Task { await load() } }
                 } else if loading {
                     ProgressView("Checking download availability…")
                 } else if let error {
@@ -240,7 +272,6 @@ struct DownloadOptionsView: View {
                         ForEach(options) { option in
                             Button {
                                 downloads.begin(video: video, choice: option, api: store.api)
-                                dismiss()
                             } label: { Label(option.friendlyName.isEmpty ? "Video" : option.friendlyName, systemImage: "arrow.down.circle") }
                             .disabled(downloads.activeVideo != nil)
                         }
@@ -279,7 +310,14 @@ struct DownloadsView: View {
     var body: some View {
         List {
             if downloads.activeVideo != nil { Section("Downloading") { DownloadProgressRow() } }
-            if let message = downloads.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
+            if let failed = downloads.failedVideo {
+                Section("Failed download") {
+                    Text(failed.lecture.title).font(.headline)
+                    Text(downloads.message ?? "Download failed").font(.caption).foregroundStyle(.secondary)
+                    Button("Retry") { downloads.retry(api: store.api) }.disabled(downloads.activeVideo != nil)
+                    Button("Dismiss", role: .destructive) { downloads.clearFailure() }
+                }
+            } else if let message = downloads.message { Text(message).font(.footnote).foregroundStyle(.secondary) }
             Section("Saved videos") {
                 if downloads.items.isEmpty {
                     EmptyPanel(icon: "arrow.down.circle", title: "No offline videos", detail: "Download eligible lectures from the native video player and watch them without internet.")

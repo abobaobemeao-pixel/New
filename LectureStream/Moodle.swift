@@ -52,6 +52,7 @@ struct MoodleLink: Identifiable, Equatable {
     }
     var id: String { url.absoluteString }
     var isCourse: Bool { url.path == "/course/view.php" }
+    var isFolder: Bool { ["/mod/folder/view.php", "/course/section.php"].contains(url.path) }
     var icon: String {
         if isCourse { return "books.vertical" }
         if url.path.contains("/mod/assign/") { return "checklist" }
@@ -132,7 +133,33 @@ struct MoodleFile: Identifiable {
     private var pendingVisibility: (id: String, hidden: Bool)?
     private var verifiedCourseList = false
     private var semesterInitialized = false
-    private var folderCache: [URL: [MoodleLink]] = [:]
+    @Published private var folderCache: [URL: [MoodleLink]] = [:]
+    @Published private(set) var inlineFolderFailures = Set<URL>()
+    private var inlineFolderTasks: [URL: Task<Void, Never>] = [:]
+    private var inlineFolderWorkers: [URL: MoodleFolderWorker] = [:]
+    func inlineChildren(_ url: URL) -> [MoodleLink]? { folderCache[url] }
+    func loadInlineFolder(_ item: MoodleLink) {
+        guard item.isFolder, folderCache[item.url] == nil, inlineFolderTasks[item.url] == nil,
+              !resetting, !signingIn else { return }
+        let url = item.url
+        let worker = MoodleFolderWorker(dataStore: dataStore)
+        inlineFolderFailures.remove(url)
+        inlineFolderWorkers[url] = worker
+        inlineFolderTasks[url] = Task { [weak self] in
+            let children = await worker.read(url)
+            guard let self, !Task.isCancelled else { return }
+            self.inlineFolderTasks.removeValue(forKey: url)
+            self.inlineFolderWorkers.removeValue(forKey: url)
+            if let children {
+                self.folderCache[url] = children.filter { $0.url != url }
+            } else { self.inlineFolderFailures.insert(url) }
+        }
+    }
+    private func cancelInlineFolders() {
+        for task in inlineFolderTasks.values { task.cancel() }
+        for worker in inlineFolderWorkers.values { worker.cancel() }
+        inlineFolderTasks.removeAll(); inlineFolderWorkers.removeAll(); inlineFolderFailures.removeAll()
+    }
     private var rootCache: [URL: [MoodleLink]] = [:]
     private var semesterFilter: MoodleCourseFilter?
     private var indexTicket = 0
@@ -362,6 +389,7 @@ struct MoodleFile: Identifiable {
         currentNavigation = webView.goForward()
     }
     func refresh() {
+        cancelInlineFolders()
         if webView.url == nil { homePage() }
         else {
             if !signingIn && !browsingActivity { webPreference = false; nativeMode = true }
@@ -871,6 +899,7 @@ struct MoodleFile: Identifiable {
     func resetSession() async {
         guard !resetting else { return }
         resetting = true
+        cancelInlineFolders()
         scanTask?.cancel()
         scanGeneration += 1
         indexTicket += 1
@@ -906,6 +935,7 @@ struct MoodleScreen: View {
     @ObservedObject var model: MoodleBrowserModel
     let onCampus: () -> Void
     @State private var search = ""
+    @State private var expandedFolders = Set<URL>()
     @State private var confirmReset = false
     @State private var showNoteLibrary = false
     @State private var pendingStudyPDF: MoodleFile?
@@ -927,6 +957,38 @@ struct MoodleScreen: View {
             if aScore != bScore { return aScore > bScore }
             return a.title.localizedStandardCompare(b.title) == .orderedAscending
         }
+    }
+    private struct InlineRow: Identifiable {
+        let item: MoodleLink
+        let depth: Int
+        let route: String
+        var id: String { route }
+    }
+    private func visibleRows(_ roots: [MoodleLink]) -> [InlineRow] {
+        var rows: [InlineRow] = []
+        func visit(_ item: MoodleLink, depth: Int, route: String, ancestors: Set<URL>) {
+            guard rows.count < 5000, depth <= 16, !ancestors.contains(item.url) else { return }
+            rows.append(InlineRow(item: item, depth: depth, route: route))
+            guard search.isEmpty, item.isFolder, expandedFolders.contains(item.url),
+                  let children = folderChildren(item) else { return }
+            var seen = Set<URL>()
+            for child in children where seen.insert(child.url).inserted {
+                visit(child, depth: depth + 1, route: route + "|" + child.id, ancestors: ancestors.union([item.url]))
+            }
+        }
+        for item in roots { visit(item, depth: 0, route: item.id, ancestors: []) }
+        return rows
+    }
+    private func toggleFolder(_ item: MoodleLink) {
+        if expandedFolders.contains(item.url) { expandedFolders.remove(item.url) }
+        else {
+            search = ""
+            expandedFolders.insert(item.url)
+            if folderChildren(item) == nil { model.loadInlineFolder(item) }
+        }
+    }
+    private func folderChildren(_ item: MoodleLink) -> [MoodleLink]? {
+        model.inlineChildren(item.url)
     }
     private var grouped: [(name: String, items: [MoodleLink])] {
         let items = filtered
@@ -1102,13 +1164,20 @@ struct MoodleScreen: View {
             }
             ForEach(grouped, id: \.name) { group in
                 Section(showHidden && model.courseTitle == nil ? "Hidden courses" : group.name) {
-                    ForEach(group.items) { item in
+                    ForEach(visibleRows(group.items)) { row in
+                        let item = row.item
                         Button {
-                            if item.isCourse || item.url.path == "/mod/folder/view.php" || item.url.path == "/course/section.php" { search = "" }
-                            model.open(item.url)
+                            if item.isFolder { toggleFolder(item) }
+                            else {
+                                if item.isCourse { search = ""; expandedFolders = [] }
+                                model.open(item.url)
+                            }
                         } label: {
                             HStack(spacing: 13) {
-                                Image(systemName: item.icon)
+                                if item.isFolder {
+                                    Image(systemName: expandedFolders.contains(item.url) ? "chevron.down" : "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                                }
+                                Image(systemName: item.isFolder ? "folder.fill" : item.icon)
                                     .font(.title3.weight(.medium))
                                     .foregroundStyle(item.isCourse ? Color.blue : Color.orange)
                                     .frame(width: 44, height: 44)
@@ -1119,8 +1188,8 @@ struct MoodleScreen: View {
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer(minLength: 4)
-                                Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
-                            }.padding(.vertical, 5)
+                                if !item.isFolder { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary) }
+                            }.padding(.leading, CGFloat(min(row.depth, 6)) * 18).padding(.vertical, 5)
                         }.buttonStyle(.plain)
                             .contextMenu {
                                 if item.isCourse && model.courseTitle == nil, let hidden = item.hidden, item.visibilityAction != nil {
@@ -1138,6 +1207,15 @@ struct MoodleScreen: View {
                                     }.tint(hidden ? .green : .orange).disabled(model.visibilityBusy || model.loading)
                                 }
                             }
+                        if item.isFolder && expandedFolders.contains(item.url) {
+                            if let children = folderChildren(item) {
+                                if children.isEmpty { Text("Empty folder").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 7)) * 18) }
+                            } else if model.inlineFolderFailures.contains(item.url) {
+                                Button("Retry loading folder") { model.loadInlineFolder(item) }.padding(.leading, CGFloat(min(row.depth + 1, 7)) * 18)
+                            } else {
+                                ProgressView("Loading folder…").font(.caption).padding(.leading, CGFloat(min(row.depth + 1, 7)) * 18)
+                            }
+                        }
                     }
                 }
             }
@@ -1163,6 +1241,8 @@ private struct MoodleFileSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var showNotes = false
     @State private var replacement: MoodleFile?
+    @State private var markup: CampusMarkupSession?
+    @State private var markupError: String?
     private var current: MoodleFile { replacement ?? file }
     var body: some View {
         NavigationStack {
@@ -1184,11 +1264,34 @@ private struct MoodleFileSheet: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if current.url.pathExtension.lowercased() == "pdf" {
+                            Button {
+                                do { markup = try CampusMarkupSession.begin(current) }
+                                catch { markupError = error.localizedDescription }
+                            } label: { Label("Markup", systemImage: "pencil.tip.crop.circle") }
                             Button { showNotes = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                         }
                         ShareLink(item: current.url)
                     }
                 }
+                .fullScreenCover(item: $markup) { session in
+                    VStack(spacing: 0) {
+                        HStack {
+                            Button("Close") { markup = nil; session.cleanUp() }
+                            Spacer()
+                            Text("Markup · Latest annotated PDF").font(.caption)
+                        }.padding(.horizontal).padding(.vertical, 8)
+                        CampusNativeMarkup(session: session) { edited in
+                            do {
+                                replacement = try session.save(edited)
+                            } catch { markupError = error.localizedDescription }
+                            markup = nil
+                            session.cleanUp()
+                        }
+                    }.interactiveDismissDisabled(true)
+                }
+                .alert("Markup", isPresented: Binding(get: { markupError != nil }, set: { if !$0 { markupError = nil } })) {
+                    Button("OK") { markupError = nil }
+                } message: { Text(markupError ?? "") }
                 .sheet(isPresented: $showNotes) { CampusNotesPanel(file: current, onViewPDF: { chosen in
                         replacement = chosen
                         showNotes = false
@@ -1461,5 +1564,32 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         var observer: NSObjectProtocol?
         var appliedRevision = -1
         init(parent: MoodlePDFSurface) { self.parent = parent }
+    }
+}
+
+
+private struct CampusNativeMarkup: UIViewControllerRepresentable {
+    let session: CampusMarkupSession
+    let onSave: (URL) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(session: session, onSave: onSave) }
+    func makeUIViewController(context: Context) -> UINavigationController {
+        let controller = QLPreviewController()
+        controller.dataSource = context.coordinator
+        controller.delegate = context.coordinator
+        return UINavigationController(rootViewController: controller)
+    }
+    func updateUIViewController(_ controller: UINavigationController, context: Context) {}
+    final class Coordinator: NSObject, QLPreviewControllerDataSource, QLPreviewControllerDelegate {
+        let session: CampusMarkupSession
+        let onSave: (URL) -> Void
+        init(session: CampusMarkupSession, onSave: @escaping (URL) -> Void) {
+            self.session = session; self.onSave = onSave
+        }
+        func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
+        func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { session.url as NSURL }
+        func previewController(_ controller: QLPreviewController, editingModeFor previewItem: QLPreviewItem) -> QLPreviewItemEditingMode { .createCopy }
+        func previewController(_ controller: QLPreviewController, didSaveEditedCopyOf previewItem: QLPreviewItem, at modifiedContentsURL: URL) {
+            onSave(modifiedContentsURL)
+        }
     }
 }

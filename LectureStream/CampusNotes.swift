@@ -36,13 +36,14 @@ private struct CampusNoteArchive: Codable {
     let files: [CampusNotePayload]
 }
 private enum CampusNotesError: LocalizedError {
-    case unsupported, invalid, tooLarge, missing
+    case unsupported, invalid, tooLarge, missing, annotationConflict
     var errorDescription: String? {
         switch self {
         case .unsupported: return "Choose an exported PDF or .goodnotes document, not a backup ZIP."
         case .invalid: return "This document or transfer archive is invalid."
         case .tooLarge: return "This transfer exceeds the size limit. Export one document at a time (up to 64 MB of files)."
         case .missing: return "A saved version could not be found."
+        case .annotationConflict: return "A newer annotated PDF arrived during editing. Your edited copy was kept in the return queue; review it before importing."
         }
     }
 }
@@ -380,6 +381,43 @@ private enum CampusNotesError: LocalizedError {
         _ = try add(CampusNotePayload(documentID: id, title: file.url.deletingPathExtension().lastPathComponent, version: version, data: data))
         return id
     }
+    func prepareMarkup(_ file: MoodleFile) throws -> CampusMarkupSession {
+        let id = try register(file)
+        guard let item = record(id) else { throw CampusNotesError.missing }
+        let annotated = item.versions.first { $0.kind == "annotated" && $0.ext == "pdf" }
+        guard let version = annotated ?? item.versions.first(where: { $0.kind == "original" && $0.ext == "pdf" }),
+              let source = url(version, in: item) else { throw CampusNotesError.missing }
+        let data = try read(source, maximum: maxBytes)
+        try validate(data, version: version)
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("CampusMarkup-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let working = folder.appendingPathComponent(Self.safeTitle(item.title) + ".pdf")
+        do { try data.write(to: working, options: .atomic) }
+        catch { try? FileManager.default.removeItem(at: folder); throw error }
+        return CampusMarkupSession(documentID: id, url: working, baseline: annotated?.digest)
+    }
+    func saveMarkup(_ edited: URL, session: CampusMarkupSession) throws -> MoodleFile {
+        guard let item = record(session.documentID) else { throw CampusNotesError.missing }
+        let bytes = try read(edited, maximum: maxBytes)
+        guard let pdf = PDFDocument(data: bytes), pdf.pageCount > 0 else { throw CampusNotesError.invalid }
+        let current = item.versions.first { $0.kind == "annotated" && $0.ext == "pdf" }
+        if current?.digest != session.baseline {
+            // Preserve a conflicting edit for explicit manual assignment,
+            // using an untagged name so the return scanner cannot auto-apply it.
+            try ensureReturnFolders()
+            let folder = pendingDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try bytes.write(to: folder.appendingPathComponent("Markup conflict - " + Self.safeTitle(item.title) + ".pdf"), options: .atomic)
+            refreshPendingReturns()
+            throw CampusNotesError.annotationConflict
+        }
+        let stamp = max(Date(), (current?.date ?? .distantPast).addingTimeInterval(0.001))
+        let version = CampusNoteVersion(digest: Self.hash(bytes), kind: "annotated", ext: "pdf", date: stamp, device: Self.device)
+        _ = try add(CampusNotePayload(documentID: item.id, title: item.title, version: version, data: bytes))
+        guard let updated = record(item.id), let chosen = updated.versions.first(where: { $0.kind == "annotated" && $0.ext == "pdf" }),
+              let saved = url(chosen, in: updated) else { throw CampusNotesError.missing }
+        return MoodleFile(url: saved, studyID: item.id, isAnnotation: true)
+    }
     func importAnnotation(_ file: URL, documentID: String) throws -> Bool {
         guard let item = record(documentID) else { throw CampusNotesError.missing }
         let ext = file.pathExtension.lowercased()
@@ -531,6 +569,15 @@ private enum CampusNotesError: LocalizedError {
             }
         }
     }
+}
+struct CampusMarkupSession: Identifiable {
+    let documentID: String
+    let url: URL
+    let baseline: String?
+    var id: URL { url }
+    @MainActor static func begin(_ file: MoodleFile) throws -> Self { try CampusNoteLibrary.shared.prepareMarkup(file) }
+    @MainActor func save(_ edited: URL) throws -> MoodleFile { try CampusNoteLibrary.shared.saveMarkup(edited, session: self) }
+    func cleanUp() { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
 }
 private struct CampusNoteTransfer: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }

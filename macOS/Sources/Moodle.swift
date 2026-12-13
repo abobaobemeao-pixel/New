@@ -149,7 +149,33 @@ struct MoodleFile: Identifiable {
     private var pendingVisibility: (id: String, hidden: Bool)?
     private var verifiedCourseList = false
     private var semesterInitialized = false
-    private var folderCache: [URL: [MoodleLink]] = [:]
+    @Published private var folderCache: [URL: [MoodleLink]] = [:]
+    @Published private(set) var inlineFolderFailures = Set<URL>()
+    private var inlineFolderTasks: [URL: Task<Void, Never>] = [:]
+    private var inlineFolderWorkers: [URL: MoodleFolderWorker] = [:]
+    func inlineChildren(_ url: URL) -> [MoodleLink]? { folderCache[url] }
+    func loadInlineFolder(_ item: MoodleLink) {
+        guard item.isFolder, folderCache[item.url] == nil, inlineFolderTasks[item.url] == nil,
+              !resetting, !signingIn else { return }
+        let url = item.url
+        let worker = MoodleFolderWorker(dataStore: dataStore)
+        inlineFolderFailures.remove(url)
+        inlineFolderWorkers[url] = worker
+        inlineFolderTasks[url] = Task { [weak self] in
+            let children = await worker.read(url)
+            guard let self, !Task.isCancelled else { return }
+            self.inlineFolderTasks.removeValue(forKey: url)
+            self.inlineFolderWorkers.removeValue(forKey: url)
+            if let children {
+                self.folderCache[url] = children.filter { $0.url != url }
+            } else { self.inlineFolderFailures.insert(url) }
+        }
+    }
+    private func cancelInlineFolders() {
+        for task in inlineFolderTasks.values { task.cancel() }
+        for worker in inlineFolderWorkers.values { worker.cancel() }
+        inlineFolderTasks.removeAll(); inlineFolderWorkers.removeAll(); inlineFolderFailures.removeAll()
+    }
     private var rootCache: [URL: [MoodleLink]] = [:]
     private var semesterFilter: MoodleCourseFilter?
     private var indexTicket = 0
@@ -426,6 +452,7 @@ struct MoodleFile: Identifiable {
         currentNavigation = webView.goForward()
     }
     func refresh() {
+        cancelInlineFolders()
         if webView.url == nil { homePage() }
         else {
             if !signingIn && !browsingActivity { webPreference = false; nativeMode = true }
@@ -985,6 +1012,7 @@ struct MoodleFile: Identifiable {
     func resetSession() async {
         guard !resetting else { return }
         resetting = true
+        cancelInlineFolders()
         scanTask?.cancel()
         scanGeneration += 1
         indexTicket += 1
@@ -1021,6 +1049,7 @@ private struct MoodleWebSurface: NSViewRepresentable {
 struct MacMoodleWorkspace: View {
     @ObservedObject var model: MoodleBrowserModel
     @State private var search = ""
+    @State private var expandedFolders = Set<URL>()
     @State private var showHidden = false
     @State private var confirmReset = false
     @State private var showNoteLibrary = false
@@ -1072,6 +1101,41 @@ struct MacMoodleWorkspace: View {
                 let bScore = tokens.reduce(0) { $0 + (b.titleKey.contains($1) ? 1 : 0) }
                 return aScore == bScore ? a.title.localizedStandardCompare(b.title) == .orderedAscending : aScore > bScore
             }
+    }
+    private struct InlineRow: Identifiable {
+        let item: MoodleLink
+        let depth: Int
+        let route: String
+        var id: String { route }
+    }
+    private func visibleRows(_ roots: [MoodleLink]) -> [InlineRow] {
+        var rows: [InlineRow] = []
+        func visit(_ item: MoodleLink, depth: Int, route: String, ancestors: Set<URL>) {
+            guard rows.count < 5000, depth <= 16, !ancestors.contains(item.url) else { return }
+            rows.append(InlineRow(item: item, depth: depth, route: route))
+            guard search.isEmpty, item.isFolder, expandedFolders.contains(item.url),
+                  let children = folderChildren(item) else { return }
+            var seen = Set<URL>()
+            for child in children where seen.insert(child.url).inserted {
+                visit(child, depth: depth + 1, route: route + "|" + child.id, ancestors: ancestors.union([item.url]))
+            }
+        }
+        for item in roots { visit(item, depth: 0, route: item.id, ancestors: []) }
+        return rows
+    }
+    private func toggleFolder(_ item: MoodleLink) {
+        if expandedFolders.contains(item.url) { expandedFolders.remove(item.url) }
+        else {
+            search = ""
+            expandedFolders.insert(item.url)
+            if folderChildren(item) == nil { if offline.online { model.loadInlineFolder(item) } }
+        }
+    }
+    private func folderChildren(_ item: MoodleLink) -> [MoodleLink]? {
+        if let saved = currentSaved, let page = offline.page(item.url, in: saved), !offline.online { return page }
+        if let children = model.inlineChildren(item.url) { return children }
+        if let saved = currentSaved { return offline.page(item.url, in: saved) }
+        return nil
     }
     private var grouped: [(name: String, items: [MoodleLink])] {
         let values = filtered
@@ -1239,7 +1303,7 @@ struct MacMoodleWorkspace: View {
     }
     private func openItem(_ item: MoodleLink) {
         if item.isCourse {
-            search = ""; expandedNotes = []; offlineMode = false; offlineCourseID = nil
+            search = ""; expandedNotes = []; expandedFolders = []; offlineMode = false; offlineCourseID = nil
             if let saved = offline.course(for: item.url) {
                 model.showCachedCourse(item, materials: offline.page(item.url, in: saved) ?? saved.entries.map { $0.link }, loadOnline: offline.online)
             } else if offline.online { model.open(item.url) }
@@ -1471,15 +1535,19 @@ struct MacMoodleWorkspace: View {
                 List {
                     ForEach(grouped, id: \.name) { group in
                         Section(group.name) {
-                            ForEach(group.items) { item in
+                            ForEach(visibleRows(group.items)) { row in
+                                let item = row.item
                                 if let note = item.note {
-                                    noteRow(item, note: note)
+                                    noteRow(item, note: note).padding(.leading, CGFloat(min(row.depth, 8)) * 16)
                                 } else {
                                 HStack(spacing: 10) {
-                                    Button { openItem(item) } label: {
+                                    Button { if item.isFolder { toggleFolder(item) } else { openItem(item) } } label: {
                                         HStack(spacing: 10) {
-                                            Image(systemName: item.icon)
-                                                .font(.title3).foregroundStyle(item.isCourse ? Color.blue : Color.orange)
+                                            if item.isFolder {
+                                                Image(systemName: expandedFolders.contains(item.url) ? "chevron.down" : "chevron.right").font(.caption.bold()).foregroundStyle(.secondary)
+                                            }
+                                            Image(systemName: item.isFolder ? "folder.fill" : item.icon)
+                                                .font(.title3).foregroundStyle(item.isCourse || item.isFolder ? Color.blue : Color.orange)
                                                 .frame(width: 30)
                                             VStack(alignment: .leading, spacing: 3) {
                                                 Text(item.title).font(.body.weight(.medium)).foregroundStyle(.primary)
@@ -1496,7 +1564,7 @@ struct MacMoodleWorkspace: View {
                                                 }
                                             }
                                             Spacer()
-                                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+                                            if !item.isFolder { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
                                         }.padding(.vertical, 7).contentShape(Rectangle())
                                     }.buttonStyle(.plain)
                                     if !item.isCourse, !item.isFolder, let course = model.currentCourse { viewedButton(item, course: course) }
@@ -1508,6 +1576,7 @@ struct MacMoodleWorkspace: View {
                                             .disabled(model.visibilityBusy || model.loading)
                                     }
                                 }
+                                .padding(.leading, CGFloat(min(row.depth, 8)) * 16)
                                 .contextMenu {
                                     if item.isCourse {
                                         Button(offline.course(for: item.url) == nil ? "Download course" : "Synchronize course") { configureSync(item) }
@@ -1518,6 +1587,17 @@ struct MacMoodleWorkspace: View {
                                             .disabled(model.visibilityBusy || model.loading)
                                     }
                                 }
+                                }
+                                if item.isFolder && expandedFolders.contains(item.url) {
+                                    if let children = folderChildren(item) {
+                                        if children.isEmpty { Text("Empty folder").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16) }
+                                    } else if !offline.online {
+                                        Text("Folder not synchronized").font(.caption).foregroundStyle(.secondary).padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16)
+                                    } else if model.inlineFolderFailures.contains(item.url) {
+                                        Button("Retry loading folder") { model.loadInlineFolder(item) }.padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16)
+                                    } else {
+                                        ProgressView("Loading folder…").controlSize(.small).padding(.leading, CGFloat(min(row.depth + 1, 9)) * 16)
+                                    }
                                 }
                             }
                         }

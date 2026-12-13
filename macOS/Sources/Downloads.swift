@@ -267,7 +267,7 @@ private final class TransferDelegate: NSObject, URLSessionTaskDelegate {
         }
     }
 
-    private func assemble    private func assemble(url: URL, destination: URL, session: URLSession, cookies: [HTTPCookie], ticket: UUID) async throws {
+    private func assemble(url: URL, destination: URL, session: URLSession, cookies: [HTTPCookie], ticket: UUID) async throws {
         let work = destination.deletingLastPathComponent().appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: work) }

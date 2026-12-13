@@ -15,7 +15,9 @@ struct OfflineMoodleEntry: Codable, Identifiable {
     var digest: String?
     var viewed = false
     var large = false
+    var note: MoodleNote?
     var id: String { url.absoluteString }
+    var link: MoodleLink { MoodleLink(title: title, url: url, section: section, note: note) }
 }
 struct OfflineMoodleCourse: Codable, Identifiable {
     let id: String
@@ -70,6 +72,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
     @Published private(set) var busy = false
     @Published private(set) var progress = 0.0
     @Published private(set) var status = ""
+    @Published private var marks: [String: Bool] = [:]
     private let monitor = NWPathMonitor()
     private var task: Task<Void, Never>?
     private var cancelPage: (() -> Void)?
@@ -78,7 +81,10 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
     private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("CampusStream/MoodleOffline", isDirectory: true)
     private var manifest: URL { root.appendingPathComponent("manifest.json") }
+    private var marksFile: URL { root.appendingPathComponent("viewed.json") }
     init() {
+        if let data = try? Data(contentsOf: marksFile),
+           let saved = try? JSONDecoder().decode([String: Bool].self, from: data) { marks = saved }
         if let data = try? Data(contentsOf: manifest),
            let saved = try? JSONDecoder().decode([OfflineMoodleCourse].self, from: data) { courses = saved }
         monitor.pathUpdateHandler = { [weak self] path in
@@ -92,6 +98,36 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         if let raw = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
            let value = Int(raw), value > 0 { return String(value) }
         return "invalid"
+    }
+    func materialKey(_ url: URL) -> String {
+        if let fragment = url.fragment, fragment.hasPrefix("campus-note-") {
+            return url.path + "?" + (url.query ?? "") + "#" + fragment
+        }
+        if url.path.hasPrefix("/pluginfile.php/") { return url.path }
+        let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        if let id = query.first(where: { $0.name == "id" })?.value { return url.path + "?id=" + id }
+        return url.path + "?" + (url.query ?? "")
+    }
+    private func markKey(_ url: URL, course: URL) -> String { id(for: course) + "|" + materialKey(url) }
+    func entry(_ url: URL, in course: OfflineMoodleCourse) -> OfflineMoodleEntry? {
+        let key = materialKey(url)
+        return course.entries.first { materialKey($0.url) == key }
+    }
+    func isViewed(_ url: URL, course: URL) -> Bool {
+        if let mark = marks[markKey(url, course: course)] { return mark }
+        return self.course(for: course).flatMap { entry(url, in: $0) }?.viewed ?? false
+    }
+    func toggleViewed(_ url: URL, course: URL) {
+        setViewed(!isViewed(url, course: course), url: url, course: course)
+    }
+    private func setViewed(_ value: Bool, url: URL, course: URL) {
+        let previous = marks
+        marks[markKey(url, course: course)] = value
+        do {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try JSONEncoder().encode(marks).write(to: marksFile, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: marksFile.path)
+        } catch { marks = previous; status = "Could not save reading progress." }
     }
     func course(for url: URL) -> OfflineMoodleCourse? { selected(id(for: url)) }
     func selected(_ id: String?) -> OfflineMoodleCourse? { courses.first { $0.id == id } }
@@ -114,9 +150,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         do { try save() } catch { courses = previous; throw error }
     }
     func toggleViewed(_ item: OfflineMoodleEntry, in course: OfflineMoodleCourse) {
-        guard var current = selected(course.id), let i = current.entries.firstIndex(where: { $0.id == item.id }) else { return }
-        current.entries[i].viewed.toggle()
-        do { try commit(current) } catch { status = "Could not save reading progress." }
+        toggleViewed(item.url, course: course.url)
     }
     func remove(_ course: OfflineMoodleCourse) {
         guard !busy else { return }
@@ -127,7 +161,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
     }
     func clear() {
         cancel()
-        courses = []
+        courses = []; marks = [:]
         try? FileManager.default.removeItem(at: root)
         status = ""
     }
@@ -154,7 +188,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         guard t == ticket, !Task.isCancelled else { throw CancellationError() }
     }
     private func folderLink(_ link: MoodleLink) -> Bool {
-        ["/mod/folder/view.php", "/course/section.php"].contains(link.url.path)
+        link.isFolder
     }
     private func sync(course: MoodleLink, includeLarge: Bool, cookies: () async -> [HTTPCookie],
                       readPage: (URL) async -> [MoodleLink]?, ticket t: UUID) async {
@@ -176,12 +210,13 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
                 let link = queue.removeFirst()
                 guard seen.insert(link.url).inserted else { continue }
                 if folderLink(link) {
+                    material.append(link)
                     traversed += 1
                     status = "Reading course folders (\(traversed))…"
                     if let children = await readPage(link.url) {
                         for child in children {
                             queue.append(MoodleLink(title: child.title, url: child.url,
-                                section: link.section + " / " + link.title))
+                                section: link.section + " / " + link.title, note: child.note))
                         }
                     } else { failed += 1 }
                     try valid(t)
@@ -212,14 +247,20 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
                 guard processed.insert(link.url).inserted else { continue }
                 // Read the latest manifest to preserve checkmarks changed during sync.
                 if let latest = selected(saved.id) { saved.entries = latest.entries }
-                let old = saved.entries.first { $0.url == link.url }
+                let old = entry(link.url, in: saved)
                 var item = old ?? OfflineMoodleEntry(url: link.url, title: link.title, section: link.section)
                 item.title = link.title; item.section = link.section
+                item.note = link.note
                 status = "Checking \(link.title)"
                 var newFile: URL?
                 var oldFileToRemove: URL?
-                var changedThis = old == nil || old?.title != item.title || old?.section != item.section
-                if MoodleTransferDelegate.fileURL(link.url) {
+                var changedThis = old == nil || old?.title != item.title || old?.section != item.section || old?.note != item.note
+                if let note = link.note {
+                    let encoder = JSONEncoder()
+                    encoder.outputFormatting = .sortedKeys
+                    let data = try encoder.encode(note)
+                    item.digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                } else if MoodleTransferDelegate.fileURL(link.url) {
                     let delegate = MoodleTransferDelegate(limit: includeLarge ? nil : limit)
                     do {
                         var request = URLRequest(url: link.url, cachePolicy: .reloadIgnoringLocalCacheData)
@@ -290,10 +331,10 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
                     }
                 }
                 try valid(t)
-                if let latest = selected(saved.id)?.entries.first(where: { $0.id == item.id }), latest.digest == item.digest {
-                    item.viewed = latest.viewed
-                }
-                saved.entries.removeAll { $0.id == item.id }; saved.entries.append(item)
+                let resetMark = old?.digest != nil && item.digest != old?.digest
+                item.viewed = resetMark ? false : isViewed(item.url, course: saved.url)
+                let key = materialKey(item.url)
+                saved.entries.removeAll { materialKey($0.url) == key }; saved.entries.append(item)
                 if changedThis {
                     changed += 1
                     if !versionAdvanced { saved.version += 1; versionAdvanced = true }
@@ -303,6 +344,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
                     if let newFile { try? FileManager.default.removeItem(at: newFile) }
                     throw error
                 }
+                if resetMark { setViewed(false, url: item.url, course: saved.url) }
                 if let oldFileToRemove { try? FileManager.default.removeItem(at: oldFileToRemove) }
                 completed += 1
                 progress = min(0.99, Double(completed) / Double(max(1, material.count)))

@@ -723,6 +723,7 @@ private enum CampusNotesError: LocalizedError {
             CampusProgress.shared.usbTick()
             CampusPersonalFolders.shared.usbTick()
             try CampusMaterialNames.shared.usbTick(inbox: incoming, outbox: outgoing)
+            CampusLectureTextStore.shared.usbTick(inbox: incoming, outbox: outgoing)
             let fm = FileManager.default
             for id in deletedIDs { try publishDeletion(id) }
             let deletions = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.contains("-deleted-json-") }
@@ -743,7 +744,7 @@ private enum CampusNotesError: LocalizedError {
             }
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") && !$0.lastPathComponent.contains("-rename-json-") }
+                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") && !$0.lastPathComponent.contains("-rename-json-") && !$0.lastPathComponent.contains("-lecturenote-json-") }
             for file in files.filter({ !usbFailures.contains($0.lastPathComponent) }).prefix(100) {
                 do {
                     let bytes = try read(file, maximum: 96_000_000)
@@ -1644,5 +1645,191 @@ private struct CampusMaterialName: Codable, Equatable {
         if next != entries { try commit(next) }
         for value in entries.values { try publish(value, to: outbox) }
         for file in accepted { try fm.removeItem(at: file) }
+    }
+}
+
+
+// Shared text-note store, scoped to the same account and lecture IDs on both
+// platforms. USB records contain an opaque key, text, and revision, never credentials.
+private struct CampusLectureTextRecord: Codable, Equatable {
+    let id: String
+    let text: String
+    let date: Date
+}
+@MainActor final class CampusLectureTextStore: ObservableObject {
+    static let shared = CampusLectureTextStore()
+    private struct Saved: Codable {
+        var records: [String: CampusLectureTextRecord] = [:]
+        var recovered: [String: [CampusLectureTextRecord]] = [:]
+    }
+    private let maxTextBytes = 1_048_576
+    private let maxEnvelopeBytes = 8_000_000
+    private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("CampusStream/LectureTextNotes", isDirectory: true)
+    private var file: URL { root.appendingPathComponent("index.json") }
+    @Published private var saved = Saved()
+    @Published private(set) var warning: String?
+    private var readable = true
+    private var badFiles = Set<String>()
+    private init() {
+        if FileManager.default.fileExists(atPath: file.path) {
+            do {
+                saved = try JSONDecoder().decode(Saved.self, from: Data(contentsOf: file))
+                guard saved.records.allSatisfy({ $0.key == $0.value.id && valid($0.value) }),
+                      saved.recovered.allSatisfy({ pair in pair.value.allSatisfy { $0.id == pair.key && valid($0) } }) else {
+                    throw CampusNotesError.invalid
+                }
+            } catch {
+                readable = false
+                warning = "Lecture notes could not be loaded. The original file has been retained."
+            }
+        }
+    }
+    private func key(_ lectureID: Int, scope: String) -> String {
+        CampusProgress.hash(Data(("campus-lecture-note-v1|" + scope + "|" + String(lectureID)).utf8))
+    }
+    private func valid(_ record: CampusLectureTextRecord) -> Bool {
+        record.id.count == 64 && record.id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } &&
+        record.date.timeIntervalSinceReferenceDate.isFinite && record.date.timeIntervalSinceReferenceDate >= 0 &&
+        record.text.utf8.count <= maxTextBytes
+    }
+    private func bytes(_ record: CampusLectureTextRecord) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(record)
+    }
+    private func filename(_ record: CampusLectureTextRecord, data: Data) -> String {
+        record.id + "-lecturenote-json-" + String(format: "%016llx", record.date.timeIntervalSinceReferenceDate.bitPattern) + "-" + CampusProgress.hash(data) + ".json"
+    }
+    private func commit(_ next: Saved) throws {
+        guard readable else { throw CampusNotesError.invalid }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try JSONEncoder().encode(next).write(to: file, options: .atomic)
+        saved = next
+    }
+    func text(_ lectureID: Int, scope: String) -> String {
+        saved.records[key(lectureID, scope: scope)]?.text ?? ""
+    }
+    func binding(_ lectureID: Int, scope: String) -> Binding<String> {
+        Binding(get: { self.text(lectureID, scope: scope) }, set: { self.set($0, lectureID: lectureID, scope: scope) })
+    }
+    func recoveredTexts(_ lectureID: Int, scope: String) -> [String] {
+        (saved.recovered[key(lectureID, scope: scope)] ?? []).map(\.text)
+    }
+    // Migrate old Mac notes only if there is no newer synchronized record.
+    func seed(_ text: String, lectureID: Int, scope: String) {
+        let id = key(lectureID, scope: scope)
+        guard !text.isEmpty, saved.records[id] == nil else { return }
+        let record = CampusLectureTextRecord(id: id, text: text, date: Date(timeIntervalSinceReferenceDate: 0))
+        guard valid(record) else { warning = "An old lecture note exceeds the migration limit; the original is retained."; return }
+        var next = saved
+        next.records[id] = record
+        do { try commit(next) }
+        catch { warning = "Could not migrate lecture note: " + error.localizedDescription }
+    }
+    func set(_ text: String, lectureID: Int, scope: String) {
+        let id = key(lectureID, scope: scope)
+        guard readable else { return }
+        guard text.utf8.count <= maxTextBytes else { warning = "Lecture notes are limited to 1 MB per lecture."; return }
+        guard saved.records[id]?.text != text else { return }
+        let previous = saved.records[id]?.date ?? .distantPast
+        let date = max(Date(), previous.addingTimeInterval(0.001))
+        var next = saved
+        next.records[id] = CampusLectureTextRecord(id: id, text: text, date: date)
+        do {
+            try commit(next)
+            warning = nil
+        } catch { warning = "Could not save lecture note: " + error.localizedDescription }
+    }
+    private func publish(_ record: CampusLectureTextRecord, outbox: URL) throws {
+        let data = try bytes(record)
+        let name = filename(record, data: data)
+        let target = outbox.appendingPathComponent(name)
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: target.path) {
+            let envelope = CampusProgressEnvelope(documentID: record.id, title: "Lecture text note",
+                version: .init(digest: CampusProgress.hash(data), kind: "lecturenote", ext: "json", date: record.date, device: "CampusStream"), data: data)
+            let encoded = try JSONEncoder().encode(envelope)
+            guard encoded.count <= maxEnvelopeBytes else { throw CampusNotesError.tooLarge }
+            try encoded.write(to: target, options: .atomic)
+        }
+        // Compare filenames, not Foundation URL identity.
+        for item in try fm.contentsOfDirectory(at: outbox, includingPropertiesForKeys: nil)
+            where item.lastPathComponent.hasPrefix(record.id + "-lecturenote-json-") && item.lastPathComponent != name {
+            try? fm.removeItem(at: item)
+        }
+        guard fm.fileExists(atPath: target.path) else { throw CampusNotesError.missing }
+    }
+    private func preserve(_ record: CampusLectureTextRecord, in next: inout Saved) {
+        guard !record.text.isEmpty else { return }
+        var history = next.recovered[record.id] ?? []
+        guard !history.contains(where: { $0.text == record.text }) else { return }
+        history.insert(record, at: 0)
+        // Keep recent displaced versions for manual recovery.
+        next.recovered[record.id] = Array(history.prefix(10))
+    }
+    func usbTick(inbox: URL, outbox: URL) {
+        guard readable else { return }
+        do {
+            let fm = FileManager.default
+            var next = saved
+            var accepted: [URL] = []
+            for item in try fm.contentsOfDirectory(at: inbox, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                where item.lastPathComponent.contains("-lecturenote-json-") && !badFiles.contains(item.lastPathComponent) {
+                do {
+                    let info = try item.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                    guard info.isRegularFile == true, info.isSymbolicLink != true, (info.fileSize ?? Int.max) <= maxEnvelopeBytes else { throw CampusNotesError.invalid }
+                    let envelope = try JSONDecoder().decode(CampusProgressEnvelope.self, from: Data(contentsOf: item))
+                    let value = try JSONDecoder().decode(CampusLectureTextRecord.self, from: envelope.data)
+                    guard valid(value), value.id == envelope.documentID, envelope.version.kind == "lecturenote",
+                          envelope.version.ext == "json", envelope.version.date == value.date,
+                          envelope.version.digest == CampusProgress.hash(envelope.data),
+                          filename(value, data: envelope.data) == item.lastPathComponent,
+                          try bytes(value) == envelope.data else { throw CampusNotesError.invalid }
+                    if let old = next.records[value.id] {
+                        let oldDigest = CampusProgress.hash(try bytes(old))
+                        let newer = value.date > old.date || (value.date == old.date && envelope.version.digest > oldDigest)
+                        if newer {
+                            if old.text != value.text { preserve(old, in: &next) }
+                            next.records[value.id] = value
+                        } else if old.text != value.text { preserve(value, in: &next) }
+                    } else { next.records[value.id] = value }
+                    accepted.append(item)
+                } catch {
+                    badFiles.insert(item.lastPathComponent)
+                    warning = "A lecture note transfer was invalid. Existing notes were kept."
+                }
+            }
+            if next.records != saved.records || next.recovered != saved.recovered { try commit(next) }
+            for record in saved.records.values { try publish(record, outbox: outbox) }
+            for item in accepted { try fm.removeItem(at: item) }
+        } catch { warning = "Lecture note USB sync failed: " + error.localizedDescription }
+    }
+}
+
+@MainActor struct CampusLectureNoteHistory: View {
+    let lectureID: Int
+    let scope: String
+    @ObservedObject private var notes = CampusLectureTextStore.shared
+    @State private var selected: String?
+    var body: some View {
+        let recovered = notes.recoveredTexts(lectureID, scope: scope)
+        if !recovered.isEmpty {
+            Menu {
+                ForEach(Array(recovered.enumerated()), id: \.offset) { i, text in
+                    Button("Previous version \(i + 1)") { selected = text }
+                }
+            } label: { Label("Previous versions", systemImage: "clock.arrow.circlepath") }
+            .sheet(isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } })) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Previous lecture note").font(.headline)
+                    ScrollView { Text(selected ?? "").frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled) }
+                    if let selected {
+                        ShareLink(item: selected) { Label("Share or copy", systemImage: "square.and.arrow.up") }
+                    }
+                    Button("Done") { selected = nil }.buttonStyle(.borderedProminent)
+                }.padding(20).frame(minWidth: 280, minHeight: 240)
+            }
+        }
     }
 }

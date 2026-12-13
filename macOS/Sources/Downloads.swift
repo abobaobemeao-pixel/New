@@ -32,7 +32,7 @@ struct OfflineLecture: Codable, Identifiable {
 
 enum OfflineError: LocalizedError {
     case unavailable, invalidMedia, badResponse, unsupportedStream, assemblyFailed, presentationUnavailable, liveLecture, streamMismatch
-    case missingHelper, remuxFailed(Int), http(Int), invalidPlaylist, incompletePlaylist
+    case missingHelper, remuxFailed(Int32), http(Int), invalidPlaylist, incompletePlaylist
     var errorDescription: String? {
         switch self {
         case .missingHelper: return "The media helper is missing. Reinstall the packaged CampusStream app."

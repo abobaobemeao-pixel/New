@@ -20,7 +20,8 @@ jobs:
         run: |
           plutil -lint macOS/LectureStreamMac.xcodeproj/project.pbxproj
           xcodebuild -list -project macOS/LectureStreamMac.xcodeproj
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: media-cache
         with:
           path: |
             macOS/build/remux/ffmpeg
@@ -30,6 +31,15 @@ jobs:
           key: remux-arm64-${{ hashFiles('macOS/build-remux.sh') }}
       - name: Build offline media helper
         run: bash macOS/build-remux.sh
+      - uses: actions/cache/save@v4
+        if: steps.media-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            macOS/build/remux/ffmpeg
+            macOS/build/remux/source.tar.gz
+            macOS/build/remux/COPYING.LGPLv2.1
+            macOS/build/remux/ready
+          key: ${{ steps.media-cache.outputs.cache-primary-key }}
       - name: Package editable Mac source
         run: |
           mkdir -p "$RUNNER_TEMP/CampusStream-Xcode"

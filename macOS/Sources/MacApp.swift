@@ -436,7 +436,13 @@ private struct MacDownloadDialog: View {
         defer { loading = false }
         do { choices = try await downloads.options(for: video, api: store.api) }
         catch is CancellationError { return }
-        catch { self.error = "No authorized presentation download is available, or TUM Live could not be reached. Sign in if needed and retry." }
+        catch {
+            if let reason = error as? OfflineError { self.error = reason.localizedDescription }
+            else {
+                let diagnostic = error as NSError
+                self.error = "Could not check presentation download availability (\(diagnostic.domain), code \(diagnostic.code)). Sign in if needed and retry."
+            }
+        }
     }
 }
 

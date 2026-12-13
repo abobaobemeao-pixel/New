@@ -16,11 +16,12 @@ struct CampusRoot: View {
                             Text("CampusStream").font(.largeTitle.bold())
                             Text("What do you want to open?").font(.title3).foregroundStyle(.secondary)
                         }
+                        CampusUniversityAccountCard()
                         service(title: "TUM Live", detail: "Live lectures, recordings, watch later and offline video", icon: "play.rectangle.fill", color: .blue) { area = .live }
                         service(title: "TUM Moodle", detail: "My courses, slides, exercises and course materials", icon: "books.vertical.fill", color: .orange) { area = .moodle }
                         HStack(alignment: .top, spacing: 10) {
                             Image(systemName: "lock.shield").font(.title2).foregroundStyle(.secondary)
-                            Text("Both services use their official university sign-in. No credentials are collected by CampusStream.").font(.footnote).foregroundStyle(.secondary)
+                            Text("Both services use their official university sign-in. Remembered credentials remain in Apple Keychain.").font(.footnote).foregroundStyle(.secondary)
                         }
                         Text("Independent student app · Not an official TUM product").font(.caption2).foregroundStyle(.secondary)
                     }.padding(22).frame(maxWidth: 620)

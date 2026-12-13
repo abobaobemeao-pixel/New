@@ -140,6 +140,52 @@ struct MoodleFile: Identifiable {
     @Published private(set) var courseTitle: String?
     @Published private(set) var indexReady = false
     @Published private(set) var signingIn = false
+    @Published private(set) var automaticSignInPending = false
+    private var automaticSignInSuppressed = false
+    private var automaticSignInAttempted = false
+    private var automaticMoodleRedirected = false
+    private var automaticSignInTimeout: Task<Void, Never>?
+    private func startAutomaticSignIn() {
+        guard CampusUniversityAccount.shared.remembered, !automaticSignInSuppressed, !automaticSignInPending else { return }
+        automaticSignInPending = true
+        automaticSignInTimeout = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 20_000_000_000)
+            guard !Task.isCancelled else { return }
+            self?.showManualSignIn()
+        }
+    }
+    func showManualSignIn() {
+        automaticSignInPending = false
+        automaticSignInSuppressed = true
+        automaticSignInTimeout?.cancel(); automaticSignInTimeout = nil
+    }
+    private func finishAutomaticSignIn() {
+        automaticSignInPending = false
+        automaticSignInSuppressed = false
+        automaticSignInAttempted = false
+        automaticMoodleRedirected = false
+        automaticSignInTimeout?.cancel(); automaticSignInTimeout = nil
+    }
+    private func attemptAutomaticSignIn(_ web: WKWebView) {
+        guard automaticSignInPending, let url = web.url else { return }
+        // This is the official TUM LOGIN link published on Moodle's login page.
+        // Never submit the saved password to Moodle itself.
+        if isMoodle(url), url.path == "/login/index.php", !automaticMoodleRedirected {
+            automaticMoodleRedirected = true
+            let target = URL(string: "https://www.moodle.tum.de/Shibboleth.sso/Login?providerId=https%3A%2F%2Ftumidp.lrz.de%2Fidp%2Fshibboleth&target=https%3A%2F%2Fwww.moodle.tum.de%2Fauth%2Fshibboleth%2Findex.php")!
+            currentNavigation = web.load(URLRequest(url: target))
+            return
+        }
+        guard !automaticSignInAttempted, CampusUniversityAccount.trustedIdentityPage(url) else {
+            showManualSignIn(); return
+        }
+        automaticSignInAttempted = true
+        Task { [weak self, weak web] in
+            guard let self, let web, self.automaticSignInPending else { return }
+            let submitted = await CampusUniversityAccount.shared.submitOfficialLogin(in: web)
+            if !submitted, self.automaticSignInPending { self.showManualSignIn() }
+        }
+    }
     @Published private(set) var indexedMaterials: [MoodleLink] = []
     @Published private(set) var indexing = false
     @Published private(set) var indexIncomplete = false
@@ -1007,6 +1053,7 @@ struct MoodleFile: Identifiable {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         updateNavigation()
         if authenticationPage(webView.url) {
+            startAutomaticSignIn()
             indexTicket += 1
             courseIndexTask?.cancel(); folderWorker?.cancel(); indexing = false
             pageCache.removeAll(); courseIndexes.removeAll(); completeIndexes.removeAll()
@@ -1028,8 +1075,10 @@ struct MoodleFile: Identifiable {
         if signingIn {
             title = "University sign-in"
             nativeMode = false
+            attemptAutomaticSignIn(webView)
             return
         }
+        finishAutomaticSignIn()
         if isMoodle(webView.url) {
             if !downloading { requestedNoteSource = nil }
             if browsingActivity {
@@ -1054,6 +1103,7 @@ struct MoodleFile: Identifiable {
         let ns = error as NSError
         if downloading || (ns.domain == "WebKitErrorDomain" && ns.code == 102) || ns.code == NSURLErrorCancelled { return }
         loading = false
+        if automaticSignInPending { showManualSignIn() }
         updateNavigation()
         if (error as NSError).code != NSURLErrorCancelled && (error as NSError).code != 102 {
             pendingVisibility = nil; visibilityBusy = false
@@ -1130,6 +1180,9 @@ struct MoodleFile: Identifiable {
     func resetSession() async {
         guard !resetting else { return }
         resetting = true
+        showManualSignIn()
+        // Explicit sign-out must not silently sign the user back in.
+        try? CampusUniversityAccount.shared.forget()
         cancelInlineFolders()
         scanTask?.cancel()
         scanGeneration += 1
@@ -1441,9 +1494,16 @@ struct MacMoodleWorkspace: View {
             Divider()
             ZStack {
                 MoodleWebSurface(model: model)
-                    .opacity(model.nativeMode || offlineMode || showExternal ? 0 : 1)
-                    .allowsHitTesting(!model.nativeMode && !offlineMode && !showExternal)
-                    .accessibilityHidden(model.nativeMode || offlineMode || showExternal)
+                    .opacity(model.nativeMode || offlineMode || showExternal || model.automaticSignInPending ? 0 : 1)
+                    .allowsHitTesting(!model.nativeMode && !offlineMode && !showExternal && !model.automaticSignInPending)
+                    .accessibilityHidden(model.nativeMode || offlineMode || showExternal || model.automaticSignInPending)
+                if model.automaticSignInPending && !offlineMode && !showExternal {
+                    VStack(spacing: 16) {
+                        ProgressView()
+                        Text("Signing in securely…")
+                        Button("Use manual sign-in") { model.showManualSignIn() }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
                 if model.nativeMode || offlineMode || showExternal {
                     GeometryReader { geometry in
                         let showSidebar = !hideMaterialSidebar || model.preview == nil

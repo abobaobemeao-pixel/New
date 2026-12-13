@@ -78,33 +78,13 @@ struct SemesterMenu: View {
     }
 }
 struct VideoCard: View {
-    @EnvironmentObject var store: Store
     let video: Video
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Button { store.open(video) } label: {
-                VStack(alignment: .leading, spacing: 10) {
-                    ZStack(alignment: .bottomTrailing) {
-                        RoundedRectangle(cornerRadius: 16).fill(LinearGradient(colors: [Color(red: 0.08, green: 0.19, blue: 0.38), Color(red: 0.12, green: 0.38, blue: 0.62)], startPoint: .topLeading, endPoint: .bottomTrailing))
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("LECTURESTREAM").font(.system(size: 10, weight: .heavy, design: .monospaced)).tracking(2).foregroundStyle(.white.opacity(0.7))
-                            Text(video.courseName).font(.title2.bold()).lineLimit(3).foregroundStyle(.white)
-                            Spacer(minLength: 3)
-                            Image(systemName: "play.circle.fill").font(.system(size: 35)).foregroundStyle(.white)
-                        }.padding(18).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                        if video.lecture.liveNow == true { Text("● LIVE").font(.caption2.bold()).padding(7).background(.red, in: RoundedRectangle(cornerRadius: 5)).foregroundStyle(.white).padding(12) }
-                        else if let duration = video.lecture.durationText { Text(duration).font(.caption.bold().monospacedDigit()).padding(6).background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 5)).foregroundStyle(.white).padding(12) }
-                    }.aspectRatio(16/9, contentMode: .fit)
-                    Text(video.lecture.title).font(.headline).foregroundStyle(.primary).lineLimit(2)
-                    Text(video.courseName).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
-                }.frame(maxWidth: .infinity, alignment: .leading)
-            }.buttonStyle(.plain)
-            HStack {
-                if let date = video.lecture.date { Text(date.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary) }
-                Spacer()
-                Button { store.toggle(video) } label: { Image(systemName: store.isSaved(video) ? "bookmark.fill" : "bookmark").font(.subheadline).frame(width: 44, height: 36) }.accessibilityLabel(store.isSaved(video) ? "Remove saved lecture" : "Save lecture")
-            }
-        }.padding(.horizontal)
+        VideoRow(video: video)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12))
+            .padding(.horizontal, 16)
     }
 }
 struct ErrorBanner: View {

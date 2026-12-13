@@ -30,7 +30,7 @@ struct CourseDetail: View {
     @State private var loading = false
     var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 8) {
                 Text(course.name).font(.title.bold()).padding(.horizontal)
                 if loading { ProgressView("Loading recordings…").frame(maxWidth: .infinity) }
                 if let failure { VStack(alignment: .leading) { Text(failure).font(.footnote); Button("Retry") { Task { await load() } } }.padding(.horizontal) }
@@ -61,7 +61,34 @@ struct SearchView: View {
 struct VideoRow: View {
     @EnvironmentObject var store: Store
     let video: Video
-    var body: some View { Button { store.open(video) } label: { HStack(spacing: 12) { Image(systemName: "play.rectangle.fill").font(.title2).foregroundStyle(.tint).frame(width: 60, height: 45).background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8)); VStack(alignment: .leading, spacing: 4) { Text(video.lecture.title).font(.subheadline.bold()).foregroundStyle(.primary).lineLimit(2); Text(video.courseName).font(.caption).foregroundStyle(.secondary).lineLimit(1) }; Spacer(); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) } }.buttonStyle(.plain) }
+    var body: some View {
+        HStack(spacing: 8) {
+            Button { store.open(video) } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "play.circle.fill")
+                        .font(.system(size: 30)).foregroundStyle(Color.accentColor)
+                        .frame(width: 40, height: 44)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(video.lecture.title).font(.subheadline.bold()).foregroundStyle(.primary).lineLimit(3)
+                        Text(video.courseName).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        if let date = video.lecture.date {
+                            Text(date.formatted(date: .abbreviated, time: .omitted)).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 8)
+                    if video.lecture.liveNow == true {
+                        Text("LIVE").font(.caption2.bold()).foregroundStyle(.red)
+                    } else if let duration = video.lecture.durationText {
+                        Text(duration).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Button { store.toggle(video) } label: {
+                Image(systemName: store.isSaved(video) ? "bookmark.fill" : "bookmark")
+                    .foregroundStyle(Color.accentColor).frame(width: 44, height: 44)
+            }.buttonStyle(.borderless).accessibilityLabel(store.isSaved(video) ? "Remove saved lecture" : "Save lecture")
+        }.padding(.vertical, 3)
+    }
 }
 struct LibraryView: View {
     @EnvironmentObject var store: Store

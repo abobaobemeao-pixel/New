@@ -425,7 +425,7 @@ private struct MacDownloadDialog: View {
                         }
                     }.frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Text("Choose Assemble stream (MP4) to combine video pieces using native macOS media tools. Keep CampusStream running until the download finishes.").font(.caption).foregroundStyle(.secondary)
+                Text("Only the presentation video is downloaded, including its audio when available. Keep CampusStream running until the download finishes.").font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
@@ -436,7 +436,7 @@ private struct MacDownloadDialog: View {
         defer { loading = false }
         do { choices = try await downloads.options(for: video, api: store.api) }
         catch is CancellationError { return }
-        catch { self.error = "No authorized download is available, or TUM Live could not be reached. Sign in if needed and retry." }
+        catch { self.error = "No authorized presentation download is available, or TUM Live could not be reached. Sign in if needed and retry." }
     }
 }
 

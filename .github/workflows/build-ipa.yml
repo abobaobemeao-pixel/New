@@ -1,14 +1,14 @@
 name: Build LectureStream IPA
 on:
   push:
-    branches: [campusstream-apple]
+    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
   build:
     runs-on: macos-15-intel
-    timeout-minutes: 60
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version

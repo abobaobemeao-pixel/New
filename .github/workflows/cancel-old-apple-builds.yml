@@ -1,0 +1,22 @@
+name: Cancel superseded Apple builds
+on:
+  push:
+    branches: [campusstream-apple]
+    paths: ['.github/workflows/cancel-old-apple-builds.yml']
+permissions:
+  actions: write
+  contents: read
+jobs:
+  cancel:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cancel the two superseded runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for id in 49141918316 49141923144; do
+            status=$(gh api repos/${{ github.repository }}/actions/runs/$id --jq .status)
+            if [ "$status" != completed ]; then
+              gh api -X POST repos/${{ github.repository }}/actions/runs/$id/cancel
+            fi
+          done

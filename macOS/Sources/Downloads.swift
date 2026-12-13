@@ -65,6 +65,9 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     @Published private(set) var activeVideo: Video?
     @Published private(set) var progress: Double?
     @Published private(set) var message: String?
+    @Published private(set) var phase: String = ""
+    @Published private(set) var lastAttemptID: Int?
+    @Published private(set) var failed = false
     private var transfer: Task<Void, Never>?
     private var token = UUID()
 
@@ -78,6 +81,9 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         guard scope != next else { return }
         cancel()
         message = nil
+        lastAttemptID = nil
+        failed = false
+        phase = ""
         scope = next
         UserDefaults.standard.set(next, forKey: "offline.lastScope")
         restore()
@@ -131,6 +137,9 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         guard activeVideo == nil else { message = OfflineError.busy.localizedDescription; return }
         let ticket = UUID()
         token = ticket
+        lastAttemptID = video.id
+        failed = false
+        phase = "Checking download permission and refreshing URL"
         activeVideo = video.localCopy
         progress = nil
         message = nil
@@ -142,6 +151,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     func cancel() {
         token = UUID()
         transfer?.cancel()
+        if activeVideo != nil { message = "Download cancelled."; failed = false; phase = "" }
         transfer = nil
         activeVideo = nil
         progress = nil
@@ -161,6 +171,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             try Task.checkCancellation()
             guard token == ticket else { return }
 
+            phase = "Preparing download session"
             let configuration = URLSessionConfiguration.ephemeral
             configuration.urlCache = nil
             configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -194,6 +205,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             if option.streamAssembly == true || url.pathExtension.lowercased() == "m3u8" {
                 try await assemble(url: url, destination: destination, session: session, cookies: cookies, ticket: ticket)
             } else {
+                phase = "Downloading presentation file"
                 let (temporary, response) = try await session.download(for: URLRequest(url: url), delegate: delegate)
                 defer { try? FileManager.default.removeItem(at: temporary) }
                 try Task.checkCancellation()
@@ -209,6 +221,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
                 }
             }
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
+            phase = "Validating downloaded MP4"
             let asset = AVURLAsset(url: destination)
             let playable = try await asset.load(.isPlayable)
             let tracks = try await asset.loadTracks(withMediaType: .video)
@@ -224,6 +237,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             items.insert(OfflineLecture(video: video.localCopy, variant: option.friendlyName, filename: filename, bytes: bytes), at: 0)
             save()
             completed = true
+            phase = ""
             message = "Download complete."
         } catch is CancellationError {
             return
@@ -231,7 +245,9 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             if token == ticket {
                 // Avoid leaking signed URLs in error messages.
                 let diagnostic = error as NSError
-                message = (error as? OfflineError)?.localizedDescription ?? "Download failed (\(diagnostic.domain), code \(diagnostic.code)). Check internet, storage and sign-in."
+                failed = true
+                let reason = (error as? OfflineError)?.localizedDescription ?? "\(diagnostic.domain), code \(diagnostic.code)"
+                message = "\(phase): \(reason)"
             }
         }
     }
@@ -275,6 +291,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             guard lines.first == "#EXTM3U", !lines.contains(where: { $0.hasPrefix("#EXT-X-SESSION-KEY") || ($0.hasPrefix("#EXT-X-KEY:") && attributes($0, "METHOD") != "NONE") }) else { throw OfflineError.unsupportedStream }
             return (lines, final)
         }
+        if token == ticket { phase = "Reading HLS playlist" }
         var media = try await playlist(url)
         var audio: ([String], URL)?
         if media.0.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") }) {
@@ -292,6 +309,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         guard playlists.allSatisfy({ $0.0.contains("#EXT-X-ENDLIST") && !$0.0.contains(where: { $0.hasPrefix("#EXT-X-STREAM-INF:") || $0.hasPrefix("#EXT-X-GAP") }) }) else { throw OfflineError.unsupportedStream }
         let total = playlists.reduce(0) { $0 + $1.0.filter { !$0.hasPrefix("#") || $0.hasPrefix("#EXT-X-MAP:") }.count }
         guard total > 0 else { throw OfflineError.unsupportedStream }
+        if token == ticket { phase = "Downloading HLS segments" }
         var done = 0
         var cached: [URL: String] = [:]
         func fetch(_ uri: String, base: URL) async throws -> String {
@@ -355,6 +373,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             assets.append(AVURLAsset(url: joined))
         }
         try Task.checkCancellation()
+        if token == ticket { phase = "Assembling video and audio tracks" }
         let composition = AVMutableComposition()
         func insert(_ asset: AVURLAsset, type: AVMediaType, required: Bool) async throws {
             guard let source = try await asset.loadTracks(withMediaType: type).first else {
@@ -369,6 +388,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         try await insert(assets[0], type: .video, required: true)
         try await insert(assets.last!, type: .audio, required: audio != nil)
         guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough), exporter.supportedFileTypes.contains(.mp4) else { throw OfflineError.unsupportedStream }
+        if token == ticket { phase = "Exporting MP4" }
         exporter.outputURL = destination
         exporter.outputFileType = .mp4
         exporter.shouldOptimizeForNetworkUse = true
@@ -379,7 +399,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             }
             try Task.checkCancellation()
         }, onCancel: { exporter.cancelExport() })
-        guard exporter.status == .completed else { throw OfflineError.assemblyFailed }
+        guard exporter.status == .completed else { throw exporter.error ?? OfflineError.assemblyFailed }
         if token == ticket { progress = 1 }
     }
     func remove(_ item: OfflineLecture) {

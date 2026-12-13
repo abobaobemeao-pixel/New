@@ -85,13 +85,20 @@ import WebKit
         const p = passwords[0], form = p.form;
         if (!form || form.method.toLowerCase() !== 'post') return false;
         if (document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[name*="captcha" i], iframe[src*="captcha" i]')) return false;
-        const u = Array.from(form.querySelectorAll('input[name="j_username"], input[name="username"], input[autocomplete="username"]')).filter(visible);
+        const named = Array.from(form.querySelectorAll('input[name="j_username"], input[name="username"], input[autocomplete="username"], input[id="username"], input[id="j_username"]')).filter(visible);
+        const u = named.length ? named : Array.from(form.querySelectorAll('input[type="text"], input[type="email"], input:not([type])')).filter(visible);
         if (u.length !== 1 || !['text','email'].includes(u[0].type)) return false;
         const action = new URL(form.action, location.href);
         if (action.origin !== location.origin || !action.pathname.startsWith('/idp/profile/')) return false;
         if (form.target && form.target !== '_self') return false;
         const buttons = Array.from(form.querySelectorAll('button[type="submit"],input[type="submit"],button:not([type])')).filter(visible);
-        const submit = buttons.find(b => b.name === '_eventId_proceed') || (buttons.length === 1 ? buttons[0] : null);
+        // TUM's current form offers LOGIN and PASSKEY side by side.
+        // Select the password login only; never activate a passkey control.
+        const label = b => (b.value || b.innerText || b.textContent || b.getAttribute('aria-label') || '').trim().toLowerCase();
+        const passwordButtons = buttons.filter(b => !/passkey|webauthn|security key/i.test([label(b), b.name, b.id].join(' ')));
+        const explicit = passwordButtons.filter(b => /^(login|anmelden|sign in|log in)$/.test(label(b)));
+        const proceed = passwordButtons.filter(b => b.name === '_eventId_proceed');
+        const submit = explicit.length === 1 ? explicit[0] : proceed.length === 1 ? proceed[0] : passwordButtons.length === 1 ? passwordButtons[0] : null;
         if (!submit) return false;
         if (submit.hasAttribute('formaction')) {
             const target = new URL(submit.getAttribute('formaction'), location.href);
@@ -99,8 +106,13 @@ import WebKit
         }
         if (submit.hasAttribute('formmethod') && submit.formMethod.toLowerCase() !== 'post') return false;
         if (submit.hasAttribute('formtarget') && submit.formTarget !== '_self') return false;
-        if (u[0].value || p.value) return false;
-        u[0].value = username; p.value = password;
+        if (p.value || (u[0].value && u[0].value !== username)) return false;
+        const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        setValue.call(u[0], username); setValue.call(p, password);
+        for (const field of [u[0], p]) {
+            field.dispatchEvent(new Event('input', {bubbles:true}));
+            field.dispatchEvent(new Event('change', {bubbles:true}));
+        }
         form.requestSubmit(submit);
         return true;
         """#

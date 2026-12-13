@@ -640,12 +640,13 @@ struct MoodleFile: Identifiable {
           const pageURL = new URL(location.href);
           const tabPage = false; // worker substitutes true only when reading a selected tab
           const selectedSection = tabPage ? document.getElementById('section-' + pageURL.searchParams.get('section')) : null;
-          const tabSelector = '.nav-tabs a[href], .tabtree a[href], [role="tablist"] a[href], .onetopic a[href], .format-onetopic .nav-link[href]';
+          const tabSelector = '.nav-tabs a[href], .tabtree a[href], [role="tablist"] a[href], .onetopic a[href], .onetopic-tabs a[href], .format-onetopic .nav-link[href], .tabs a[href], .tabrow0 a[href], a[role="tab"][href], .course-tabs a[href], #onetopic-tabs a[href]';
           const tabs = [];
           if (path === '/course/view.php') {
-            for (const a of root.querySelectorAll(tabSelector)) {
+            for (const a of document.querySelectorAll(tabSelector + ', a[href*="/course/view.php"][href*="section="]')) {
+              if (a.closest('.drawer, #course-index, #courseindex, .courseindex, .breadcrumb, .activity-navigation, .section-navigation')) continue;
               let u; try { u = new URL(a.href, location.href); } catch { continue; }
-              if (u.origin !== location.origin || u.searchParams.has('sesskey') || u.searchParams.has('edit')) continue;
+              if (u.protocol !== 'https:' || !['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname) || u.username || u.password || (u.port && u.port !== '443') || u.searchParams.has('sesskey') || u.searchParams.has('edit')) continue;
               const n = u.searchParams.get('section');
               const sameCourse = u.pathname === '/course/view.php' && u.searchParams.get('id') === pageURL.searchParams.get('id');
               if (sameCourse && n !== null && /^\d+$/.test(n)) {
@@ -658,7 +659,7 @@ struct MoodleFile: Identifiable {
                 u.search = '?id=' + u.searchParams.get('id');
               } else { continue; }
               u.hash = '';
-              const title = clean(a.innerText || a.textContent || a.getAttribute('aria-label'));
+              const title = clean(a.innerText || a.textContent || a.getAttribute('aria-label')).replace(/^(?:Einklappen|Ausklappen|Collapse|Expand)\s+/i,'');
               if (!title || title.length > 200 || tabs.some(t => t.url === u.href)) continue;
               tabs.push({title,url:u.href,section:'Course tabs',hidden:null,visibilityAction:null});
             }
@@ -843,8 +844,22 @@ struct MoodleFile: Identifiable {
                 else candidates.push(el);
               }
             }
-            const unique = [...new Set(candidates)];
-            const boxes = unique.filter(el => !unique.some(other => other !== el && other.contains(el)));
+            // Real course activity lists are not description blocks. Keep their
+            // material links as independent native rows instead of flattening them.
+            const activityLink = 'a[href*="/mod/"][href*="/view.php"], a[href*="/pluginfile.php/"]';
+            const usable = [...new Set(candidates)].filter(el => {
+              if (el.closest('.activity:not(.modtype_label):not([data-modname="label"]):not([data-modtype="label"])')) return false;
+              if (el.matches('.section, .course-section, [data-for="section"], .section.main, ul.section, .activity-list')) return false;
+              if (el.querySelector('.activity, [data-for="cmitem"], .activity-item')) return false;
+              // A link-only paragraph/list is already represented by the native row.
+              if (el.querySelector(activityLink)) {
+                const copy = el.cloneNode(true);
+                copy.querySelectorAll(activityLink).forEach(a => a.remove());
+                if (clean(copy.textContent).length < 12 || el.matches('ul, ol')) return false;
+              }
+              return true;
+            });
+            const boxes = usable.filter(el => !usable.some(other => other !== el && other.contains(el)));
             let n = 0;
             for (const box of boxes) {
               if (output.length >= 1000 || n >= 150) break;
@@ -852,12 +867,18 @@ struct MoodleFile: Identifiable {
               // the course UI. Their authorized text is still present in DOM.
               // Never include explicitly hidden/restricted activities.
               if (box.closest('.editing, .availabilityinfo, .activity-hidden, .hiddenactivity, .activity.hidden, .activity.stealth')) continue;
+              if (selectedSection && !selectedSection.contains(box)) continue;
               const blocks = [];
               const tags = 'h1,h2,h3,h4,h5,h6,p,li,pre,blockquote';
               const elements = (box.matches(tags) ? [box] : Array.from(box.querySelectorAll(tags)))
                 .filter(el => !el.closest('script,style,form,nav,.activityname,.availabilityinfo,.activity-information,.section-title,[data-for="section_title"],.activity-hidden,.hiddenactivity') &&
                   !el.querySelector(tags));
               for (const el of elements.slice(0,200)) {
+                if (el.querySelector(activityLink)) {
+                  const copy = el.cloneNode(true);
+                  copy.querySelectorAll(activityLink).forEach(a => a.remove());
+                  if (clean(copy.textContent).length < 12) continue;
+                }
                 const text = (el.innerText || el.textContent || '').trim().slice(0,10000);
                 if (!text) continue;
                 blocks.push({style:/^H[1-6]$/.test(el.tagName) ? 'heading' : el.tagName === 'LI' ? 'bullet' : el.tagName === 'PRE' ? 'code' : 'paragraph',text});
@@ -881,6 +902,11 @@ struct MoodleFile: Identifiable {
                     (path !== '/course/view.php' || a.closest('.section-navigation, .sectionnavigation, nav, [role=navigation]'))) continue;
                 const label = clean(a.innerText || a.textContent || a.getAttribute('title') || u.hostname);
                 if (!label) continue;
+                if (['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname) &&
+                    (/^\/mod\/[a-z_]+\/view\.php$/.test(u.pathname) || u.pathname.startsWith('/pluginfile.php/'))) {
+                  add(a, u.href, label);
+                  continue;
+                }
                 refSeen.add(u.href); references.push({title:label.slice(0,500),url:u.href});
               }
               const sec = box.closest('li.section, .course-section, [data-for="section"], [id^="section-"]');
@@ -1449,7 +1475,7 @@ struct MacMoodleWorkspace: View {
             guard let course = model.currentCourse else { return [] }
             return importedPDFs.folders(course: course.url, parent: item.url) + importedPDFs.links(course: course.url, folder: item.url)
         }
-        let local = ownedSectionItems(item)
+        let local = item.isCourseTab ? [] : ownedSectionItems(item)
         let remote: [MoodleLink]?
         if let saved = currentSaved, let page = offline.page(item.url, in: saved), !offline.online { remote = page }
         else if let children = model.inlineChildren(item.url) { remote = children }
@@ -1549,7 +1575,7 @@ struct MacMoodleWorkspace: View {
             let items = groups[name] ?? []
             let personal = items.filter(\.isPersonalFolder)
             let remaining = items.filter { !$0.isPersonalFolder }
-            return (name, personal + remaining.filter { $0.note != nil } + remaining.filter { $0.note == nil })
+            return (name, personal + remaining)
         }
     }
     var body: some View {

@@ -33,7 +33,10 @@ struct RootView: View {
                 } label: { Label(tab, systemImage: "chevron.down").font(.subheadline.bold()) }
                 Text("TUM Live").font(.subheadline.bold())
             }.padding(.horizontal).padding(.vertical, 8).background(.bar)
-        }.task { await store.start() }
+        }.task {
+            await store.start()
+            if store.account == nil && CampusUniversityAccount.shared.remembered { store.showLogin = true }
+        }
         .sheet(isPresented: $store.showLogin) { LoginScreen() }
         .fullScreenCover(item: $store.player, onDismiss: { playback.stop() }) { video in
             PlayerScreen(playback: playback, video: video, moodle: moodle)

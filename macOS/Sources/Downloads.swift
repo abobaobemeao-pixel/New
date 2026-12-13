@@ -22,10 +22,14 @@ struct OfflineLecture: Codable, Identifiable {
     let bytes: Int64
     var id: Int { video.id }
 }
-private enum OfflineError: LocalizedError {
-    case unavailable, invalidMedia, badResponse, busy, unsupportedStream, assemblyFailed, presentationUnavailable
+enum OfflineError: LocalizedError {
+    case unavailable, invalidMedia, badResponse, busy, unsupportedStream, assemblyFailed, presentationUnavailable, downloadsDisabled, permissionUnknown, liveLecture, streamMismatch
     var errorDescription: String? {
         switch self {
+        case .downloadsDisabled: return "TUM Live has disabled downloads for this course. Playback permission is not download permission."
+        case .permissionUnknown: return "TUM Live did not confirm download permission for this course."
+        case .liveLecture: return "The lecture is still live. Only completed recordings can be downloaded."
+        case .streamMismatch: return "TUM Live returned a different lecture ID. Reload the lecture and retry."
         case .presentationUnavailable: return "No presentation-only download or stream is available for this lecture."
         case .unavailable: return "Downloads are not available for this lecture or your current TUM session."
         case .invalidMedia: return "The server did not return a playable video file."
@@ -94,8 +98,10 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     }
     func options(for video: Video, api: TUMAPI) async throws -> [DownloadOption] {
         let result: DownloadDetails = try await api.get("streams/\(video.courseSlug)/\(video.id)")
-        guard result.course.downloadsEnabled == true, result.stream.liveNow != true,
-              result.stream.id == nil || result.stream.id == video.id else { throw OfflineError.unavailable }
+        if let id = result.stream.id, id != video.id { throw OfflineError.streamMismatch }
+        if result.stream.liveNow == true || video.lecture.liveNow == true { throw OfflineError.liveLecture }
+        guard let enabled = result.course.downloadsEnabled else { throw OfflineError.permissionUnknown }
+        guard enabled else { throw OfflineError.downloadsDisabled }
         // Only offer the presentation feed; never fall back to camera or combined video.
         let direct = (result.stream.downloads ?? []).filter {
             let name = $0.friendlyName.lowercased()

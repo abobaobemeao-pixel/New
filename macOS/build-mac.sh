@@ -34,7 +34,15 @@ test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Content
 test "$(xcrun lipo -archs "$app/Contents/MacOS/CampusStream")" = arm64
 xcrun swiftc -swift-version 5 Sources/Models.swift Sources/Downloads.swift Tests/DownloadChecks.swift -o build/DownloadChecks
 base64 -D -i Tests/lecture.ts.b64 -o build/lecture.ts
-build/DownloadChecks "$app/Contents/Helpers/ffmpeg" "$PWD/build/lecture.ts"
+helper="$app/Contents/Helpers/ffmpeg"
+test "$(xcrun lipo -archs "$helper")" = arm64
+xcrun vtool -show-build "$helper" | grep -E 'minos 14\.5(\.0)?$'
+if [[ "$(uname -m)" != arm64 ]]; then
+  # Exercise the same FFmpeg revision natively without shipping the test binary.
+  bash build-remux.sh host
+  helper="$PWD/build/remux-host/ffmpeg"
+fi
+build/DownloadChecks "$helper" "$PWD/build/lecture.ts"
 mkdir -p build/FFmpeg-source
 cp build/remux/source.tar.gz build/remux/COPYING.LGPLv2.1 build-remux.sh build/FFmpeg-source/
 rm -rf build/stage build/CampusStream-macOS.dmg build/CampusStream-macOS.zip

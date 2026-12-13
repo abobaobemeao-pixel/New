@@ -258,7 +258,9 @@ struct MoodleFile: Identifiable {
     }
     func openOfflineFile(_ url: URL, source: URL? = nil) {
         notice = nil
-        preview = MoodleFile(url: url, source: source)
+        let original = MoodleFile(url: url, source: source)
+        lastFile = original
+        preview = CampusStudyPDF.preferred(original)
     }
     func showCachedCourse(_ course: MoodleLink, materials: [MoodleLink], loadOnline: Bool) {
         scanTask?.cancel()
@@ -394,8 +396,17 @@ struct MoodleFile: Identifiable {
         }
     }
     func calendar() { open(URL(string: "https://www.moodle.tum.de/calendar/view.php?view=upcoming")!) }
+    @discardableResult
+    func openSavedAnnotation(_ url: URL) -> Bool {
+        guard !resetting, allowed(url), let annotated = CampusStudyPDF.savedAnnotation(for: url) else { return false }
+        lastFile = annotated
+        preview = annotated
+        notice = nil
+        return true
+    }
     func open(_ url: URL) {
         guard !resetting, allowed(url) else { notice = "This link is outside the approved TUM / LRZ domains."; return }
+        if openSavedAnnotation(url) { return }
         let path = url.path
         if path == "/course/view.php" {
             if selectedCourseURL != url {
@@ -993,7 +1004,7 @@ struct MoodleFile: Identifiable {
             links = previousLinks; title = previousTitle; filters = previousFilters
             pendingMaterial = false; indexReady = true; nativeMode = true
         }
-        preview = item
+        preview = CampusStudyPDF.preferred(item)
         notice = nil
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
@@ -1209,7 +1220,7 @@ struct MacMoodleWorkspace: View {
                     Button("Official Moodle page") { model.showPage() }
                     Button("Manage hidden courses on Moodle") { model.manageHiddenOnWebsite() }
                     Button("Calendar") { model.calendar() }
-                    if let file = model.lastFile { Button("Last opened document") { model.preview = file } }
+                    if let file = model.lastFile { Button("Last opened document") { model.preview = CampusStudyPDF.preferred(file) } }
                     Divider()
                     Button("Clear Moodle session", role: .destructive) { confirmReset = true }
                 } label: { Image(systemName: "ellipsis.circle") }
@@ -1311,6 +1322,7 @@ struct MacMoodleWorkspace: View {
             return
         }
         if item.note != nil { return }
+        if model.openSavedAnnotation(item.url) { return }
         if item.isFolder && !offline.online, let saved = currentSaved {
             if let children = offline.page(item.url, in: saved) {
                 search = ""; model.showCachedFolder(item, materials: children)
@@ -1614,6 +1626,9 @@ struct MacMoodleWorkspace: View {
                     Text(file.readerTitle).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()
                     if file.url.pathExtension.lowercased() == "pdf" {
+                        if let alternate = CampusStudyPDF.alternate(file) {
+                            Button(file.isAnnotation ? "View original" : "View annotated") { model.preview = alternate }
+                        }
                         Button { notesContext = file; showNoteLibrary = true } label: { Label("GoodNotes", systemImage: "square.and.pencil") }
                     }
                     ShareLink(item: file.url)

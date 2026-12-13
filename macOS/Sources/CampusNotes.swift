@@ -144,7 +144,7 @@ private enum CampusNotesError: LocalizedError {
     }
     // Same resource ID on Mac and iPad; strip all session parameters and hosts.
     // Unknown origins use the actual PDF fingerprint instead of a filename.
-    private static func identity(source: URL?, data: Data) -> String {
+    private static func sourceIdentity(_ source: URL?) -> String? {
         if let u = source, u.scheme == "https",
            ["moodle.tum.de", "www.moodle.tum.de"].contains(u.host?.lowercased() ?? ""),
            u.user == nil, u.password == nil {
@@ -157,7 +157,43 @@ private enum CampusNotesError: LocalizedError {
                 return hash(Data(("moodle-file:" + u.path).utf8))
             }
         }
-        return hash(data)
+        return nil
+    }
+    private static func identity(source: URL?, data: Data) -> String {
+        sourceIdentity(source) ?? hash(data)
+    }
+    // A normal Moodle tap can resolve an existing annotation before fetching
+    // the original. Match only stable resource identity, never filenames.
+    func savedPDF(source: URL) -> MoodleFile? {
+        guard let id = Self.sourceIdentity(source) else { return nil }
+        return pdf(id: id, annotated: true, source: source)
+    }
+    private func pdf(id: String, annotated: Bool, source: URL?) -> MoodleFile? {
+        guard let item = record(id),
+              let version = item.versions.first(where: { $0.kind == (annotated ? "annotated" : "original") && $0.ext == "pdf" }),
+              let local = url(version, in: item) else { return nil }
+        return MoodleFile(url: local, source: source, studyID: id, isAnnotation: annotated)
+    }
+    private func existingID(for file: MoodleFile, allowHash: Bool) -> String? {
+        if let id = file.studyID, record(id) != nil { return id }
+        if let id = Self.sourceIdentity(file.source) { return record(id) != nil ? id : nil }
+        guard allowHash, !file.isAnnotation, file.url.pathExtension.lowercased() == "pdf",
+              let bytes = try? read(file.url, maximum: maxBytes) else { return nil }
+        let id = Self.hash(bytes)
+        return record(id) != nil ? id : nil
+    }
+    func preferredPDF(_ file: MoodleFile) -> MoodleFile {
+        guard file.url.pathExtension.lowercased() == "pdf",
+              let id = existingID(for: file, allowHash: true) else { return file }
+        if let annotated = pdf(id: id, annotated: true, source: file.source) { return annotated }
+        // The last-opened entry may refer to a removed/replaced annotation.
+        if file.isAnnotation, let original = pdf(id: id, annotated: false, source: file.source) { return original }
+        return file
+    }
+    func alternatePDF(_ file: MoodleFile) -> MoodleFile? {
+        guard file.url.pathExtension.lowercased() == "pdf",
+              let id = existingID(for: file, allowHash: false) else { return nil }
+        return pdf(id: id, annotated: !file.isAnnotation, source: file.source)
     }
     private static var device: String {
         #if os(macOS)
@@ -568,6 +604,19 @@ private enum CampusNotesError: LocalizedError {
                 try? FileManager.default.removeItem(at: file)
             }
         }
+    }
+}
+// Explicit library selections are passed directly to the reader. Only
+// ordinary Moodle material opens call preferred(), never View original.
+@MainActor enum CampusStudyPDF {
+    static func savedAnnotation(for source: URL) -> MoodleFile? {
+        CampusNoteLibrary.shared.savedPDF(source: source)
+    }
+    static func preferred(_ file: MoodleFile) -> MoodleFile {
+        CampusNoteLibrary.shared.preferredPDF(file)
+    }
+    static func alternate(_ file: MoodleFile) -> MoodleFile? {
+        CampusNoteLibrary.shared.alternatePDF(file)
     }
 }
 struct CampusMarkupSession: Identifiable {

@@ -331,8 +331,17 @@ struct MoodleFile: Identifiable {
         }
     }
     func calendar() { open(URL(string: "https://www.moodle.tum.de/calendar/view.php?view=upcoming")!) }
+    @discardableResult
+    func openSavedAnnotation(_ url: URL) -> Bool {
+        guard !resetting, allowed(url), let annotated = CampusStudyPDF.savedAnnotation(for: url) else { return false }
+        lastFile = annotated
+        preview = annotated
+        notice = nil
+        return true
+    }
     func open(_ url: URL) {
         guard !resetting, allowed(url) else { notice = "This link is outside the approved TUM / LRZ domains."; return }
+        if openSavedAnnotation(url) { return }
         let path = url.path
         if path == "/course/view.php" {
             if selectedCourseURL != url {
@@ -880,7 +889,7 @@ struct MoodleFile: Identifiable {
             links = previousLinks; title = previousTitle; filters = previousFilters
             pendingMaterial = false; indexReady = true; nativeMode = true
         }
-        preview = item
+        preview = CampusStudyPDF.preferred(item)
         notice = nil
     }
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
@@ -1042,7 +1051,7 @@ struct MoodleScreen: View {
                         Button(action: onCampus) { Label("Campus home", systemImage: "square.grid.2x2") }
                         Button { model.refresh() } label: { Label("Refresh", systemImage: "arrow.clockwise") }
                         if let file = model.lastFile {
-                            Button { model.preview = file } label: { Label("Last opened document", systemImage: "doc") }
+                            Button { model.preview = CampusStudyPDF.preferred(file) } label: { Label("Last opened document", systemImage: "doc") }
                         }
                         Button { model.calendar() } label: { Label("Moodle calendar", systemImage: "calendar") }
                         Button { showNoteLibrary = true } label: { Label("GoodNotes & USB sync", systemImage: "square.and.pencil") }
@@ -1264,6 +1273,14 @@ private struct MoodleFileSheet: View {
                     ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
                     ToolbarItemGroup(placement: .primaryAction) {
                         if current.url.pathExtension.lowercased() == "pdf" {
+                            if let alternate = CampusStudyPDF.alternate(current) {
+                                Button {
+                                    replacement = alternate
+                                } label: {
+                                    Label(current.isAnnotation ? "View original" : "View annotated", systemImage: current.isAnnotation ? "doc" : "doc.badge.ellipsis")
+                                }
+                                .accessibilityLabel(current.isAnnotation ? "View original PDF" : "View annotated PDF")
+                            }
                             Button {
                                 do { markup = try CampusMarkupSession.begin(current) }
                                 catch { markupError = error.localizedDescription }

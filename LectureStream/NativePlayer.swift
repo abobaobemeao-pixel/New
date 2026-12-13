@@ -696,13 +696,13 @@ private struct CustomSpeedSheet: View {
                         let n = Int(time)
                         let stamp = String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60)
                         let old = notes.text(video.id, scope: scope)
-                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", lectureID: video.id, scope: scope)
+                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", lectureID: video.id, scope: scope, video: video)
                     } label: { Label("Timestamp", systemImage: "clock") }
                     .buttonStyle(.bordered)
                     Spacer()
                     CampusLectureNoteHistory(lectureID: video.id, scope: scope)
                 }
-                TextEditor(text: notes.binding(video.id, scope: scope))
+                TextEditor(text: notes.binding(video, scope: scope))
                     .frame(minHeight: 180)
                     .padding(5)
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.25)))
@@ -713,5 +713,6 @@ private struct CustomSpeedSheet: View {
                 }
             }
         }.padding(.vertical, 8)
+            .task(id: video.id) { notes.register([video], scope: scope) }
     }
 }

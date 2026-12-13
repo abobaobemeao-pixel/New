@@ -642,8 +642,12 @@ struct MoodleFile: Identifiable {
           const selectedSection = tabPage ? document.getElementById('section-' + pageURL.searchParams.get('section')) : null;
           const tabSelector = '.nav-tabs a[href], .tabtree a[href], [role="tablist"] a[href], .onetopic a[href], .onetopic-tabs a[href], .format-onetopic .nav-link[href], .tabs a[href], .tabrow0 a[href], a[role="tab"][href], .course-tabs a[href], #onetopic-tabs a[href]';
           const tabs = [];
+          const tabAnchors = new Set();
+          const positions = new Map();
+          const order = new Map(Array.from(root.querySelectorAll('*')).map((el,i) => [el,i]));
+          const isRestricted = el => !!el.closest('.activity-hidden, .hiddenactivity, .activity.hidden, .activity.stealth, .activity.dimmed, .activity-item.dimmed, [data-availability-hidden="true"], [data-visible="0"], .availabilityinfo');
           if (path === '/course/view.php') {
-            for (const a of document.querySelectorAll(tabSelector + ', a[href*="/course/view.php"][href*="section="]')) {
+            for (const a of root.querySelectorAll(tabSelector)) {
               if (a.closest('.drawer, #course-index, #courseindex, .courseindex, .breadcrumb, .activity-navigation, .section-navigation')) continue;
               let u; try { u = new URL(a.href, location.href); } catch { continue; }
               if (u.protocol !== 'https:' || !['moodle.tum.de','www.moodle.tum.de'].includes(u.hostname) || u.username || u.password || (u.port && u.port !== '443') || u.searchParams.has('sesskey') || u.searchParams.has('edit')) continue;
@@ -660,11 +664,14 @@ struct MoodleFile: Identifiable {
               } else { continue; }
               u.hash = '';
               const title = clean(a.innerText || a.textContent || a.getAttribute('aria-label')).replace(/^(?:Einklappen|Ausklappen|Collapse|Expand)\s+/i,'');
-              if (!title || title.length > 200 || tabs.some(t => t.url === u.href)) continue;
+              if (!title || title.length > 200 || /^(kurs|course|einstellungen|settings|teilnehmer(?:\/innen)?|participants|bewertungen|grades|mehr|more)$/i.test(title) || tabs.some(t => t.url === u.href)) continue;
+              // A single generic course navigation link is not a section tab bar.
+              tabAnchors.add(a);
               tabs.push({title,url:u.href,section:'Course tabs',hidden:null,visibilityAction:null});
             }
+            if (tabs.length < 2) { tabs.length = 0; tabAnchors.clear(); }
             if (!tabPage) {
-              for (const tab of tabs) { output.push(tab); seen.add(new URL(tab.url).pathname + new URL(tab.url).search); }
+              for (const tab of tabs) { output.push(tab); positions.set(tab.url,-1); seen.add(new URL(tab.url).pathname + new URL(tab.url).search); }
             }
           }
           function sectionName(a) {
@@ -683,7 +690,11 @@ struct MoodleFile: Identifiable {
             // semester/category display filters. Read the actual per-course
             // wrapper and control icons, not the ancestor's overall visibility.
             const campusRow = campusList && a.closest('.coc-course');
-            if (!campusRow && !visible(a) && !inFolderTree) return;
+            // Authorized activity links inside a collapsed Moodle section are
+            // still real resources. The native browser has its own expansion.
+            const inSection = !!a.closest('li.section, .course-section, [data-for="section"], .section.main, [id^="section-"], .activity, [data-for="cmitem"], .activity-item');
+            if (inCourse && isRestricted(a)) return;
+            if (!campusRow && !visible(a) && !inFolderTree && !(inCourse && inSection)) return;
             if (!campusRow && !inCourse && (a.closest('.coc-hidden, [hidden], [aria-hidden=true], header, nav, [role=navigation], footer, .drawer') || !a.getClientRects().length)) return;
             let u;
             try { u = new URL(raw, location.href); } catch { return; }
@@ -694,7 +705,7 @@ struct MoodleFile: Identifiable {
             const material = /^\/mod\/[a-z_]+\/view\.php$/.test(u.pathname) ||
                 u.pathname.startsWith('/pluginfile.php/') || u.pathname === '/course/section.php';
             if (inCourse ? !material : !course) return;
-            if (inCourse && a.closest(tabSelector)) return;
+            if (inCourse && tabAnchors.has(a)) return;
             if (selectedSection && !selectedSection.contains(a)) return;
             if (inCourse && !u.pathname.startsWith('/pluginfile.php/') && !u.searchParams.get('id')) return;
             // Course sections belong at the course root; previous/next
@@ -741,6 +752,7 @@ struct MoodleFile: Identifiable {
                 } catch {}
               }
             }
+            positions.set(u.href, order.get(a) ?? Number.MAX_SAFE_INTEGER);
             output.push({title, url:u.href, section: inCourse ? sectionName(a) : 'My courses', hidden, visibilityAction});
           }
           // TUM's custom course overview is not necessarily inside region-main.
@@ -914,8 +926,16 @@ struct MoodleFile: Identifiable {
               const stable = (cm?.getAttribute('data-cmid') || cm?.id || sec?.id || 'section') + '-' + n++;
               const u = new URL(location.href); u.hash = 'campus-note-' + stable;
               const title = blocks.find(b=>b.style==='heading')?.text || blocks[0].text.split('\n')[0].slice(0,100) || 'Course information';
+              // Do not duplicate the heading inside its own expandable note.
+              if (blocks.length === 1 && clean(blocks[0].text) === clean(title) && !references.length) {
+                blocks[0].style = 'heading';
+              }
+              positions.set(u.href, order.get(box) ?? Number.MAX_SAFE_INTEGER);
               output.push({title,url:u.href,section:sectionName(box),hidden:null,visibilityAction:null,note:{blocks,references}});
             }
+          }
+          if (inCourse && !isPage) {
+            output.sort((a,b) => (positions.get(a.url) ?? Number.MAX_SAFE_INTEGER) - (positions.get(b.url) ?? Number.MAX_SAFE_INTEGER));
           }
           const filters = [];
           if (!inCourse) {
@@ -1312,9 +1332,8 @@ struct MacMoodleWorkspace: View {
     @State private var selectedCourseTab: URL?
     private var courseTabs: [MoodleLink] {
         guard model.courseTitle != nil else { return [] }
-        let roots = courseRoots
-        if roots.contains(where: \.isCourseTab) { return roots.filter(\.isCourseTab) }
-        return currentSaved.flatMap { offline.page($0.url, in: $0) }?.filter(\.isCourseTab) ?? []
+        let tabs = courseRoots.filter { $0.isCourseTab && !["kurs", "course"].contains($0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) }
+        return tabs.count >= 2 ? tabs : []
     }
     private var selectedTab: MoodleLink? { courseTabs.first { $0.url == selectedCourseTab } }
     @ViewBuilder private var courseTabBar: some View {
@@ -1486,7 +1505,7 @@ struct MacMoodleWorkspace: View {
         var seen = Set<String>()
         // Keep personal folders first, but preserve Moodle's relative ordering
         // and leave personal PDFs in their existing positions.
-        let children = personal.filter(\.isPersonalFolder) + local + (remote ?? []) + personal.filter { !$0.isPersonalFolder }
+        let children = personal.filter(\.isPersonalFolder) + (remote ?? local) + (remote == nil ? [] : local.filter { item in !(remote ?? []).contains(where: { presentationKey($0) == presentationKey(item) }) && item.note == nil }) + personal.filter { !$0.isPersonalFolder }
         return children.filter { seen.insert(presentationKey($0)).inserted }
     }
     private func sectionKey(_ name: String) -> String {
@@ -1543,7 +1562,8 @@ struct MacMoodleWorkspace: View {
         return offline.materialKey(item.url)
     }
     private var grouped: [(name: String, items: [MoodleLink])] {
-        var values = filtered
+        let validTabs = Set(courseTabs.map(\.url))
+        var values = filtered.filter { !$0.isCourseTab || validTabs.contains($0.url) }
         if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, let tab = selectedTab {
             // Keep the root row for import, rename, delete and offline controls.
             return [(name: displayName(tab), items: [tab])]
@@ -1966,13 +1986,15 @@ struct MacMoodleWorkspace: View {
                 if let course = model.currentCourse { viewedButton(item, course: course) }
             }
             if !expandedNotes.contains(item.id) {
-                ForEach(Array(note.blocks.enumerated()), id: \.offset) { _, block in
+                ForEach(Array(note.blocks.enumerated()), id: \.offset) { index, block in
+                    if index != 0 || note.blocks.count != 1 || MoodleSearch.normalized(block.text) != MoodleSearch.normalized(item.title) {
                     if let rows = block.table, !rows.isEmpty {
                         MoodleNativeTable(rows: rows)
                     } else {
                         Text((block.style == "bullet" ? "•  " : "") + block.text)
                             .font(block.style == "heading" ? .headline : block.style == "code" ? .system(.body, design: .monospaced) : .body)
                             .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
                     }
                 }
                 ForEach(Array(note.references.enumerated()), id: \.offset) { _, reference in

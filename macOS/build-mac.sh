@@ -20,6 +20,11 @@ test -f "$app/Contents/MacOS/CampusStream"
 xcrun lipo "$app/Contents/MacOS/CampusStream" -verify_arch arm64
 mkdir -p "$app/Contents/Resources"
 cp build/icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+# Verify the actual packaged app, not just the Xcode settings.
+test -s "$app/Contents/Resources/AppIcon.icns"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")" = AppIcon.icns
+/usr/bin/plutil -lint "$app/Contents/Info.plist"
+
 mkdir -p "$app/Contents/Resources/USBHelper"
 cp USBHelper/campus_usb.py USBHelper/setup-usb-sync.command "$app/Contents/Resources/USBHelper/"
 chmod +x "$app/Contents/Resources/USBHelper/setup-usb-sync.command"

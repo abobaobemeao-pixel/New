@@ -118,7 +118,11 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         }
         if url.path.hasPrefix("/pluginfile.php/") { return url.path }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        if let id = query.first(where: { $0.name == "id" })?.value { return url.path + "?id=" + id }
+        if let id = query.first(where: { $0.name == "id" })?.value {
+            if url.path == "/course/view.php", let section = query.first(where: { $0.name == "section" })?.value,
+               let number = Int(section), number >= 0 { return url.path + "?id=" + id + "&section=" + String(number) }
+            return url.path + "?id=" + id
+        }
         return url.path + "?" + (url.query ?? "")
     }
     private func markKey(_ url: URL, course: URL) -> String { id(for: course) + "|" + materialKey(url) }

@@ -199,6 +199,36 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
     func toggleViewed(_ item: OfflineMoodleEntry, in course: OfflineMoodleCourse) {
         toggleViewed(item.url, course: course.url)
     }
+    // Remove only cached server resources. The Moodle manifest can download them again.
+    func removeDownloads(_ item: MoodleLink, in course: OfflineMoodleCourse) throws {
+        guard !busy, item.url.scheme == "https", item.url.host == "moodle.tum.de" || item.url.host == "www.moodle.tum.de",
+              var updated = self.course(for: course.url) else { throw OfflineSyncError.unavailable }
+        var keys: Set<String> = [materialKey(item.url)]
+        if item.isFolder {
+            var pending = [item.url]
+            while let next = pending.popLast() {
+                for child in page(next, in: updated) ?? [] where child.url.scheme == "https" {
+                    if keys.insert(materialKey(child.url)).inserted && child.isFolder { pending.append(child.url) }
+                }
+            }
+            let prefix = item.section + " / " + item.title
+            for entry in updated.entries where entry.section == prefix || entry.section.hasPrefix(prefix + " / ") {
+                keys.insert(materialKey(entry.url))
+            }
+        }
+        let targets = updated.entries.filter { keys.contains(materialKey($0.url)) }.compactMap { localURL($0, course: updated) }
+        for i in updated.entries.indices where keys.contains(materialKey(updated.entries[i].url)) {
+            updated.entries[i].filename = nil
+            updated.entries[i].bytes = nil
+            updated.entries[i].etag = nil
+            updated.entries[i].modified = nil
+            updated.entries[i].digest = nil
+        }
+        try commit(updated)
+        let retained = Set(updated.entries.compactMap { localURL($0, course: updated)?.path })
+        for target in Set(targets) where !retained.contains(target.path) { try FileManager.default.removeItem(at: target) }
+        status = "Local downloads removed. Moodle sync can restore them."
+    }
     func remove(_ course: OfflineMoodleCourse) {
         guard !busy else { return }
         let previous = courses

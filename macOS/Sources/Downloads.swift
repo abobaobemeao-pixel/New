@@ -33,7 +33,7 @@ struct OfflineLecture: Codable, Identifiable {
     var id: Int { video.id }
 }
 
-private enum OfflineError: LocalizedError {
+enum OfflineError: LocalizedError {
     case unavailable, invalidMedia, badResponse, busy, unsupportedStream, assemblyFailed, presentationUnavailable, downloadsDisabled, permissionUnknown, liveLecture, streamMismatch
     var errorDescription: String? {
         switch self {
@@ -518,7 +518,6 @@ struct DownloadOptionsView: View {
                 }
             }
             .navigationTitle("Download lecture")
-            .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
             // Показываем алерт, если ошибка произошла после закрытия этого окна
             .alert("Download Error", isPresented: Binding(
@@ -639,6 +638,7 @@ struct EmptyPanel: View {
             Text(title).font(.headline).foregroundStyle(.primary)
             Text(detail).font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
-        .frame(maxWidth: .infinity, padding: 20)
+        .frame(maxWidth: .infinity)
+        .padding(20)
     }
 }

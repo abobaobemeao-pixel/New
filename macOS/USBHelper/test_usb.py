@@ -100,3 +100,35 @@ class MergeTests(unittest.TestCase):
         bad, bad_blob = note(4.0, "x" * 1_048_577)
         with self.assertRaises(ValueError):
             verify(bad, bad_blob)
+
+    def test_bookmarks_merge_and_removal(self):
+        def bookmark(item, date, active, category="watch", account="a"*64, mismatch=False):
+            doc = hashlib.sha256(f"campus-bookmark-v1|{account}|{category}|{item}".encode()).hexdigest()
+            value = {"id":doc, "account":account, "category":category, "itemID":item,
+                     "date":date, "active":active}
+            if active:
+                if category == "course":
+                    value["course"] = {"id":item, "name":"Course", "slug":"course", "streams":[]}
+                else:
+                    value["video"] = {"lecture":{"id":item + int(mismatch)}, "courseName":"Course", "courseSlug":"course"}
+            data = json.dumps(value, sort_keys=True, separators=(",",":")).encode()
+            digest = hashlib.sha256(data).hexdigest()
+            name = f"{doc}-bookmark-json-{struct.pack('>d',date).hex()}-{digest}.json"
+            blob = json.dumps({"documentID":doc,"title":"Lecture bookmark","version":{"digest":digest,"kind":"bookmark","ext":"json","date":date,"device":"CampusStream"},"data":base64.b64encode(data).decode()}).encode()
+            return name, blob
+        old, old_blob = bookmark(1, 0.0, True)
+        removed, removed_blob = bookmark(1, 3.0, False)
+        other, other_blob = bookmark(2, 2.0, True)
+        pinned, pinned_blob = bookmark(1, 2.0, True, "lecture")
+        course, course_blob = bookmark(3, 2.0, True, "course")
+        for name, blob in [(old,old_blob),(removed,removed_blob),(other,other_blob),(pinned,pinned_blob),(course,course_blob)]:
+            verify(name,blob)
+        left = newest([("outbox",removed),("outbox",other)])
+        right = newest([("outbox",old),("outbox",pinned),("outbox",course)])
+        pull,push = plan(left,right)
+        self.assertEqual({x[2] for x in pull},{pinned,course})
+        self.assertEqual({x[2] for x in push},{removed,other})
+        self.assertEqual(plan(newest([("outbox",removed)]),newest([("outbox",old)]))[1][0][2],removed)
+        bad, blob = bookmark(4,4.0,True,mismatch=True)
+        with self.assertRaises(ValueError):
+            verify(bad,blob)

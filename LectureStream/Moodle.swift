@@ -1,9 +1,10 @@
 import SwiftUI
 import WebKit
 import QuickLook
+import PDFKit
 import UIKit
 
-struct MoodleLink: Identifiable {
+struct MoodleLink: Identifiable, Equatable {
     let title: String
     let url: URL
     let section: String
@@ -20,8 +21,8 @@ struct MoodleLink: Identifiable {
     }
 }
 
-struct MoodleCourseFilter: Identifiable, Decodable {
-    struct Option: Identifiable, Decodable {
+struct MoodleCourseFilter: Identifiable, Decodable, Equatable {
+    struct Option: Identifiable, Decodable, Equatable {
         let index: Int
         let title: String
         var id: Int { index }
@@ -48,7 +49,7 @@ struct MoodleFile: Identifiable {
 }
 
 @MainActor final class MoodleBrowserModel: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
-    static let home = URL(string: "https://www.moodle.tum.de/my/courses.php")!
+    static let home = URL(string: "https://www.moodle.tum.de/my/")!
     private let dataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: "4B283BA9-C9FC-4C72-AC16-8737D1B48195")!)
     @Published private(set) var links: [MoodleLink] = []
     @Published private(set) var title = "My courses"
@@ -63,6 +64,26 @@ struct MoodleFile: Identifiable {
     @Published private(set) var courseTitle: String?
     @Published private(set) var indexReady = false
     @Published private(set) var signingIn = false
+    @Published private(set) var indexedMaterials: [MoodleLink] = []
+    @Published private(set) var indexing = false
+    @Published private(set) var indexIncomplete = false
+    @Published private(set) var indexedFolderCount = 0
+    private var courseIndexTask: Task<Void, Never>?
+    private var courseIndexes: [URL: [MoodleLink]] = [:]
+    private var completeIndexes = Set<URL>()
+    private var folderWorker: MoodleFolderWorker?
+    private struct CachedPage {
+        let links: [MoodleLink]
+        let filters: [MoodleCourseFilter]
+        let title: String
+        let date: Date
+    }
+    private var pageCache: [URL: CachedPage] = [:]
+    private var courseRootLinks: [MoodleLink] = []
+    private var semesterDashboard: URL?
+    private var scanGeneration = 0
+    private var currentNavigation: WKNavigation?
+    private var pendingCache: CachedPage?
     @Published var preview: MoodleFile?
     @Published private(set) var lastFile: MoodleFile?
     private var scanTask: Task<Void, Never>?
@@ -98,9 +119,14 @@ struct MoodleFile: Identifiable {
         homePage()
     }
     func homePage() {
+        courseIndexTask?.cancel()
+        folderWorker?.cancel()
+        indexing = false
+        indexedMaterials = []
+        courseRootLinks = []
         courseTitle = nil
         selectedCourseURL = nil
-        open(Self.home)
+        open(semesterDashboard ?? Self.home)
     }
     func dashboard() { open(URL(string: "https://www.moodle.tum.de/my/")!) }
     func calendar() { open(URL(string: "https://www.moodle.tum.de/calendar/view.php?view=upcoming")!) }
@@ -108,8 +134,17 @@ struct MoodleFile: Identifiable {
         guard !resetting, allowed(url) else { notice = "This link is outside the approved TUM / LRZ domains."; return }
         let path = url.path
         if path == "/course/view.php" {
+            if selectedCourseURL != url {
+                courseIndexTask?.cancel()
+                folderWorker?.cancel()
+                indexing = false
+                indexedMaterials = courseIndexes[url] ?? []
+                indexIncomplete = false
+                indexedFolderCount = 0
+                courseRootLinks = []
+                courseTitle = links.first(where: { $0.url == url })?.title ?? courseTitle ?? "Course"
+            }
             selectedCourseURL = url
-            courseTitle = links.first(where: { $0.url == url })?.title ?? "Course"
         }
         let material = path.hasPrefix("/pluginfile.php/") || path == "/mod/resource/view.php"
         if material {
@@ -121,7 +156,14 @@ struct MoodleFile: Identifiable {
         webPreference = browsingActivity
         nativeMode = !browsingActivity
         indexReady = false
-        webView.load(URLRequest(url: url))
+        pendingCache = pageCache[url].flatMap { Date().timeIntervalSince($0.date) < 300 ? $0 : nil }
+        if !material && !browsingActivity, let cached = pendingCache {
+            links = cached.links; filters = cached.filters; title = cached.title
+            indexReady = true
+        } else if !material && !browsingActivity {
+            links = []; filters = []
+        }
+        currentNavigation = webView.load(URLRequest(url: url))
     }
     func back() {
         guard webView.canGoBack else { return }
@@ -130,7 +172,8 @@ struct MoodleFile: Identifiable {
         pendingMaterial = false
         nativeMode = true
         indexReady = false
-        webView.goBack()
+        pendingCache = nil
+        currentNavigation = webView.goBack()
     }
     func forward() {
         guard webView.canGoForward else { return }
@@ -139,14 +182,22 @@ struct MoodleFile: Identifiable {
         pendingMaterial = false
         nativeMode = true
         indexReady = false
-        webView.goForward()
+        pendingCache = nil
+        currentNavigation = webView.goForward()
     }
     func refresh() {
         if webView.url == nil { homePage() }
         else {
             if !signingIn && !browsingActivity { webPreference = false; nativeMode = true }
             indexReady = false
-            webView.reload()
+            pendingCache = nil
+            if let url = webView.url { pageCache.removeValue(forKey: url) }
+            if let course = selectedCourseURL {
+                courseIndexTask?.cancel(); folderWorker?.cancel(); indexing = false
+                courseIndexes.removeValue(forKey: course); completeIndexes.remove(course)
+                indexedMaterials = []; courseRootLinks = []
+            }
+            currentNavigation = webView.reload()
         }
     }
     func showPage() { webPreference = true; nativeMode = false }
@@ -172,7 +223,7 @@ struct MoodleFile: Identifiable {
               filters.contains(where: { $0.id == filter.id && $0.options.contains(where: { $0.index == option.index && $0.title == option.title }) }) else { return }
         let script = """
         const el = Array.from(document.querySelectorAll('select')).find(e =>
-            e.dataset.campusFilterId === filterID && e.getClientRects().length);
+            e.dataset.campusFilterId === filterID && !e.disabled);
         if (!el || !el.options[optionIndex] ||
             el.options[optionIndex].textContent.trim() !== optionTitle) return false;
         el.selectedIndex = optionIndex;
@@ -184,7 +235,10 @@ struct MoodleFile: Identifiable {
             let result = try await webView.callAsyncJavaScript(script,
                 arguments: ["filterID": filter.id, "optionIndex": option.index, "optionTitle": option.title],
                 in: nil, contentWorld: .page)
-            if result as? Bool == true { scheduleScan() }
+            if result as? Bool == true {
+                pageCache.removeAll()
+                scheduleScan()
+            }
             else { notice = "This Moodle filter changed. Reload the course list." }
         } catch { notice = "Could not apply this filter. Reload and try again." }
     }
@@ -211,17 +265,18 @@ struct MoodleFile: Identifiable {
 
     private func scheduleScan() {
         scanTask?.cancel()
+        scanGeneration += 1
+        let ticket = scanGeneration
         scanTask = Task { [weak self] in
-            for delay: UInt64 in [0, 400_000_000, 900_000_000, 1_800_000_000, 3_000_000_000] {
+            for delay: UInt64 in [0, 500_000_000, 1_400_000_000, 2_500_000_000] {
                 if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
-                guard let self, !Task.isCancelled else { return }
-                await self.scan(finalAttempt: delay == 3_000_000_000)
+                guard let self, !Task.isCancelled, self.scanGeneration == ticket else { return }
+                let done = await self.scan(finalAttempt: delay == 2_500_000_000)
+                if done { return }
             }
         }
     }
-    private func scan(finalAttempt: Bool = false) async {
-        guard !resetting, let page = webView.url, isMoodle(page), !authenticationPage(page), !browsingActivity else { return }
-        let script = #"""
+    fileprivate static let indexScript = #"""
         (() => {
           const path = location.pathname;
           const inCourse = path.startsWith('/course/') && path !== '/course/index.php' ||
@@ -289,11 +344,11 @@ struct MoodleFile: Identifiable {
           const filters = [];
           if (!inCourse) {
             for (const [i,el] of Array.from(document.querySelectorAll('select')).entries()) {
-              if (!visible(el) || !el.getClientRects().length || el.disabled || el.multiple) continue;
+              if (el.disabled || el.multiple) continue;
               const label = clean(Array.from(el.labels || []).map(x => x.innerText || x.textContent).join(' ') ||
-                                  el.getAttribute('aria-label') || el.getAttribute('title') || el.name || el.id);
+                                  el.getAttribute('aria-label') || el.getAttribute('title') || el.name || el.id || el.parentElement?.innerText);
               const optionText = Array.from(el.options).map(x => clean(x.textContent)).join(' ');
-              const semester = /semester|teaching.term|term|wise|sose|wintersemester|sommersemester/i.test(label + ' ' + optionText);
+              const semester = /semester|teaching.term|term|wi\s*se|so\s*se|wintersemester|sommersemester|\bWS\s*20\d\d|\bSS\s*20\d\d/i.test(label + ' ' + optionText);
               const institution = /einrichtung|institution|department|faculty|fakultät|organisation/i.test(label);
               if (!semester && !institution) continue;
               const id = 'campus-filter-' + i;
@@ -307,27 +362,36 @@ struct MoodleFile: Identifiable {
           return JSON.stringify({ title: clean(heading?.innerText || document.title) || 'Moodle', links: output, filters });
         })()
         """#
-        guard let raw = try? await webView.evaluateJavaScript(script) as? String,
+    private func scan(finalAttempt: Bool = false) async -> Bool {
+        guard !resetting, let page = webView.url, isMoodle(page), !authenticationPage(page), !browsingActivity else { return true }
+        guard let raw = try? await webView.evaluateJavaScript(Self.indexScript) as? String,
               let data = raw.data(using: .utf8),
               let index = try? JSONDecoder().decode(MoodlePageIndex.self, from: data),
               !Task.isCancelled, webView.url == page else {
             if finalAttempt && !Task.isCancelled && webView.url == page { indexReady = true }
-            return
+            return finalAttempt
         }
         var seen = Set<URL>()
         let parsed = index.links.compactMap { entry -> MoodleLink? in
             guard let url = URL(string: entry.url), isMoodle(url), seen.insert(url).inserted else { return nil }
             return MoodleLink(title: entry.title, url: url, section: entry.section)
         }
-        links = parsed
-        filters = index.filters
+        if links != parsed { links = parsed }
+        if filters != index.filters { filters = index.filters }
         let path = page.path
         if path == "/course/view.php" {
             selectedCourseURL = page
             if !index.title.isEmpty { courseTitle = index.title }
+            courseRootLinks = parsed
+            if let cached = courseIndexes[page] { indexedMaterials = cached }
         } else if path.hasPrefix("/my") || (path == "/" && parsed.contains(where: \.isCourse)) {
+            if selectedCourseURL != nil {
+                courseIndexTask?.cancel(); folderWorker?.cancel(); indexing = false
+                indexedMaterials = []; courseRootLinks = []
+            }
             courseTitle = nil
             selectedCourseURL = nil
+            if index.filters.contains(where: { $0.title == "Semester" }) { semesterDashboard = page }
         }
         title = courseTitle ?? "My courses"
         if path == "/course/section.php" || path == "/mod/folder/view.php" || path == "/mod/resource/view.php" {
@@ -338,6 +402,63 @@ struct MoodleFile: Identifiable {
             indexURL = page
         }
         if !webPreference { nativeMode = true }
+        if !parsed.isEmpty || finalAttempt {
+            pageCache[page] = CachedPage(links: parsed, filters: index.filters, title: title, date: Date())
+            if pageCache.count > 40, let oldest = pageCache.min(by: { $0.value.date < $1.value.date })?.key {
+                pageCache.removeValue(forKey: oldest)
+            }
+        }
+        // Stop repeated DOM scans after data is present; allow delayed semester controls.
+        return finalAttempt || (!parsed.isEmpty && (courseTitle != nil || index.filters.contains(where: { $0.title == "Semester" })))
+    }
+
+    func searchCourse() {
+        guard let course = selectedCourseURL, !indexing, !completeIndexes.contains(course),
+              !courseRootLinks.isEmpty, !resetting, !signingIn else { return }
+        indexing = true
+        indexIncomplete = false
+        indexedFolderCount = 0
+        let roots = courseRootLinks
+        let worker = MoodleFolderWorker(dataStore: dataStore)
+        folderWorker = worker
+        courseIndexTask = Task { [weak self] in
+            guard let self else { return }
+            var queue = roots.filter(Self.isFolder)
+            var seenFolders = Set<URL>()
+            var seenLinks = Set(roots.map(\.url))
+            var found = roots
+            var failures = 0
+            // Only follow read-only, authorized folder and course-section links.
+            // Bound requests, nesting and total result size.
+            while !queue.isEmpty && seenFolders.count < 80 && found.count < 5000 && !Task.isCancelled {
+                let parent = queue.removeFirst()
+                guard seenFolders.insert(parent.url).inserted else { continue }
+                if let children = await worker.read(parent.url) {
+                    for child in children {
+                        let group = parent.section == "Course materials" ? parent.title : parent.section + " / " + parent.title
+                        let item = MoodleLink(title: child.title, url: child.url, section: group)
+                        if seenLinks.insert(item.url).inserted { found.append(item) }
+                        if Self.isFolder(item) && !seenFolders.contains(item.url) { queue.append(item) }
+                        if found.count >= 5000 { break }
+                    }
+                } else { failures += 1 }
+                guard !Task.isCancelled, self.selectedCourseURL == course else { return }
+                self.indexedFolderCount = seenFolders.count
+                self.indexedMaterials = found
+                // Avoid issuing a burst of requests against Moodle.
+                try? await Task.sleep(nanoseconds: 180_000_000)
+            }
+            guard !Task.isCancelled, self.selectedCourseURL == course else { return }
+            self.indexedMaterials = found
+            self.courseIndexes[course] = found
+            self.indexIncomplete = failures > 0 || !queue.isEmpty
+            if !self.indexIncomplete { self.completeIndexes.insert(course) }
+            self.indexing = false
+            self.folderWorker = nil
+        }
+    }
+    private static func isFolder(_ item: MoodleLink) -> Bool {
+        item.url.path == "/mod/folder/view.php" || item.url.path == "/course/section.php"
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -369,22 +490,29 @@ struct MoodleFile: Identifiable {
         return nil
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        currentNavigation = navigation
         scanTask?.cancel()
+        scanGeneration += 1
         loading = true
         notice = nil
-        indexReady = false
-        if !pendingMaterial { links = []; filters = [] }
+        indexReady = pendingCache != nil
+        if !pendingMaterial && pendingCache == nil { links = []; filters = [] }
+        pendingCache = nil
         if !webPreference && !browsingActivity { nativeMode = true }
     }
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         updateNavigation()
         if authenticationPage(webView.url) {
+            courseIndexTask?.cancel(); folderWorker?.cancel(); indexing = false
+            pageCache.removeAll(); courseIndexes.removeAll(); completeIndexes.removeAll()
+            indexedMaterials = []; courseRootLinks = []; links = []; filters = []
             signingIn = true
             nativeMode = false
             title = "University sign-in"
         }
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard currentNavigation == nil || navigation === currentNavigation else { return }
         loading = false
         updateNavigation()
         signingIn = authenticationPage(webView.url)
@@ -476,6 +604,11 @@ struct MoodleFile: Identifiable {
         guard !resetting else { return }
         resetting = true
         scanTask?.cancel()
+        scanGeneration += 1
+        courseIndexTask?.cancel(); folderWorker?.cancel(); folderWorker = nil
+        indexing = false; indexedMaterials = []; courseRootLinks = []
+        pageCache.removeAll(); courseIndexes.removeAll(); completeIndexes.removeAll()
+        semesterDashboard = nil
         webView.stopLoading()
         for download in Array(transfers.values) { download.cancel { _ in } }
         transfers = [:]; destinations = [:]; downloading = false
@@ -503,11 +636,15 @@ struct MoodleScreen: View {
     @State private var confirmReset = false
 
     private var filtered: [MoodleLink] {
-        model.links.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.section.localizedCaseInsensitiveContains(search) }
+        let source = !search.isEmpty && model.courseTitle != nil && !model.indexedMaterials.isEmpty ? model.indexedMaterials : model.links
+        return source.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) || $0.section.localizedCaseInsensitiveContains(search) }
     }
-    private var sections: [String] {
+    private var grouped: [(name: String, items: [MoodleLink])] {
+        let items = filtered
         var seen = Set<String>()
-        return filtered.map(\.section).filter { seen.insert($0).inserted }
+        let names = items.map(\.section).filter { seen.insert($0).inserted }
+        let groups = Dictionary(grouping: items, by: \.section)
+        return names.map { ($0, groups[$0] ?? []) }
     }
     var body: some View {
         NavigationStack {
@@ -557,10 +694,18 @@ struct MoodleScreen: View {
                 }
             }
             .task { model.start() }
+            .onChange(of: search) { _, value in
+                if !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { model.searchCourse() }
+            }
+            .onChange(of: model.indexReady) { _, ready in
+                if ready && !search.isEmpty { model.searchCourse() }
+            }
             .confirmationDialog("Clear Moodle sign-in and temporary files?", isPresented: $confirmReset) {
                 Button("Clear Moodle session", role: .destructive) { Task { await model.resetSession() } }
             }
-            .sheet(item: $model.preview) { file in MoodleFileSheet(file: file) }
+            .fullScreenCover(item: $model.preview) { file in
+                MoodleFileSheet(file: file).interactiveDismissDisabled(true)
+            }
         }
     }
     private var nativeContent: some View {
@@ -572,6 +717,15 @@ struct MoodleScreen: View {
                         .font(.subheadline).foregroundStyle(.secondary)
                 }.padding(.vertical, 8)
                 if model.courseTitle == nil {
+                    if !model.filters.contains(where: { $0.title == "Semester" }) {
+                        Button { model.homePage() } label: {
+                            Label("Load semester choices", systemImage: "calendar")
+                        }
+                        if model.indexReady && !model.loading {
+                            Button("Choose semester on Moodle dashboard") { model.showPage() }
+                                .font(.footnote)
+                        }
+                    }
                     ForEach(model.filters) { filter in
                         Menu {
                             ForEach(filter.options) { option in
@@ -597,11 +751,22 @@ struct MoodleScreen: View {
                         Text(model.downloading ? "Opening document…" : "Loading course materials…").foregroundStyle(.secondary)
                     }.font(.subheadline)
                 }
+                if model.courseTitle != nil && !search.isEmpty {
+                    if model.indexing {
+                        HStack {
+                            ProgressView().controlSize(.small)
+                            Text("Searching folders · \(model.indexedFolderCount) scanned").foregroundStyle(.secondary)
+                        }.font(.caption)
+                    } else if model.indexIncomplete {
+                        Text("Some folders could not be indexed. Results may be incomplete.").font(.caption).foregroundStyle(.secondary)
+                        Button("Retry folder search") { model.searchCourse() }
+                    }
+                }
                 if let notice = model.notice {
                     Text(notice).font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            if filtered.isEmpty && model.indexReady && !model.loading {
+            if filtered.isEmpty && model.indexReady && !model.loading && !model.indexing {
                 Section {
                     ContentUnavailableView(
                         search.isEmpty ? "No course materials found" : "No results",
@@ -612,9 +777,9 @@ struct MoodleScreen: View {
                     Button("Sign in / open official page") { model.showPage() }
                 }
             }
-            ForEach(sections, id: \.self) { section in
-                Section(section) {
-                    ForEach(filtered.filter { $0.section == section }) { item in
+            ForEach(grouped, id: \.name) { group in
+                Section(group.name) {
+                    ForEach(group.items) { item in
                         Button {
                             search = ""
                             model.open(item.url)
@@ -660,7 +825,9 @@ private struct MoodleFileSheet: View {
     var body: some View {
         NavigationStack {
             Group {
-                if QLPreviewController.canPreview(file.url as NSURL) {
+                if file.url.pathExtension.lowercased() == "pdf" {
+                    MoodlePDFReader(url: file.url)
+                } else if QLPreviewController.canPreview(file.url as NSURL) {
                     MoodleQuickLook(url: file.url)
                 } else {
                     VStack(spacing: 16) {
@@ -693,5 +860,192 @@ private struct MoodleQuickLook: UIViewControllerRepresentable {
         init(url: URL) { self.url = url }
         func numberOfPreviewItems(in controller: QLPreviewController) -> Int { 1 }
         func previewController(_ controller: QLPreviewController, previewItemAt index: Int) -> QLPreviewItem { url as NSURL }
+    }
+}
+
+
+// The indexer has its own WebKit surface and the same authenticated session.
+// It never replaces the visible course page or opens files, submits forms or signs in.
+@MainActor private final class MoodleFolderWorker: NSObject, WKNavigationDelegate {
+    private let web: WKWebView
+    private var pending: CheckedContinuation<Bool, Never>?
+    private var timeout: Task<Void, Never>?
+    private var expected: WKNavigation?
+    init(dataStore: WKWebsiteDataStore) {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = dataStore
+        config.mediaTypesRequiringUserActionForPlayback = .all
+        web = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+        super.init()
+        web.navigationDelegate = self
+    }
+    private func allowed(_ url: URL?) -> Bool {
+        guard let url, url.scheme == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443,
+              ["moodle.tum.de", "www.moodle.tum.de"].contains(url.host?.lowercased() ?? "") else { return false }
+        let allowedPaths = ["/mod/folder/view.php", "/course/section.php"]
+        guard allowedPaths.contains(url.path),
+              let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems,
+              items.contains(where: { $0.name == "id" && Int($0.value ?? "") != nil }),
+              !items.contains(where: { ["sesskey", "edit", "action", "delete"].contains($0.name.lowercased()) }) else { return false }
+        return true
+    }
+    func read(_ url: URL) async -> [MoodleLink]? {
+        guard allowed(url), !Task.isCancelled else { return nil }
+        let loaded = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            pending = continuation
+            expected = web.load(URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 15))
+            timeout = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: 15_000_000_000) } catch { return }
+                self?.cancel()
+            }
+        }
+        guard loaded, !Task.isCancelled, allowed(web.url) else { return nil }
+        // Moodle folder trees can be created shortly after navigation completes.
+        for delay: UInt64 in [0, 350_000_000] {
+            if delay > 0 { try? await Task.sleep(nanoseconds: delay) }
+            guard !Task.isCancelled else { return nil }
+            if let raw = try? await web.evaluateJavaScript(MoodleBrowserModel.indexScript) as? String,
+               let data = raw.data(using: .utf8),
+               let index = try? JSONDecoder().decode(MoodlePageIndex.self, from: data) {
+                let children = index.links.compactMap { link -> MoodleLink? in
+                    guard let u = URL(string: link.url), u.scheme == "https",
+                          ["moodle.tum.de", "www.moodle.tum.de"].contains(u.host?.lowercased() ?? ""),
+                          u.user == nil, u.password == nil, u.port == nil || u.port == 443 else { return nil }
+                    return MoodleLink(title: link.title, url: u, section: link.section)
+                }
+                if !children.isEmpty || delay > 0 { return children }
+            }
+        }
+        return nil
+    }
+    func cancel() {
+        web.stopLoading()
+        finish(false)
+    }
+    private func finish(_ success: Bool) {
+        timeout?.cancel(); timeout = nil
+        let continuation = pending; pending = nil; expected = nil
+        continuation?.resume(returning: success)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if action.targetFrame?.isMainFrame == false { decisionHandler(.cancel); return }
+        decisionHandler(allowed(action.request.url) && action.request.httpMethod == "GET" ? .allow : .cancel)
+    }
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse, decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+        guard response.isForMainFrame, allowed(response.response.url),
+              (response.response as? HTTPURLResponse)?.statusCode == 200,
+              response.response.mimeType == "text/html" else { decisionHandler(.cancel); return }
+        decisionHandler(.allow)
+    }
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if navigation === expected { finish(true) }
+    }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        if navigation === expected { finish(false) }
+    }
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        if navigation === expected { finish(false) }
+    }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { finish(false) }
+}
+
+private struct MoodlePDFReader: View {
+    let url: URL
+    @State private var document: PDFDocument?
+    @State private var page = 1
+    @State private var count = 0
+    @State private var requestedPage: Int?
+    @State private var showPages = false
+    var body: some View {
+        VStack(spacing: 0) {
+            if let document, count > 0 {
+                MoodlePDFSurface(document: document, page: $page, requestedPage: $requestedPage)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                HStack {
+                    Button { requestedPage = max(1, page - 1) } label: { Image(systemName: "chevron.left") }
+                        .disabled(page <= 1).accessibilityLabel("Previous page")
+                    Spacer()
+                    Button { showPages = true } label: {
+                        Text("Page \(page) of \(count)").font(.subheadline.monospacedDigit())
+                    }.accessibilityLabel("Go to page")
+                    Spacer()
+                    Button { requestedPage = min(count, page + 1) } label: { Image(systemName: "chevron.right") }
+                        .disabled(page >= count).accessibilityLabel("Next page")
+                }.padding().background(.bar)
+            } else {
+                ContentUnavailableView("Unable to display PDF", systemImage: "doc.badge.ellipsis",
+                    description: Text("Use Share to open the file in another PDF reader."))
+            }
+        }
+        .task {
+            if document == nil {
+                let loaded = PDFDocument(url: url)
+                document = loaded
+                count = loaded?.pageCount ?? 0
+            }
+        }
+        .sheet(isPresented: $showPages) {
+            NavigationStack {
+                List(1...max(1, count), id: \.self) { number in
+                    Button {
+                        requestedPage = number
+                        showPages = false
+                    } label: {
+                        HStack {
+                            Text("Page \(number)")
+                            Spacer()
+                            if page == number { Image(systemName: "checkmark") }
+                        }
+                    }
+                }.navigationTitle("Go to page")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { showPages = false } } }
+            }
+        }
+    }
+}
+
+private struct MoodlePDFSurface: UIViewRepresentable {
+    let document: PDFDocument
+    @Binding var page: Int
+    @Binding var requestedPage: Int?
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+    func makeUIView(context: Context) -> PDFView {
+        let view = PDFView()
+        view.backgroundColor = .secondarySystemBackground
+        view.document = document
+        view.displayMode = .singlePageContinuous
+        view.displayDirection = .vertical
+        view.displaysPageBreaks = true
+        view.usePageViewController(false, withViewOptions: nil)
+        view.autoScales = true
+        context.coordinator.observer = NotificationCenter.default.addObserver(
+            forName: .PDFViewPageChanged, object: view, queue: .main
+        ) { [weak view, weak coordinator = context.coordinator] _ in
+            guard let view, let current = view.currentPage, let doc = view.document else { return }
+            let number = doc.index(for: current) + 1
+            DispatchQueue.main.async { coordinator?.parent.page = number }
+        }
+        return view
+    }
+    func updateUIView(_ view: PDFView, context: Context) {
+        context.coordinator.parent = self
+        if view.document !== document { view.document = document; view.autoScales = true }
+        if let number = requestedPage, let target = document.page(at: number - 1) {
+            view.go(to: target)
+            DispatchQueue.main.async {
+                if requestedPage == number { requestedPage = nil }
+            }
+        }
+    }
+    static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
+        if let observer = coordinator.observer { NotificationCenter.default.removeObserver(observer) }
+        coordinator.observer = nil
+    }
+    final class Coordinator {
+        var parent: MoodlePDFSurface
+        var observer: NSObjectProtocol?
+        init(parent: MoodlePDFSurface) { self.parent = parent }
     }
 }

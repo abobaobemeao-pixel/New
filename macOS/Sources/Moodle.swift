@@ -1295,7 +1295,10 @@ struct MacMoodleWorkspace: View {
         let personal = model.currentCourse.map { importedPDFs.folders(course: $0.url, parent: item.url) + importedPDFs.links(course: $0.url, folder: item.url) } ?? []
         guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
         var seen = Set<String>()
-        return (local + (remote ?? []) + personal).filter { seen.insert(presentationKey($0)).inserted }
+        // Keep personal folders first, but preserve Moodle's relative ordering
+        // and leave personal PDFs in their existing positions.
+        let children = personal.filter(\.isPersonalFolder) + local + (remote ?? []) + personal.filter { !$0.isPersonalFolder }
+        return children.filter { seen.insert(presentationKey($0)).inserted }
     }
     private func sectionKey(_ name: String) -> String {
         let cleaned = name.replacingOccurrences(of: #"(?i)^(Einklappen|Ausklappen|Collapse|Expand)\s+"#, with: "", options: .regularExpression)
@@ -1337,6 +1340,11 @@ struct MacMoodleWorkspace: View {
         let names = values.map(\.section).filter { seen.insert($0).inserted }
         let groups = Dictionary(grouping: values, by: \.section)
         let ordered = names.sorted { a, b in
+            if model.courseTitle != nil {
+                let ap = groups[a]?.contains(where: { $0.isPersonalFolder }) == true
+                let bp = groups[b]?.contains(where: { $0.isPersonalFolder }) == true
+                if ap != bp { return ap }
+            }
             let general = ["allgemeines", "general", "course information"]
             let ai = general.contains(a.lowercased()), bi = general.contains(b.lowercased())
             if ai != bi { return ai }
@@ -1344,7 +1352,9 @@ struct MacMoodleWorkspace: View {
         }
         return ordered.map { name in
             let items = groups[name] ?? []
-            return (name, items.filter { $0.note != nil } + items.filter { $0.note == nil })
+            let personal = items.filter(\.isPersonalFolder)
+            let remaining = items.filter { !$0.isPersonalFolder }
+            return (name, personal + remaining.filter { $0.note != nil } + remaining.filter { $0.note == nil })
         }
     }
     var body: some View {

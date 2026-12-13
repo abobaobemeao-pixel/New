@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import AVKit
 import AVFoundation
@@ -286,6 +287,7 @@ enum StreamQuality: String, CaseIterable, Identifiable {
         UserDefaults.standard.set(duration > 0 && elapsed >= duration - 2 ? 0 : elapsed, forKey: resumeKey)
     }
     func stop() {
+        skipTarget = nil; skipDate = .distantPast
         generation += 1
         loadTask?.cancel()
         loadTask = nil
@@ -312,6 +314,9 @@ enum StreamQuality: String, CaseIterable, Identifiable {
 
 struct MacVideoSurface: NSViewRepresentable {
     let player: AVPlayer
+    var active: Bool
+    var skip: (Double) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> AVPlayerView {
         let view = AVPlayerView()
         view.player = player
@@ -319,9 +324,39 @@ struct MacVideoSurface: NSViewRepresentable {
         view.showsFullScreenToggleButton = true
         view.allowsPictureInPicturePlayback = true
         view.videoGravity = .resizeAspect
+        context.coordinator.view = view
+        context.coordinator.active = active
+        context.coordinator.skip = skip
+        context.coordinator.start()
         return view
     }
     func updateNSView(_ view: AVPlayerView, context: Context) {
         if view.player !== player { view.player = player }
+        context.coordinator.active = active
+        context.coordinator.skip = skip
+    }
+    static func dismantleNSView(_ view: AVPlayerView, coordinator: Coordinator) { coordinator.stop() }
+
+    final class Coordinator {
+        weak var view: AVPlayerView?
+        var active = false
+        var skip: ((Double) -> Void)?
+        private var monitor: Any?
+        func start() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self, self.active, let view = self.view,
+                      let window = view.window, event.window === window,
+                      let responder = window.firstResponder as? NSView,
+                      responder === view || responder.isDescendant(of: view),
+                      !(responder is NSTextView),
+                      event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return event }
+                if event.keyCode == 123 { self.skip?(-10); return nil }
+                if event.keyCode == 124 { self.skip?(10); return nil }
+                return event
+            }
+        }
+        func stop() { if let monitor { NSEvent.removeMonitor(monitor) }; monitor = nil }
+        deinit { stop() }
     }
 }

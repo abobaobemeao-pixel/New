@@ -294,7 +294,7 @@ private struct DesktopPlayer: View {
             }.padding(14)
             ZStack {
                 Color.black
-                MacVideoSurface(player: playback.player)
+                MacVideoSurface(player: playback.player, active: active && !playback.isLive, skip: { playback.skip($0) })
                 if !playback.isLive && playback.selected != nil && playback.error == nil {
                     VStack {
                         HStack {

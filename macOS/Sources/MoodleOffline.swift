@@ -26,7 +26,7 @@ struct OfflineMoodleCourse: Codable, Identifiable {
     var lastChecked: Date?
     var entries: [OfflineMoodleEntry] = []
 }
-private enum OfflineSyncError: Error { case invalid, unavailable, large, webPage }
+private enum OfflineSyncError: Error, Equatable { case invalid, unavailable, large, webPage }
 private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let limit: Int64?
     private let lock = NSLock()
@@ -162,6 +162,7 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
         var saved = self.course(for: course.url) ?? OfflineMoodleCourse(id: id(for: course.url), url: course.url, title: course.title, includeLarge: includeLarge)
         saved.includeLarge = includeLarge
         var changed = 0, failed = 0, skipped = 0
+        var versionAdvanced = false
         do {
             guard let roots = await readPage(course.url) else { throw OfflineSyncError.unavailable }
             try valid(t)
@@ -254,7 +255,10 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
                             try valid(t)
                             if item.digest != hash || localURL(item, course: saved) == nil {
                                 let name = URL(fileURLWithPath: response.suggestedFilename ?? final.lastPathComponent).lastPathComponent
-                                let safeName = name.isEmpty || name == "." || name == ".." ? "document" : name
+                                var safeName = name.isEmpty || name == "." || name == ".." ? "document" : name
+                                if mime == "application/pdf", URL(fileURLWithPath: safeName).pathExtension.lowercased() != "pdf" {
+                                    safeName += ".pdf"
+                                }
                                 let relative = UUID().uuidString + "/" + safeName
                                 let destination = folder(saved).appendingPathComponent(relative)
                                 try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
@@ -290,7 +294,10 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
                     item.viewed = latest.viewed
                 }
                 saved.entries.removeAll { $0.id == item.id }; saved.entries.append(item)
-                if changedThis { changed += 1 }
+                if changedThis {
+                    changed += 1
+                    if !versionAdvanced { saved.version += 1; versionAdvanced = true }
+                }
                 saved.entries.sort { a,b in a.section == b.section ? a.title.localizedStandardCompare(b.title) == .orderedAscending : a.section < b.section }
                 do { try commit(saved) } catch {
                     if let newFile { try? FileManager.default.removeItem(at: newFile) }
@@ -303,8 +310,8 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
             }
             try valid(t)
             if let latest = selected(saved.id) { saved.entries = latest.entries }
-            if changed > 0 || saved.version == 0 { saved.version += 1 }
-            saved.lastChecked = Date()
+            if saved.version == 0 { saved.version = 1 }
+            if failed == 0 { saved.lastChecked = Date() }
             try commit(saved)
             progress = 1
             status = "\(changed) new/changed · \(skipped) large skipped" + (failed > 0 ? " · \(failed) items or folders could not be checked. Existing copies retained." : " · Up to date.")

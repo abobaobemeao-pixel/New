@@ -1015,6 +1015,12 @@ struct MacMoodleWorkspace: View {
         .onChange(of: model.indexReady) { _, ready in
             if ready && !offlineMode && !search.isEmpty { model.searchCourse() }
         }
+        .onChange(of: offline.online) { wasOnline, isOnline in
+            if !wasOnline && isOnline && offlineMode && !offline.busy,
+               let saved = offline.selected(offlineCourseID) {
+                startSync(saved)
+            }
+        }
         .confirmationDialog("Clear Moodle sign-in and all local Moodle downloads?", isPresented: $confirmReset) {
             Button("Clear Moodle session", role: .destructive) {
                 offline.clear(); offlineCourseID = nil; offlineMode = false

@@ -8,7 +8,10 @@ permissions:
   contents: read
 jobs:
   media:
-    runs-on: macos-15
+    concurrency:
+      group: mobile-${{ github.ref }}-${{ matrix.sdk }}
+      cancel-in-progress: true
+    runs-on: macos-15-intel
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -21,7 +24,7 @@ jobs:
         id: cache
         with:
           path: build/av-${{ matrix.sdk }}
-          key: av8-${{ matrix.sdk }}-${{ hashFiles('scripts/build-av.sh') }}
+          key: av8-${{ runner.arch }}-${{ matrix.sdk }}-${{ hashFiles('scripts/build-av.sh') }}
       - name: Compile local-only FFmpeg libraries
         run: bash scripts/build-av.sh ${{ matrix.sdk }}
       - uses: actions/cache/save@v4

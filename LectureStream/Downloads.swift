@@ -7,6 +7,12 @@ struct DownloadOption: Decodable, Identifiable {
     let friendlyName: String
     let downloadUrl: String
     var id: String { downloadUrl }
+    var presentation = false
+    init(friendlyName: String, downloadUrl: String, presentation: Bool = false) {
+        self.friendlyName = friendlyName
+        self.downloadUrl = downloadUrl
+        self.presentation = presentation
+    }
     private enum CodingKeys: String, CodingKey { case friendlyName, downloadUrl, downloadURL }
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -17,7 +23,7 @@ struct DownloadOption: Decodable, Identifiable {
 }
 private struct DownloadDetails: Decodable {
     struct Permissions: Decodable { let downloadsEnabled: Bool? }
-    struct Stream: Decodable { let id: Int?; let liveNow: Bool?; let downloads: [DownloadOption]? }
+    struct Stream: Decodable { let id: Int?; let liveNow: Bool?; let downloads: [DownloadOption]?; let playlistUrlPres: String? }
     let course: Permissions
     let stream: Stream
 }
@@ -26,10 +32,11 @@ struct OfflineLecture: Codable, Identifiable {
     let variant: String
     let filename: String
     let bytes: Int64
+    var packagePath: String? = nil
     var id: Int { video.id }
 }
 private enum OfflineError: LocalizedError {
-    case unavailable, invalidMedia, badResponse, busy, http(Int), playlist
+    case unavailable, invalidMedia, badResponse, busy, http(Int)
     var errorDescription: String? {
         switch self {
         case .unavailable: return "Downloads are not available for this lecture or your current TUM session."
@@ -37,7 +44,6 @@ private enum OfflineError: LocalizedError {
         case .badResponse: return "The download was refused or interrupted. Try signing in again or retry later."
         case .busy: return "Finish or cancel the current download first."
         case .http(let code): return "TUM Live download returned HTTP \(code). Check sign-in or retry."
-        case .playlist: return "This option returns an HLS playlist, not a downloadable video. Choose an authorized MP4 option if available."
         }
     }
 }
@@ -57,6 +63,58 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             safe.setValue(nil, forHTTPHeaderField: "Authorization")
         }
         completionHandler(safe)
+    }
+}
+
+// Delegate callbacks and continuation setup run on the main queue.
+private final class OfflineHLS: NSObject, AVAssetDownloadDelegate, @unchecked Sendable {
+    private var location: URL?
+    private var completion: CheckedContinuation<URL, Error>?
+    private let report: @Sendable (Double?) -> Void
+
+    init(report: @escaping @Sendable (Double?) -> Void) { self.report = report }
+
+    @MainActor func save(url: URL, title: String, cookies: [HTTPCookie]) async throws -> URL {
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: url, options: [AVURLAssetHTTPCookiesKey: cookies])
+        let configuration = URLSessionConfiguration.background(withIdentifier: "de.lecturestream.hls." + UUID().uuidString)
+        configuration.isDiscretionary = false
+        configuration.sessionSendsLaunchEvents = false
+        let session = AVAssetDownloadURLSession(configuration: configuration, assetDownloadDelegate: self, delegateQueue: .main)
+        defer { session.finishTasksAndInvalidate() }
+        let task = session.makeAssetDownloadTask(downloadConfiguration: AVAssetDownloadConfiguration(asset: asset, title: title))
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                completion = continuation
+                task.resume()
+                if Task.isCancelled { task.cancel() }
+            }
+        }, onCancel: { task.cancel() })
+    }
+
+    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, willDownloadTo location: URL) {
+        self.location = location
+    }
+    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didFinishDownloadingTo location: URL) {
+        self.location = location
+    }
+    func urlSession(_ session: URLSession, assetDownloadTask: AVAssetDownloadTask, didLoad timeRange: CMTimeRange,
+                    totalTimeRangesLoaded loadedTimeRanges: [NSValue], timeRangeExpectedToLoad: CMTimeRange) {
+        let total = timeRangeExpectedToLoad.duration.seconds
+        let loaded = loadedTimeRanges.reduce(0.0) { $0 + $1.timeRangeValue.duration.seconds }
+        if total.isFinite, total > 0, loaded.isFinite { report(min(0.99, max(0, loaded / total))) }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        guard let completion else { return }
+        self.completion = nil
+        if let error {
+            if let location { try? FileManager.default.removeItem(at: location) }
+            completion.resume(throwing: error)
+        } else if let location {
+            completion.resume(returning: location)
+        } else {
+            completion.resume(throwing: OfflineError.invalidMedia)
+        }
     }
 }
 
@@ -93,25 +151,61 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     func signOut() {
         cancel()
         if scope != "guest" {
+            for item in items where item.packagePath != nil {
+                if let url = storedURL(item) { try? FileManager.default.removeItem(at: url) }
+            }
             try? FileManager.default.removeItem(at: directory)
             UserDefaults.standard.removeObject(forKey: metadataKey)
         }
         setAccount(nil)
         clearFailure()
     }
+    // AVFoundation owns the package location. Keep a container-relative path
+    // because the absolute sandbox prefix can change after an app update.
+    private var home: URL { URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).resolvingSymlinksInPath() }
+    private func storedURL(_ item: OfflineLecture) -> URL? {
+        guard let path = item.packagePath else { return directory.appendingPathComponent(item.filename) }
+        let url = home.appendingPathComponent(path).resolvingSymlinksInPath()
+        guard url.path.hasPrefix(home.path + "/"), url.pathExtension == "movpkg" else { return nil }
+        return url
+    }
+    private nonisolated static func packageSize(_ url: URL) throws -> Int64 {
+        guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey]) else { throw OfflineError.invalidMedia }
+        var bytes: Int64 = 0
+        for case let file as URL in files {
+            let info = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if info.isRegularFile == true { bytes += Int64(info.fileSize ?? 0) }
+        }
+        return bytes
+    }
     func localURL(for video: Video) -> URL? {
         guard let item = items.first(where: { $0.id == video.id && $0.video.courseSlug == video.courseSlug }) else { return nil }
-        let url = directory.appendingPathComponent(item.filename)
+        guard let url = storedURL(item) else { return nil }
         return FileManager.default.fileExists(atPath: url.path) ? url : nil
     }
     func options(for video: Video, api: TUMAPI) async throws -> [DownloadOption] {
         let result: DownloadDetails = try await api.get("streams/\(video.courseSlug)/\(video.id)")
-        guard result.course.downloadsEnabled == true, result.stream.liveNow != true,
+        guard result.course.downloadsEnabled == true, result.stream.liveNow != true, video.lecture.liveNow != true,
               result.stream.id == nil || result.stream.id == video.id else { throw OfflineError.unavailable }
-        let options = (result.stream.downloads ?? []).filter { safeURL($0.downloadUrl) != nil }
+        var options = (result.stream.downloads ?? []).filter { safeURL($0.downloadUrl) != nil }
+        if let value = result.stream.playlistUrlPres, let url = presentationURL(value),
+           !options.contains(where: { safeURL($0.downloadUrl) == url }) {
+            options.append(DownloadOption(friendlyName: "Presentation (offline)", downloadUrl: url.absoluteString, presentation: true))
+        }
         guard !options.isEmpty else { throw OfflineError.unavailable }
         return options
     }
+    // Strip the stream template placeholder only in the path. Signed queries
+    // must reach the media server byte-for-byte, including any "quality" key.
+    private func presentationURL(_ value: String) -> URL? {
+        guard let url = safeURL(value),
+              var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        parts.percentEncodedPath = parts.percentEncodedPath
+            .replacingOccurrences(of: "/quality/", with: "/")
+            .replacingOccurrences(of: "quality", with: "")
+        return parts.url
+    }
+
     private func safeURL(_ value: String) -> URL? {
         guard !value.isEmpty, let url = URL(string: value, relativeTo: TUMAPI.base)?.absoluteURL,
               url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else { return nil }
@@ -146,7 +240,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         do {
             // Recheck server permission and resolve a fresh link immediately before transfer.
             let fresh = try await options(for: video, api: api)
-            guard let option = fresh.first(where: { $0.downloadUrl == choice.downloadUrl }) ?? fresh.first(where: { $0.friendlyName == choice.friendlyName }),
+            guard let option = fresh.first(where: { $0.downloadUrl == choice.downloadUrl }) ?? fresh.first(where: { $0.presentation == choice.presentation && $0.friendlyName == choice.friendlyName }),
                   let url = safeURL(option.downloadUrl) else { throw OfflineError.unavailable }
             try Task.checkCancellation()
             guard token == ticket else { return }
@@ -166,6 +260,8 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
                     configuration.httpCookieStorage?.setCookie(cookie)
                 }
             }
+            try Task.checkCancellation()
+            guard token == ticket else { return }
             let delegate = TransferDelegate { [weak self] fraction in
                 Task { @MainActor in
                     guard let self, self.token == ticket else { return }
@@ -174,7 +270,10 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             }
             let session = URLSession(configuration: configuration)
             defer { session.finishTasksAndInvalidate() }
-            let (temporary, response) = try await session.download(for: URLRequest(url: url), delegate: delegate)
+            var request = URLRequest(url: url)
+            request.setValue(TUMAPI.base.absoluteString + "/", forHTTPHeaderField: "Referer")
+            let (temporary, response) = try await session.download(for: request, delegate: delegate)
+            defer { try? FileManager.default.removeItem(at: temporary) }
             try Task.checkCancellation()
             guard token == ticket else { return }
             guard let http = response as? HTTPURLResponse, http.url?.scheme == "https" else { throw OfflineError.badResponse }
@@ -183,22 +282,40 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             let handle = try FileHandle(forReadingFrom: temporary)
             let prefix = try handle.read(upToCount: 4096) ?? Data()
             try handle.close()
-            if http.url?.pathExtension.lowercased() == "m3u8" || mime.contains("mpegurl") || prefix.starts(with: Data("#EXTM3U".utf8)) {
-                throw OfflineError.playlist
-            }
-            // Some download servers send generic or missing MIME types. Reject
-            // HTML/login responses, then let AVFoundation validate actual media.
-            guard !mime.contains("html"), !mime.contains("json"),
+            let playlist = prefix.starts(with: Data("#EXTM3U".utf8))
+            if playlist {
+                progress = nil
+            } else {
+                // Some download servers send generic or missing MIME types. Reject
+                // HTML/login responses, then let AVFoundation validate actual media.
+                guard !mime.contains("html"), !mime.contains("json"),
                   mime.hasPrefix("video/") || mime.isEmpty || ["application/octet-stream", "application/mp4", "binary/octet-stream", "text/plain", "application/force-download"].contains(mime) else { throw OfflineError.invalidMedia }
+            }
             var folder = directory
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             var exclude = URLResourceValues(); exclude.isExcludedFromBackup = true
             try folder.setResourceValues(exclude)
-            let filename = UUID().uuidString + ".mp4"
-            let destination = folder.appendingPathComponent(filename)
-            try FileManager.default.moveItem(at: temporary, to: destination)
-            staged = destination
-            try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
+            let destination: URL
+            var packagePath: String?
+            if playlist {
+                guard let final = http.url, safeURL(final.absoluteString) != nil else { throw OfflineError.badResponse }
+                let eligible = configuration.httpCookieStorage?.cookies(for: final) ?? []
+                let downloader = OfflineHLS(report: delegate.report)
+                destination = try await downloader.save(url: final, title: video.lecture.title, cookies: eligible)
+                staged = destination
+                let path = destination.resolvingSymlinksInPath().path
+                guard path.hasPrefix(home.path + "/"), destination.pathExtension == "movpkg" else { throw OfflineError.invalidMedia }
+                packagePath = String(path.dropFirst(home.path.count + 1))
+            } else {
+                destination = folder.appendingPathComponent(UUID().uuidString + ".mp4")
+                staged = destination
+                try FileManager.default.moveItem(at: temporary, to: destination)
+            }
+            try Task.checkCancellation()
+            guard token == ticket else { return }
+            if !playlist {
+                try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: destination.path)
+            }
             let asset = AVURLAsset(url: destination)
             let playable = try await asset.load(.isPlayable)
             let tracks = try await asset.loadTracks(withMediaType: .video)
@@ -206,19 +323,25 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
             guard playable, !tracks.isEmpty, duration.seconds.isFinite, duration.seconds > 0 else { throw OfflineError.invalidMedia }
             try Task.checkCancellation()
             guard token == ticket else { return }
-            let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
-            let bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            let bytes: Int64
+            if playlist {
+                guard asset.assetCache?.isPlayableOffline == true else { throw OfflineError.invalidMedia }
+                bytes = try await Task.detached(priority: .utility) { try Self.packageSize(destination) }.value
+                try Task.checkCancellation()
+                guard token == ticket else { return }
+            } else {
+                let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
+                bytes = (attributes[.size] as? NSNumber)?.int64Value ?? 0
+            }
             guard bytes > 0 else { throw OfflineError.invalidMedia }
-            if let previous = items.first(where: { $0.id == video.id }) { try? FileManager.default.removeItem(at: folder.appendingPathComponent(previous.filename)) }
+            if let previous = items.first(where: { $0.id == video.id }), let old = storedURL(previous), old != destination { try? FileManager.default.removeItem(at: old) }
             items.removeAll { $0.id == video.id }
-            items.insert(OfflineLecture(video: video.localCopy, variant: option.friendlyName, filename: filename, bytes: bytes), at: 0)
+            items.insert(OfflineLecture(video: video.localCopy, variant: option.friendlyName, filename: destination.lastPathComponent, bytes: bytes, packagePath: packagePath), at: 0)
             save()
             completed = true
             message = "Download complete."
-        } catch is CancellationError {
-            return
         } catch {
-            if token == ticket {
+            if token == ticket && !Task.isCancelled {
                 // Avoid leaking signed URLs in error messages.
                 failedVideo = video.localCopy
                 failedChoice = choice
@@ -228,7 +351,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
         }
     }
     func remove(_ item: OfflineLecture) {
-        try? FileManager.default.removeItem(at: directory.appendingPathComponent(item.filename))
+        if let url = storedURL(item) { try? FileManager.default.removeItem(at: url) }
         items.removeAll { $0.id == item.id }
         save()
     }
@@ -237,7 +360,7 @@ private final class TransferDelegate: NSObject, URLSessionDownloadDelegate {
     }
     private func restore() {
         items = UserDefaults.standard.data(forKey: metadataKey).flatMap { try? JSONDecoder().decode([OfflineLecture].self, from: $0) } ?? []
-        items = items.filter { FileManager.default.fileExists(atPath: directory.appendingPathComponent($0.filename).path) }
+        items = items.filter { item in storedURL(item).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
         save()
     }
 }
@@ -261,7 +384,7 @@ struct DownloadOptionsView: View {
                 } else if downloads.failedVideo?.id == video.id {
                     Text(downloads.message ?? "Download failed").foregroundStyle(.secondary)
                     Button("Retry download") { downloads.retry(api: store.api) }
-                    Button("Choose another download") { downloads.clearFailure(); Task { await load() } }
+                    Button("Choose another download") { downloads.clearFailure() }
                 } else if loading {
                     ProgressView("Checking download availability…")
                 } else if let error {
@@ -280,7 +403,9 @@ struct DownloadOptionsView: View {
                 }
             }.navigationTitle("Download lecture").navigationBarTitleDisplayMode(.inline)
                 .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } } }
-        }.task { if downloads.localURL(for: video) == nil && downloads.activeVideo?.id != video.id { await load() } }
+        }.task(id: downloads.activeVideo?.id == video.id || downloads.failedVideo?.id == video.id) {
+            if downloads.localURL(for: video) == nil && downloads.activeVideo?.id != video.id && downloads.failedVideo?.id != video.id { await load() }
+        }
     }
     private func load() async {
         loading = true; error = nil

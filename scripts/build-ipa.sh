@@ -11,6 +11,9 @@ test -f "$app/Info.plist"
 # Fail rather than publish an IPA without iOS Background Modes: audio/AirPlay/PiP.
 test "$(/usr/libexec/PlistBuddy -c 'Print :UIBackgroundModes:0' "$app/Info.plist")" = audio
 test -f "$app/LectureStream"
+test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:0' "$app/Info.plist")" = 1
+test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:1' "$app/Info.plist")" = 2
+echo "Verified iPhone and iPad support"
 xcrun lipo "$app/LectureStream" -verify_arch arm64
 rm -rf "$build_dir/Payload"
 mkdir -p "$build_dir/Payload"

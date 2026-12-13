@@ -162,10 +162,11 @@ struct DesktopRoot: View {
                 }
                 if current == .history && !store.library.history.isEmpty { Button("Clear history") { store.clearHistory() }.buttonStyle(.borderless) }
                 if current == .downloads {
-                    if let message = downloads.message { Text(message).font(.caption).foregroundStyle(.secondary) }
+                    if let message = downloads.message { Text(message).font(.caption).foregroundStyle(downloads.failed ? Color.red : Color.secondary).textSelection(.enabled) }
                     if let active = downloads.activeVideo {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(active.lecture.title).font(.caption.bold())
+                            Text(downloads.phase).font(.caption).foregroundStyle(.secondary)
                             if let fraction = downloads.progress {
                                 ProgressView(value: fraction)
                                 Text(fraction.formatted(.percent.precision(.fractionLength(0)))).font(.caption2)
@@ -410,16 +411,23 @@ private struct MacDownloadDialog: View {
             Text(video.lecture.title).foregroundStyle(.secondary)
             if downloads.localURL(for: video) != nil {
                 Label("Already available offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            } else if downloads.activeVideo?.id == video.id {
+                Text(downloads.phase).font(.callout)
+                if let fraction = downloads.progress { ProgressView(value: fraction) } else { ProgressView() }
+                Button("Cancel download", role: .destructive) { downloads.cancel() }
             } else if loading {
                 ProgressView("Checking availability…")
             } else if let error {
                 Text(error).font(.callout).foregroundStyle(.secondary)
                 Button("Retry") { Task { await load() } }
             } else {
+                if downloads.lastAttemptID == video.id, let message = downloads.message {
+                    Text(message).font(.callout).foregroundStyle(downloads.failed ? Color.red : Color.secondary).textSelection(.enabled)
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         ForEach(choices) { choice in
-                            Button { downloads.begin(video: video, choice: choice, api: store.api); dismiss() } label: {
+                            Button { downloads.begin(video: video, choice: choice, api: store.api) } label: {
                                 Label(choice.friendlyName.isEmpty ? "Video" : choice.friendlyName, systemImage: "arrow.down.circle")
                             }.buttonStyle(.borderedProminent).disabled(downloads.activeVideo != nil)
                         }

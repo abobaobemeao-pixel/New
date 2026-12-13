@@ -18,7 +18,7 @@ esac
 export SDKROOT="$(xcrun --sdk "$sdk" --show-sdk-path)"
 ./configure --prefix="$root" --target-os=darwin --arch="$arch" --enable-cross-compile --disable-x86asm \
   --cc="$(xcrun --sdk "$sdk" -f clang)" --sysroot="$SDKROOT" \
-  --extra-asflags="-target $target" --extra-cflags="-target $target" --extra-ldflags="-target $target" \
+  --disable-asm --extra-cflags="-target $target" --extra-ldflags="-target $target" \
   --disable-autodetect --disable-network --disable-doc --disable-debug --disable-programs \
   --disable-avdevice --disable-avfilter --disable-swresample --disable-swscale \
   --disable-everything --enable-protocol=file --enable-demuxer=mpegts,mov,aac,mp3 \

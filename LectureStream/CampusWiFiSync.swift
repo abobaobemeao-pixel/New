@@ -652,7 +652,15 @@ struct CampusWiFiPair: Equatable, Sendable {
 
     var shortID: String { String(deviceID.prefix(4)) }
 
-    private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    // Only iPhone and iPad pause in Low Power Mode. The Mac keeps syncing so
+    // phones can always find it; it is usually plugged in or has battery to spare.
+    private var lowPower: Bool {
+        #if os(iOS)
+        return ProcessInfo.processInfo.isLowPowerModeEnabled
+        #else
+        return false
+        #endif
+    }
     private var allowedToRun: Bool { !lowPower || manualUntil > Date() }
 
     // MARK: Settings
@@ -1063,7 +1071,7 @@ final class CampusBackgroundTask: @unchecked Sendable {
         #if os(iOS)
         return "iOS only allows syncing while CampusStream is open, plus a short time after you leave it. Automatic sync pauses in Low Power Mode; Sync now still works."
         #else
-        return "The Mac syncs whenever CampusStream is running, except in Low Power Mode, where only Sync now works."
+        return "The Mac syncs whenever CampusStream is running, also in Low Power Mode."
         #endif
     }
 }

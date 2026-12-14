@@ -1,0 +1,76 @@
+# CampusStream builds on Codemagic (https://codemagic.io), as an alternative
+# to GitHub Actions when GitHub's macOS machines are unavailable.
+#
+# Both workflows use the free Mac mini M2 machines (500 free minutes a month
+# on a personal account) and Xcode 16.4, the same Xcode as the GitHub builds.
+# They produce the same unsigned files: an IPA to sideload and a Mac DMG.
+# Pushing to wifi-sync starts both; you can also start either by hand.
+
+workflows:
+  ios-ipa:
+    name: iPhone and iPad IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: 16.4
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/build/av-iphoneos
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: wifi-sync
+          include: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Show Xcode version
+        script: xcodebuild -version
+      - name: Install XcodeGen
+        script: brew install xcodegen
+      - name: Compile local-only FFmpeg libraries (cached after the first build)
+        script: bash scripts/build-av.sh iphoneos
+      - name: Build unsigned iPhone and iPad IPA
+        script: |
+          bash scripts/build-ipa.sh
+          mkdir -p build/Source
+          git archive --format=zip -o build/Source/CampusStream.zip HEAD
+          cp build/av-iphoneos/source.tar.gz build/av-iphoneos/COPYING.LGPLv2.1 build/Source/
+    artifacts:
+      - build/LectureStream.ipa
+      - build/Source/**
+
+  macos-app:
+    name: Mac app
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      xcode: 16.4
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/macOS/build/remux
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: wifi-sync
+          include: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Show Xcode version
+        script: xcodebuild -version
+      - name: Test USB sync helper
+        script: |
+          python3 -m unittest discover -s macOS/USBHelper -p 'test_*.py'
+          bash -n macOS/USBHelper/setup-usb-sync.command
+      - name: Validate Xcode project
+        script: |
+          plutil -lint macOS/LectureStreamMac.xcodeproj/project.pbxproj
+          xcodebuild -list -project macOS/LectureStreamMac.xcodeproj
+      - name: Build offline media helper (cached after the first build)
+        script: bash macOS/build-remux.sh
+      - name: Build Mac app and disk image
+        script: bash macOS/build-mac.sh
+    artifacts:
+      - macOS/build/CampusStream-macOS.dmg
+      - macOS/build/CampusStream-macOS.zip

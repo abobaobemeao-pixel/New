@@ -75,6 +75,10 @@ struct CampusTextMarkupEdit: Sendable {
     enum Action: Sendable {
         case add(CampusTextMarkupKind, CGRect, CampusMarkerColor)
         case remove(CampusTextMarkupKind, CGRect)
+        /// Sets the note shown with a mark (empty removes it).
+        case note(CampusTextMarkupKind, CGRect, String)
+        case bookmark(String)
+        case unbookmark
     }
     let page: Int
     let action: Action
@@ -102,6 +106,12 @@ struct CampusTextMarkupEdit: Sendable {
                 page.addAnnotation(annotation(kind, rect, color))
             case .remove(let kind, let rect):
                 if let existing = page.annotations.first(where: { matches($0, kind, rect) }) { page.removeAnnotation(existing) }
+            case .note(let kind, let rect, let text):
+                if let existing = page.annotations.first(where: { matches($0, kind, rect) }) { existing.contents = text.isEmpty ? nil : text }
+            case .bookmark(let title):
+                CampusBookmarks.add(document, page: edit.page, title: title)
+            case .unbookmark:
+                CampusBookmarks.remove(document, page: edit.page)
             }
         }
         guard document.write(to: target) else {
@@ -194,6 +204,61 @@ struct CampusTextMarkupEdit: Sendable {
         }) else { return nil }
         return (mark, page)
     }
+    // MARK: Notes, bookmarks and page jumps
+
+    /// The mark whose note is being edited; the reader shows a text field for it.
+    struct NoteTarget: Identifiable {
+        let id = UUID()
+        let annotation: PDFAnnotation
+        let page: PDFPage
+    }
+    @Published var noteTarget: NoteTarget?
+    @Published var noteText = ""
+    /// Bookmarked pages of the open document (0-based).
+    @Published private(set) var bookmarkedPages: Set<Int> = []
+    /// A page to show once the document is in the view.
+    var pendingPage: Int?
+
+    func beginNote(_ annotation: PDFAnnotation, on page: PDFPage) {
+        noteText = annotation.contents ?? ""
+        noteTarget = NoteTarget(annotation: annotation, page: page)
+    }
+    func saveNote() {
+        guard let target = noteTarget, let onEdits, let kind = CampusTextMarkupKind.of(target.annotation),
+              let document = target.page.document else { noteTarget = nil; return }
+        let text = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        target.annotation.contents = text.isEmpty ? nil : text
+        onEdits([CampusTextMarkupEdit(page: document.index(for: target.page), action: .note(kind, target.annotation.bounds, text))])
+        noteTarget = nil
+    }
+    func refreshBookmarks() {
+        let pages = view?.document.map { Set(CampusBookmarks.list($0).map(\.page)) } ?? []
+        if pages != bookmarkedPages { bookmarkedPages = pages }
+    }
+    func toggleBookmark(page index: Int) {
+        guard let onEdits, let document = view?.document, index >= 0, index < document.pageCount else { return }
+        if CampusBookmarks.contains(document, page: index) {
+            CampusBookmarks.remove(document, page: index)
+            onEdits([CampusTextMarkupEdit(page: index, action: .unbookmark)])
+        } else {
+            let title = "Page \(index + 1)"
+            CampusBookmarks.add(document, page: index, title: title)
+            onEdits([CampusTextMarkupEdit(page: index, action: .bookmark(title))])
+        }
+        refreshBookmarks()
+    }
+    func go(toPage index: Int) {
+        guard let view, let page = view.document?.page(at: index) else { pendingPage = index; return }
+        view.go(to: page)
+    }
+    /// Called by the PDF view after it shows a document.
+    func applyPendingPage() {
+        guard let index = pendingPage, let view, let document = view.document, let page = document.page(at: min(index, max(0, document.pageCount - 1))) else { return }
+        pendingPage = nil
+        // Wait for the first layout, or PDFKit snaps back to the first page.
+        DispatchQueue.main.async { [weak view] in view?.go(to: page) }
+    }
+
     func remove(_ annotation: PDFAnnotation, on page: PDFPage) {
         guard let onEdits, let kind = CampusTextMarkupKind.of(annotation), let document = page.document else { return }
         let rect = annotation.bounds

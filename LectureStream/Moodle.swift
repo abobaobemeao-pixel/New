@@ -1394,10 +1394,70 @@ struct MoodleScreen: View {
     @State private var confirmReset = false
     @State private var showNoteLibrary = false
     @State private var pendingStudyPDF: MoodleFile?
+    @State private var studySheet: CampusStudySheet?
+    @State private var studyGroups: [CampusMarkGroup]?
+    @State private var studyFiles: [String: MoodleFile] = [:]
+    @EnvironmentObject private var window: CampusWindow
     @State private var showHidden = false
 
     private var currentSaved: OfflineMoodleCourse? {
         model.currentCourse.flatMap { offline.course(for: $0.url) }
+    }
+    private func openStudySheet(_ sheet: CampusStudySheet) {
+        studyGroups = nil
+        switch sheet {
+        case .search:
+            studyFiles = Dictionary(CampusStudyMaterials.all(offline: offline).map { ($0.source.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
+        case .marks(let course):
+            let items = CampusStudyMaterials.moodle(course: course.url, offline: offline)
+            studyFiles = Dictionary(items.map { ($0.file.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
+            Task { studyGroups = await CampusStudyScan.scan(CampusStudyMaterials.pdfs(items)) }
+        case .exam(let course):
+            let items = CampusStudyMaterials.moodle(course: course.url, offline: offline, everything: true)
+            studyFiles = Dictionary(items.map { ($0.file.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
+        case .storage: break
+        }
+        studySheet = sheet
+    }
+    /// Closes the sheet, then opens the file at a page once it is gone.
+    private func openStudyFile(_ url: URL, page: Int?) {
+        let file = studyFiles[url.path] ?? CampusStudyPDF.file(at: url)
+        if let page { CampusPageRequest.request(file.url, page: page) }
+        pendingStudyPDF = file
+        studySheet = nil
+    }
+    @ViewBuilder private func studySheetContent(_ sheet: CampusStudySheet) -> some View {
+        switch sheet {
+        case .search:
+            CampusSearchAllView(sources: CampusStudyMaterials.all(offline: offline).map(\.source)) { hit in
+                openStudyFile(hit.source.url, page: hit.page)
+            } close: { studySheet = nil }
+        case .marks(let course):
+            CampusMarksView(title: course.title, groups: studyGroups) { group, entry in
+                openStudyFile(group.url, page: entry.page)
+            } close: { studySheet = nil }
+        case .exam(let course):
+            let items = CampusStudyMaterials.moodle(course: course.url, offline: offline, everything: true)
+            let materials = items.filter { $0.key.hasPrefix("campus-local") == false }.map {
+                CampusExamMaterial(id: $0.key, title: $0.title, viewed: $0.viewed,
+                                   file: FileManager.default.fileExists(atPath: $0.file.url.path) ? $0.file : nil)
+            }
+            CampusExamView(title: course.title, key: course.url.absoluteString, materials: materials,
+                           pdfs: CampusStudyMaterials.pdfs(items.filter { FileManager.default.isReadableFile(atPath: $0.file.url.path) }),
+                           open: { url, page in openStudyFile(url, page: page) },
+                           close: { studySheet = nil }) {
+                CampusExamLectures(key: course.url.absoluteString) { video in
+                    studySheet = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { window.player = video }
+                }
+            }
+        case .storage:
+            CampusStorageView(entries: {
+                CampusStudyMaterials.storage(offline: offline, lectures: [FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                    .appendingPathComponent("LectureDownloads", isDirectory: true)])
+            }, note: "Removing downloads keeps your annotated PDFs, your own files and your notes.",
+               close: { studySheet = nil })
+        }
     }
     private var filtered: [MoodleLink] {
         let tokens = MoodleSearch.words(search)
@@ -1530,8 +1590,11 @@ struct MoodleScreen: View {
         for folder in personal { add(folder, depth: 0) }
         return result
     }
-    private func move(_ item: MoodleLink, to target: CampusMoveTarget, course: MoodleLink) {
+    private func move(_ item: MoodleLink, to target: CampusMoveTarget, course: MoodleLink, undoable: Bool = true) {
         movingMaterial = nil
+        let targets = moveTargets(for: item, course: course)
+        let originID = importedPDFs.containerID(of: item.url, course: course.url, among: targets.map(\.id))
+        let origin = originID.flatMap { id in id.isEmpty ? CampusMoveTarget(id: "", name: "Course top level", depth: 0, symbol: "tray.full") : targets.first { $0.id == id } }
         let folders = importedPDFs.folders(course: course.url, all: true) + courseRoots
         let destination = target.id.isEmpty ? nil : folders.first { $0.url.absoluteString == target.id }
         guard target.id.isEmpty || destination != nil else { materialError = "That folder is no longer available."; return }
@@ -1540,6 +1603,12 @@ struct MoodleScreen: View {
             // Keep the viewed mark with the file at its new address.
             if moved != item.url, offline.isViewed(item.url, course: course.url), !offline.isViewed(moved, course: course.url) {
                 offline.toggleViewed(moved, course: course.url)
+            }
+            if undoable, let origin, origin.id != target.id {
+                let back = MoodleLink(title: item.title, url: moved, section: item.section)
+                CampusUndo.shared.offer("Moved \u{201C}" + item.title + "\u{201D}") {
+                    move(back, to: origin, course: course, undoable: false)
+                }
             }
             if let destination {
                 search = ""
@@ -1703,6 +1772,8 @@ struct MoodleScreen: View {
                         }
                         Button { model.calendar() } label: { Label("Moodle calendar", systemImage: "calendar") }
                         Button { showNoteLibrary = true } label: { Label("GoodNotes & USB sync", systemImage: "square.and.pencil") }
+                        Button { openStudySheet(.search) } label: { Label("Search all materials", systemImage: "doc.text.magnifyingglass") }
+                        Button { openStudySheet(.storage) } label: { Label("Storage", systemImage: "internaldrive") }
                         Button { model.showPage() } label: { Label("Official Moodle page", systemImage: "globe") }
                         Button(role: .destructive) { confirmReset = true } label: { Label("Clear Moodle session", systemImage: "person.crop.circle.badge.xmark") }
                     } label: { Image(systemName: "ellipsis.circle") }
@@ -1821,7 +1892,7 @@ struct MoodleScreen: View {
                     Spacer()
                     Button(request.personal ? "Delete permanently" : "Remove downloads", role: .destructive) {
                         do {
-                            if request.personal { try importedPDFs.delete(request.item.url) }
+                            if request.personal { try importedPDFs.deleteOfferingUndo(request.item.url, title: request.item.title) }
                             else if let course = request.course { try offline.removeDownloads(request.item, in: course) }
                             else { throw NSError(domain: "CampusStream.Deletion", code: 1, userInfo: [NSLocalizedDescriptionKey: "The downloaded course is no longer available."]) }
                             expandedFolders.remove(request.item.url)
@@ -1856,9 +1927,15 @@ struct MoodleScreen: View {
                     self.pendingStudyPDF = nil
                 }
             }) { CampusNotesPanel(file: nil, onViewPDF: { pendingStudyPDF = $0; showNoteLibrary = false }) }
+            .campusUndoBanner()
             .fullScreenCover(item: $model.preview) { file in
                 MoodleFileSheet(file: file).interactiveDismissDisabled(true)
             }
+            .sheet(item: $studySheet, onDismiss: {
+                guard let file = pendingStudyPDF else { return }
+                pendingStudyPDF = nil
+                model.preview = file
+            }) { sheet in studySheetContent(sheet) }
         }
     }
     private var nativeContent: some View {
@@ -1937,6 +2014,10 @@ struct MoodleScreen: View {
                     Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
                     
                     Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
+                    HStack(spacing: 16) {
+                        Button { openStudySheet(.marks(course)) } label: { Label("Highlights", systemImage: "highlighter") }
+                        Button { openStudySheet(.exam(course)) } label: { Label("Exam mode", systemImage: "graduationcap") }
+                    }
                     if let saved = currentSaved {
                         let materials = saved.entries.filter { !$0.link.isFolder }
                         Text("Version \(saved.version) · \(materials.filter { offline.isViewed($0.url, course: saved.url) }.count)/\(materials.count) viewed")
@@ -2619,6 +2700,8 @@ private struct MoodlePDFReader: View {
     /// already shows it, so it is not reloaded and the position stays put.
     var adoptedURL: URL? = nil
     @StateObject private var marker = CampusSelectionMarker()
+    @State private var markGroups: [CampusMarkGroup]?
+    @State private var showingMarks = false
     @State private var document: PDFDocument?
     @State private var page = 1
     @State private var count = 0
@@ -2698,6 +2781,17 @@ private struct MoodlePDFReader: View {
                     } else {
                         Text("Page \(page) of \(count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
+                        if marker.enabled {
+                            let marked = marker.bookmarkedPages.contains(page - 1)
+                            Button { marker.toggleBookmark(page: page - 1) } label: {
+                                Label(marked ? "Remove bookmark" : "Bookmark page", systemImage: marked ? "bookmark.fill" : "bookmark")
+                            }.labelStyle(.iconOnly).accessibilityLabel(marked ? "Remove bookmark" : "Bookmark this page")
+                            Button {
+                                markGroups = document.map { [CampusMarkGroup(title: url.deletingPathExtension().lastPathComponent, url: url, entries: CampusStudyScan.entries(in: $0))] }
+                                showingMarks = true
+                            } label: { Label("Highlights and bookmarks", systemImage: "list.bullet.rectangle") }
+                                .labelStyle(.iconOnly).accessibilityLabel("Highlights and bookmarks")
+                        }
                         Button {
                             showSearch = true
                             searchFocused = true
@@ -2710,12 +2804,26 @@ private struct MoodlePDFReader: View {
             }
         }
         .task(id: url) {
-            if url == adoptedURL, document != nil { return }
+            if let requested = CampusPageRequest.take(url) { marker.pendingPage = requested }
+            CampusReadingPosition.shared.update(url: url, page: marker.pendingPage ?? 0)
+            if url == adoptedURL, document != nil { marker.applyPendingPage(); return }
             let loaded = PDFDocument(url: url)
             document = loaded
             count = loaded?.pageCount ?? 0
             matches = []; target = nil; query = ""; targetRevision += 1
         }
+        .onChange(of: page) { _, value in CampusReadingPosition.shared.update(url: url, page: value - 1) }
+        .sheet(isPresented: $showingMarks) {
+            CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: markGroups) { _, entry in
+                showingMarks = false
+                marker.go(toPage: entry.page)
+            } close: { showingMarks = false }
+        }
+        .alert("Note", isPresented: Binding(get: { marker.noteTarget != nil }, set: { if !$0 { marker.noteTarget = nil } })) {
+            TextField("Note for this mark", text: $marker.noteText)
+            Button("Save") { marker.saveNote() }
+            Button("Cancel", role: .cancel) { marker.noteTarget = nil }
+        } message: { Text("Notes appear in the highlights overview and are saved in the PDF.") }
         .onChange(of: markup.editing) { _, editing in
             if editing {
                 searchFocused = false; showSearch = false
@@ -2826,7 +2934,9 @@ private struct MoodlePDFSurface: UIViewRepresentable {
                 } else { view.go(to: destination) }
             }
             context.coordinator.appliedRevision = -1
+            marker.refreshBookmarks()
         }
+        marker.applyPendingPage()
         view.isInMarkupMode = markup.editing
         context.coordinator.longPress?.isEnabled = markup.editing
         context.coordinator.tickGesture?.isEnabled = markMode
@@ -3045,7 +3155,10 @@ private struct MoodlePDFSurface: UIViewRepresentable {
                 guard let mark = tappedMark, let page = tappedMarkPage, let kind = CampusTextMarkupKind.of(mark) else { return nil }
                 let marker = parent.marker
                 let title = kind == .highlight ? "Remove highlight" : kind == .underline ? "Remove underline" : "Remove strike-through"
-                return UIMenu(children: [UIAction(title: title, image: UIImage(systemName: "eraser"), attributes: .destructive) { _ in
+                let note = UIAction(title: (mark.contents ?? "").isEmpty ? "Add note…" : "Edit note…", image: UIImage(systemName: "text.bubble")) { _ in
+                    marker.beginNote(mark, on: page)
+                }
+                return UIMenu(children: [note, UIAction(title: title, image: UIImage(systemName: "eraser"), attributes: .destructive) { _ in
                     marker.remove(mark, on: page)
                 }])
             }
@@ -3650,3 +3763,72 @@ private struct MoodleNativeTable: View {
     }
 }
 
+
+
+enum CampusStudySheet: Identifiable {
+    case search, storage
+    case marks(MoodleLink), exam(MoodleLink)
+    var id: String {
+        switch self {
+        case .search: return "search"
+        case .storage: return "storage"
+        case .marks(let course): return "marks." + course.url.absoluteString
+        case .exam(let course): return "exam." + course.url.absoluteString
+        }
+    }
+}
+
+/// Exam mode: links a Moodle course to a TUM Live course and lists the
+/// recordings you have not opened yet.
+private struct CampusExamLectures: View {
+    let key: String
+    let play: (Video) -> Void
+    @EnvironmentObject private var store: Store
+    @State private var slug = ""
+    @State private var lectures: [Lecture]?
+    @State private var failure: String?
+    private var storageKey: String { "CampusExam.live." + key }
+    private var linked: Course? { store.enrolled.first { $0.slug == slug } ?? store.courses.first { $0.slug == slug } }
+
+    var body: some View {
+        Section("TUM Live lectures") {
+            Picker("Lecture course", selection: $slug) {
+                Text("None").tag("")
+                ForEach(store.enrolled) { course in Text(course.name).tag(course.slug) }
+                if !slug.isEmpty && !store.enrolled.contains(where: { $0.slug == slug }) { Text(slug).tag(slug) }
+            }
+            if let lectures, let course = linked {
+                let opened = Set(store.library.history.map(\.id))
+                let missing = lectures.filter { !opened.contains($0.id) }
+                ProgressView(value: Double(lectures.count - missing.count), total: Double(max(1, lectures.count)))
+                Text("\(lectures.count - missing.count) of \(lectures.count) recordings opened").font(.subheadline)
+                ForEach(missing.prefix(40)) { lecture in
+                    Button {
+                        let video = Video(lecture: lecture, courseName: course.name, courseSlug: course.slug)
+                        store.open(video)
+                        play(video)
+                    } label: {
+                        Label(lecture.name?.isEmpty == false ? lecture.name! : "Lecture \(lecture.id)", systemImage: "play.circle")
+                    }
+                }
+            } else if let failure {
+                Text(failure).font(.caption).foregroundStyle(.secondary)
+            } else if !slug.isEmpty {
+                ProgressView()
+            } else {
+                Text("Choose the TUM Live course to see which recordings you have not opened.").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .onAppear { slug = UserDefaults.standard.string(forKey: storageKey) ?? "" }
+        .task(id: slug) {
+            UserDefaults.standard.set(slug.isEmpty ? nil : slug, forKey: storageKey)
+            lectures = nil; failure = nil
+            guard let course = linked, let term = course.semester ?? store.selectedSemester else {
+                if !slug.isEmpty { failure = "This course is not in the selected semester." }
+                return
+            }
+            do { lectures = try await store.api.details(course, fallback: term).recordings }
+            catch { failure = error.localizedDescription }
+        }
+    }
+}

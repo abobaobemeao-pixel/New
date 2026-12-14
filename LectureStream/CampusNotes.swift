@@ -275,6 +275,15 @@ private enum CampusNotesError: LocalizedError {
         let id = Self.hash(bytes)
         return record(id) != nil ? id : nil
     }
+    func fileForStoredPath(_ url: URL) -> MoodleFile? {
+        let base = root.standardizedFileURL.path + "/"
+        let path = url.standardizedFileURL.path
+        guard path.hasPrefix(base) else { return nil }
+        let parts = path.dropFirst(base.count).split(separator: "/").map(String.init)
+        guard parts.count == 3, Self.isDigest(parts[0]), let item = record(parts[0]) else { return nil }
+        let annotated = item.versions.first { $0.id == parts[1] }?.kind == "annotated"
+        return preferredPDF(MoodleFile(url: url, studyID: item.id, isAnnotation: annotated))
+    }
     func preferredPDF(_ file: MoodleFile) -> MoodleFile {
         guard file.url.pathExtension.lowercased() == "pdf",
               let id = existingID(for: file, allowHash: true) else { return file }
@@ -576,12 +585,17 @@ private enum CampusNotesError: LocalizedError {
             try visit(directory, parent: parent, depth: 0)
         }
     }
+    /// Your own files in every course (for searching all materials).
+    func allImportedLinks() -> [MoodleLink] { importedLinks(courseID: nil, key: nil) }
     func importedLinks(course: URL, folder: URL?) -> [MoodleLink] {
         guard let courseID = CampusPDFPlacement.course(course) else { return [] }
         let key = folder.flatMap(CampusPDFPlacement.folder)
         if folder != nil && key == nil { return [] }
-        return records.compactMap { record in
-            guard let p = record.placement, p.valid, p.courseID == courseID, p.documentID == record.id,
+        return importedLinks(courseID: courseID, key: key)
+    }
+    private func importedLinks(courseID: String?, key: String?) -> [MoodleLink] {
+        records.compactMap { record in
+            guard let p = record.placement, p.valid, courseID == nil || p.courseID == courseID, p.documentID == record.id,
                   key == nil || p.folderKey == key,
                   !deletedIDs.contains(record.id), !CampusPersonalFolders.shared.isDeletedKey(p.folderKey) else { return nil }
             if let version = record.versions.first(where: { $0.kind == "file" }),
@@ -925,6 +939,50 @@ private enum CampusNotesError: LocalizedError {
               let item = record(url.deletingPathExtension().lastPathComponent), item.placement != nil else { throw CampusNotesError.invalid }
         try remove(item)
     }
+    /// Deletes one of your own files and returns a way to bring it back for a
+    /// short while. Copies of its versions wait in a temporary folder; undoing
+    /// adds them again in the same folder (under a new ID, since the deletion
+    /// of the old ID may already have synced).
+    func removePersonalUndoable(_ url: URL) throws -> (undo: () -> Void, expire: () -> Void) {
+        guard url.scheme == "campus-local", ["pdf", "file"].contains(url.host ?? ""),
+              let item = record(url.deletingPathExtension().lastPathComponent), let old = item.placement else { throw CampusNotesError.invalid }
+        let stash = FileManager.default.temporaryDirectory.appendingPathComponent("CampusUndo", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: stash, withIntermediateDirectories: true)
+        let versions = item.versions.sorted { a, b in
+            let firstA = a.kind == "original" || a.kind == "file", firstB = b.kind == "original" || b.kind == "file"
+            return firstA != firstB ? firstA : a.date < b.date
+        }
+        var saved: [(CampusNoteVersion, URL)] = []
+        for (index, version) in versions.enumerated() {
+            guard let local = self.url(version, in: item) else { continue }
+            let copy = stash.appendingPathComponent(String(index))
+            if (try? FileManager.default.copyItem(at: local, to: copy)) != nil { saved.append((version, copy)) }
+        }
+        try remove(item)
+        CampusImportedPDFs.shared.changed()
+        let title = item.title
+        let expire: () -> Void = { _ = try? FileManager.default.removeItem(at: stash) }
+        let undo: () -> Void = { [weak self] in
+            defer { expire() }
+            guard let self, !saved.isEmpty else { return }
+            var placement = CampusPDFPlacement(courseID: old.courseID, folderKey: old.folderKey,
+                                               folderTitle: old.folderTitle, originalDigest: old.originalDigest)
+            placement.importID = UUID().uuidString.lowercased()
+            var restored = 0
+            for (version, file) in saved {
+                guard let data = try? self.read(file, maximum: self.maxBytes, allowEmpty: version.kind == "file") else { continue }
+                if (try? self.add(CampusNotePayload(documentID: placement.documentID, title: title, version: version, data: data, placement: placement))) != nil { restored += 1 }
+            }
+            guard restored > 0 else { return }
+            CampusImportedPDFs.shared.changed()
+            let isFile = saved.contains { $0.0.kind == "file" }
+            if let back = URL(string: isFile ? "campus-local://file/" + placement.documentID : "campus-local://pdf/" + placement.documentID + ".pdf") {
+                Self.announceMove(from: url.absoluteString, to: back.absoluteString)
+            }
+        }
+        return (undo, expire)
+    }
     func removePersonalContents(keys: Set<String>) throws {
         for item in records where item.placement.map({ keys.contains($0.folderKey) }) == true {
             try remove(item)
@@ -970,9 +1028,16 @@ private enum CampusNotesError: LocalizedError {
         CampusNoteLibrary.shared.importedLinks(course: course, folder: folder)
     }
     func file(_ url: URL) -> MoodleFile? { CampusNoteLibrary.shared.importedFile(url) }
+    func allLinks() -> [MoodleLink] { CampusNoteLibrary.shared.allImportedLinks() }
     func delete(_ url: URL) throws {
         if url.host == "folder" { try CampusPersonalFolders.shared.delete(url) }
         else { try CampusNoteLibrary.shared.removePersonal(url) }
+    }
+    /// Deletes and offers Undo for a few seconds (files only; folders are deleted at once).
+    func deleteOfferingUndo(_ url: URL, title: String) throws {
+        if url.host == "folder" { try delete(url); return }
+        let result = try CampusNoteLibrary.shared.removePersonalUndoable(url)
+        CampusUndo.shared.offer("Deleted \u{201C}" + title + "\u{201D}", expire: result.expire, undo: result.undo)
     }
     /// Moves one of your own files or folders into another folder of the
     /// same course. Returns the item's address after the move.
@@ -1006,6 +1071,16 @@ private enum CampusNotesError: LocalizedError {
         CampusPersonalFolders.shared.links(course: course, parent: parent, all: all)
     }
     func ancestors(of url: URL, course: URL) -> [URL] { CampusPersonalFolders.shared.ancestors(of: url, course: course) }
+    /// The folder an item is in now ("" for a personal folder at the top
+    /// level), as a move target ID. Used to undo a move.
+    func containerID(of item: URL, course: URL, among targets: [String]) -> String? {
+        if item.scheme == "campus-local", item.host == "folder" {
+            return ancestors(of: item, course: course).first?.absoluteString ?? ""
+        }
+        guard let record = CampusNoteLibrary.shared.record(item.deletingPathExtension().lastPathComponent),
+              let key = record.placement?.folderKey else { return nil }
+        return targets.first { URL(string: $0).flatMap(CampusPDFPlacement.folder) == key }
+    }
 }
 @MainActor enum CampusStudyPDF {
     static func savedAnnotation(for source: URL) -> MoodleFile? {
@@ -1016,6 +1091,11 @@ private enum CampusNotesError: LocalizedError {
     }
     static func alternate(_ file: MoodleFile) -> MoodleFile? {
         CampusNoteLibrary.shared.alternatePDF(file)
+    }
+    /// Turns a path that a reader showed back into a file to open, keeping
+    /// the link to its study record when the path is a saved annotation.
+    static func file(at url: URL) -> MoodleFile {
+        CampusNoteLibrary.shared.fileForStoredPath(url) ?? preferred(MoodleFile(url: url))
     }
 }
 struct CampusMarkupSession: Identifiable {

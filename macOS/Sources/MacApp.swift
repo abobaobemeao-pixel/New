@@ -15,7 +15,7 @@ import AVFoundation
     }
 }
 private enum Destination: String, CaseIterable, Identifiable {
-    case home = "Home", live = "Live now", enrolled = "My courses", courses = "All courses"
+    case home = "Home", live = "Live now", enrolled = "My courses", earlier = "Earlier semesters", courses = "All courses"
     case saved = "Watch later", history = "History", downloads = "Downloads", pinnedCourses = "Pinned courses", pinnedLectures = "Pinned lectures"
     var id: String { rawValue }
     var icon: String {
@@ -23,6 +23,7 @@ private enum Destination: String, CaseIterable, Identifiable {
         case .home: return "house"
         case .live: return "dot.radiowaves.left.and.right"
         case .enrolled: return "graduationcap"
+        case .earlier: return "clock.badge.checkmark"
         case .courses: return "rectangle.stack"
         case .saved: return "bookmark"
         case .pinnedCourses: return "pin.fill"
@@ -50,8 +51,12 @@ struct DesktopRoot: View {
     @State private var confirmSignOut = false
     @State private var deleting: OfflineLecture?
     private var current: Destination { destination ?? .home }
-    private var browsingCourses: Bool { current == .enrolled || current == .courses || current == .pinnedCourses }
+    private var browsingCourses: Bool { current == .enrolled || current == .courses || current == .pinnedCourses || current == .earlier }
     private var courseList: [Course] {
+        if current == .earlier {
+            // Newest semester first, names sorted within each semester.
+            return store.earlier.flatMap(\.courses).filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+        }
         let source = current == .pinnedCourses ? workspace.courses(downloads.scope) : (current == .enrolled ? store.enrolled : store.courses)
         return source
             .filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
@@ -62,7 +67,7 @@ struct DesktopRoot: View {
         switch current {
         case .home: base = store.videos
         case .live: base = store.liveVideos
-        case .enrolled, .courses, .pinnedCourses: base = courseLectures
+        case .enrolled, .courses, .pinnedCourses, .earlier: base = courseLectures
         case .pinnedLectures: base = workspace.lectures(downloads.scope)
         case .saved: base = store.library.saved
         case .history: base = store.library.history
@@ -73,7 +78,7 @@ struct DesktopRoot: View {
     private var navigationSidebar: some View {
             List(selection: $destination) {
                 Section("Discover") {
-                    ForEach([Destination.home, .live, .enrolled, .courses]) { item in
+                    ForEach([Destination.home, .live, .enrolled, .earlier, .courses]) { item in
                         Label(item.rawValue, systemImage: item.icon).tag(item)
                     }
                 }
@@ -140,6 +145,7 @@ struct DesktopRoot: View {
                         ForEach(store.semesters) { term in
                             Button { resetCourse(); Task { await store.select(term) } } label: {
                                 if term == store.selectedSemester { Label(term.label, systemImage: "checkmark") }
+                                else if term == store.currentSemester { Text(term.label + " (current)") }
                                 else { Text(term.label) }
                             }
                         }
@@ -156,7 +162,10 @@ struct DesktopRoot: View {
             if store.account == nil && CampusUniversityAccount.shared.remembered { store.showLogin = true }
             syncPlayback()
         }
-        .onChange(of: destination) { _, _ in resetCourse(); search = "" }
+        .onChange(of: destination) { _, value in
+            resetCourse(); search = ""
+            if value == .earlier { Task { await store.loadEarlier() } }
+        }
         .onChange(of: store.player?.id) { _, _ in LectureNotesPanelController.shared.close(); syncPlayback() }
         .onChange(of: downloads.scope) { _, scope in LectureNotesPanelController.shared.closeIfDifferentAccount(scope); resetCourse(); syncPlayback() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in playback.stop() }
@@ -222,7 +231,9 @@ struct DesktopRoot: View {
             }.padding(16)
             Divider()
             if browsingCourses && course == nil {
-                if courseList.isEmpty { emptyState("No courses", current == .pinnedCourses ? "Pin courses from My courses or All courses." : "Select another semester, refresh, or sign in.") }
+                if current == .earlier && store.earlierLoading { emptyState("Loading earlier semesters…", "Your enrolled courses of past semesters are being collected.") }
+                else if current == .earlier && store.account == nil { emptyState("Sign in", "Sign in to see the courses you were enrolled in.") }
+                else if courseList.isEmpty { emptyState("No courses", current == .pinnedCourses ? "Pin courses from My courses or All courses." : current == .earlier ? (store.earlierError ?? "No enrolled courses were found in earlier semesters.") : "Select another semester, refresh, or sign in.") }
                 else {
                     ScrollView {
                         LazyVStack(spacing: 8) {

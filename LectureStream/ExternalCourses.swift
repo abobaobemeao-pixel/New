@@ -357,7 +357,7 @@ private enum ExternalSync {
     @Published private(set) var index = ExternalIndex()
     @Published private(set) var busy = false
     @Published var error: String?
-    private let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    let root = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         .appendingPathComponent("CampusStream/ExternalCourses", isDirectory: true)
     private var manifest: URL { root.appendingPathComponent("index.json") }
     private var publishDirty = true
@@ -518,6 +518,11 @@ private enum ExternalSync {
             value.items?[i].date = Date()
         }
     }
+    /// Moves by ID, with the course and item as they are now (used by Undo).
+    func moveItem(id: String, to parent: String?, courseID: UUID) {
+        guard let course = course(courseID), let item = visibleItems(course).first(where: { $0.id == id }) else { return }
+        moveItem(item, to: parent, in: course)
+    }
     func renameItem(_ item: ExternalItem, to title: String, in course: ExternalCourse) {
         guard let name = ExternalFiles.cleanName(title) else { self.error = "Enter a name without slashes or colons."; return }
         update(course.id) { value in
@@ -526,8 +531,12 @@ private enum ExternalSync {
             value.items?[i].date = Date()
         }
     }
-    func deleteItem(_ item: ExternalItem, in course: ExternalCourse) {
-        var removed: [URL] = []
+    /// Deletes an item (and a folder's contents). The files wait in a
+    /// temporary folder until `expire`; `undo` puts everything back.
+    @discardableResult
+    func deleteItem(_ item: ExternalItem, in course: ExternalCourse) -> (undo: () -> Void, expire: () -> Void) {
+        var removed: [(id: String, local: String, url: URL)] = []
+        var changedIDs: [String] = []
         update(course.id) { value in
             guard var items = value.items else { return }
             var doomed: Set<String> = [item.id]
@@ -538,14 +547,49 @@ private enum ExternalSync {
             }
             let now = Date()
             for i in items.indices where doomed.contains(items[i].id) && !items[i].deleted {
-                if let url = file(items[i], course: value) { removed.append(url) }
+                if let url = file(items[i], course: value), let local = items[i].local { removed.append((items[i].id, local, url)) }
+                changedIDs.append(items[i].id)
                 items[i].deleted = true
                 items[i].date = now
                 items[i].local = nil
             }
             value.items = items
         }
-        for url in removed { try? FileManager.default.removeItem(at: url) }
+        let stash = FileManager.default.temporaryDirectory.appendingPathComponent("CampusUndo", isDirectory: true)
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: stash, withIntermediateDirectories: true)
+        var stashed: [(id: String, local: String, url: URL, copy: URL)] = []
+        for (index, entry) in removed.enumerated() {
+            let copy = stash.appendingPathComponent(String(index))
+            if (try? FileManager.default.moveItem(at: entry.url, to: copy)) != nil { stashed.append((entry.id, entry.local, entry.url, copy)) }
+            else { try? FileManager.default.removeItem(at: entry.url) }
+        }
+        let courseID = course.id
+        let hadFiles = Set(removed.map(\.id))
+        let expire: () -> Void = { _ = try? FileManager.default.removeItem(at: stash) }
+        let undo: () -> Void = { [weak self] in
+            defer { expire() }
+            guard let self, !changedIDs.isEmpty else { return }
+            var back: [String: String] = [:]
+            for entry in stashed {
+                try? FileManager.default.createDirectory(at: entry.url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if (try? FileManager.default.moveItem(at: entry.copy, to: entry.url)) != nil { back[entry.id] = entry.local }
+            }
+            let ids = Set(changedIDs)
+            self.update(courseID) { value in
+                guard var items = value.items else { return }
+                let now = Date()
+                for i in items.indices where ids.contains(items[i].id) {
+                    // A file whose copy could not be returned stays deleted.
+                    if hadFiles.contains(items[i].id) && back[items[i].id] == nil { continue }
+                    items[i].deleted = false
+                    items[i].local = back[items[i].id]
+                    items[i].date = now
+                }
+                value.items = items
+            }
+        }
+        return (undo, expire)
     }
     /// A save function for `url` if it is a file of an external course here.
     func saver(for url: URL) -> ((Data) throws -> Void)? {
@@ -878,6 +922,30 @@ private enum ExternalSync {
     static func saver(for url: URL) -> ((Data) throws -> Void)? { ExternalCourseLibrary.shared.saver(for: url) }
 }
 
+/// Study tools (search, highlights, storage) reach external courses here.
+@MainActor enum ExternalCourseStudy {
+    struct Course { let id: UUID; let title: String; let folder: URL }
+    struct File { let course: String; let title: String; let url: URL }
+    static var courses: [Course] {
+        let library = ExternalCourseLibrary.shared
+        return library.courses.map { Course(id: $0.id, title: $0.title,
+                                            folder: library.root.appendingPathComponent($0.id.uuidString, isDirectory: true)) }
+    }
+    static func files(course id: UUID? = nil) -> [File] {
+        let library = ExternalCourseLibrary.shared
+        return library.courses.filter { id == nil || $0.id == id }.flatMap { course in
+            library.visibleItems(course).compactMap { item -> File? in
+                guard let url = library.file(item, course: course) else { return nil }
+                return File(course: course.title, title: item.name, url: url)
+            }
+        }
+    }
+    static func remove(_ id: UUID) {
+        let library = ExternalCourseLibrary.shared
+        if let course = library.course(id) { library.remove(course) }
+    }
+}
+
 /// Lets the sync loop in CampusNotes.swift reach the private course library.
 @MainActor enum ExternalCourseSync {
     static func tick(inbox: URL, outbox: URL) {
@@ -937,6 +1005,9 @@ private enum ExternalSync {
     @State private var itemName = ""
     @State private var deletingItem: ExternalItem?
     @State private var movingItem: ExternalItem?
+    @State private var showingMarks = false
+    @State private var markGroups: [CampusMarkGroup]?
+    @State private var markFiles: [String: MoodleFile] = [:]
 
     /// What the file picker is open for.
     private enum Picking: Identifiable, Equatable {
@@ -961,6 +1032,13 @@ private enum ExternalSync {
     }
 
     private var selected: ExternalCourse? { library.course(selection) }
+    private func offerMoveUndo(_ item: ExternalItem, from old: String?, to new: String?, course: ExternalCourse) {
+        guard old != new else { return }
+        let id = item.id, courseID = course.id
+        CampusUndo.shared.offer("Moved \u{201C}" + item.name + "\u{201D}") {
+            ExternalCourseLibrary.shared.moveItem(id: id, to: old, courseID: courseID)
+        }
+    }
     private var categoryTitle: String {
         if uncategorized { return "Uncategorized" }
         return library.index.categories.first { $0.id == category }?.name ?? "All categories"
@@ -1031,6 +1109,15 @@ private enum ExternalSync {
                         .font(.caption).foregroundStyle(.secondary)
                     Menu { addMenu(parent: nil) } label: { Label("Add to course", systemImage: "plus.circle") }
                         .disabled(library.busy)
+                    Button {
+                        markGroups = nil
+                        showingMarks = true
+                        let files = ExternalCourseStudy.files(course: course.id)
+                            .filter { $0.url.pathExtension.lowercased() == "pdf" }
+                            .map { (title: $0.title, file: CampusStudyPDF.preferred(MoodleFile(url: $0.url))) }
+                        markFiles = Dictionary(files.map { ($0.file.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
+                        Task { markGroups = await CampusStudyScan.scan(files.map { (title: $0.title, url: $0.file.url) }) }
+                    } label: { Label("Highlights & bookmarks", systemImage: "highlighter") }
                     Menu {
                         Toggle("Sync this course", isOn: Binding(get: { course.syncs }, set: { library.setSync(course, $0) }))
                         Toggle("Include files larger than 20 MB", isOn: Binding(get: { course.includesLarge }, set: { library.setLarge(course, $0) }))
@@ -1129,6 +1216,18 @@ private enum ExternalSync {
             }
         }
         #endif
+        .sheet(isPresented: $showingMarks) {
+            CampusMarksView(title: selected?.title ?? "External course", groups: markGroups) { group, entry in
+                showingMarks = false
+                CampusPageRequest.request(group.url, page: entry.page)
+                let file = markFiles[group.url.path] ?? MoodleFile(url: group.url)
+                #if os(iOS)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { onOpen(file) }
+                #else
+                onOpen(file)
+                #endif
+            } close: { showingMarks = false }
+        }
         .alert("Create category", isPresented: $addCategory) {
             TextField("Category name", text: $categoryName)
             Button("Create") { if let id = library.addCategory(categoryName) { category = id; uncategorized = false } }
@@ -1169,6 +1268,7 @@ private enum ExternalSync {
                                 targets: [CampusMoveTarget(id: "", name: "Course top level", depth: 0, symbol: "tray.full", current: item.parent == nil)] + folders) { target in
                     let parent: String? = target.id.isEmpty ? nil : target.id
                     library.moveItem(item, to: parent, in: course)
+                    offerMoveUndo(item, from: item.parent, to: parent, course: course)
                     if let parent { expanded.insert(parent) }
                     movingItem = nil
                 } cancel: { movingItem = nil }
@@ -1185,7 +1285,10 @@ private enum ExternalSync {
         .confirmationDialog(deletingItem?.folder == true ? "Delete this folder and everything in it?" : "Delete this file?",
                             isPresented: Binding(get: { deletingItem != nil }, set: { if !$0 { deletingItem = nil } }), titleVisibility: .visible) {
             Button("Delete", role: .destructive) {
-                if let item = deletingItem, let course = selected { library.deleteItem(item, in: course) }
+                if let item = deletingItem, let course = selected {
+                    let result = library.deleteItem(item, in: course)
+                    CampusUndo.shared.offer("Deleted \u{201C}" + item.name + "\u{201D}", expire: result.expire, undo: result.undo)
+                }
                 deletingItem = nil
             }
         } message: {
@@ -1261,7 +1364,10 @@ private enum ExternalSync {
             Button { movingItem = item } label: { Label("Move to…", systemImage: "folder") }
             if let parent = item.parent {
                 let outside = library.visibleItems(course).first { $0.id == parent }?.parent
-                Button { library.moveItem(item, to: outside, in: course) } label: {
+                Button {
+                    library.moveItem(item, to: outside, in: course)
+                    offerMoveUndo(item, from: item.parent, to: outside, course: course)
+                } label: {
                     Label("Move out of folder", systemImage: "arrow.up.left")
                 }
             }

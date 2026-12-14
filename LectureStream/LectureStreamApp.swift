@@ -133,9 +133,25 @@ struct SignInCard: View {
 struct SemesterMenu: View {
     @EnvironmentObject var store: Store
     var body: some View {
-        Menu { ForEach(store.semesters) { term in Button { Task { await store.select(term) } } label: { if term == store.selectedSemester { Label(term.label, systemImage: "checkmark") } else { Text(term.label) } } } } label: {
-            HStack(spacing: 4) { Text(store.selectedSemester?.label ?? "Semester").font(.caption.bold()); Image(systemName: "chevron.down").font(.caption2) }
-        }.disabled(store.semesters.isEmpty)
+        Menu {
+            Section("Semester") {
+                ForEach(store.semesters) { term in
+                    Button { Task { await store.select(term) } } label: {
+                        if term == store.selectedSemester { Label(term.label, systemImage: "checkmark") }
+                        else if term == store.currentSemester { Label(term.label + " (current)", systemImage: "calendar") }
+                        else { Text(term.label) }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "calendar").font(.caption)
+                Text(store.selectedSemester?.label ?? "Semester").font(.caption.bold())
+                Image(systemName: "chevron.down").font(.caption2)
+            }
+            .padding(.horizontal, 8).padding(.vertical, 4)
+            .background(store.selectedSemester != nil && store.selectedSemester != store.currentSemester ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.12), in: Capsule())
+        }.disabled(store.semesters.isEmpty).accessibilityLabel("Semester")
     }
 }
 struct VideoCard: View {

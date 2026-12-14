@@ -7,6 +7,12 @@ import Combine
     @Published var account: Account?
     @Published var semesters: [Semester] = []
     @Published var selectedSemester: Semester?
+    @Published var currentSemester: Semester?
+    /// Enrolled courses of earlier semesters, newest first.
+    @Published var earlier: [EarlierSemester] = []
+    @Published var earlierLoading = false
+    @Published var earlierError: String?
+    private var earlierAccount: Int?
     @Published var courses: [Course] = []
     @Published var enrolled: [Course] = []
     @Published var liveVideos: [Video] = []
@@ -40,11 +46,11 @@ import Combine
             do { nextAccount = try await api.account() }
             catch APIError.status(let n) where [401, 403, 404].contains(n) { nextAccount = nil }
             guard ticket == generation else { return }
-            if account?.id != nextAccount?.id { courses = []; enrolled = []; liveVideos = [] }; account = nextAccount; downloads.setAccount(nextAccount?.id); loadLibrary()
+            if account?.id != nextAccount?.id { courses = []; enrolled = []; liveVideos = []; earlier = [] }; account = nextAccount; downloads.setAccount(nextAccount?.id); loadLibrary()
             let terms = try await api.semesters()
             guard ticket == generation else { return }
-            semesters = terms.semesters ?? [terms.current]
-            if !semesters.contains(terms.current) { semesters.insert(terms.current, at: 0) }
+            semesters = Semester.cleaned(terms.semesters ?? [], current: terms.current)
+            currentSemester = terms.current
             let term = selectedSemester ?? terms.current
             selectedSemester = term
             let publicCourses = try await api.courses(term, enrolled: false)
@@ -62,6 +68,29 @@ import Combine
             courses = (myCourses + publicCourses).filter { seen.insert($0.id).inserted }
             error = warning
         } catch { if ticket == generation { self.error = error.localizedDescription } }
+    }
+    /// Loads your enrolled courses of earlier semesters (up to six years back).
+    func loadEarlier(force: Bool = false) async {
+        guard let account, !earlierLoading else { return }
+        if !force && earlierAccount == account.id && !earlier.isEmpty { return }
+        let reference = currentSemester ?? selectedSemester
+        let terms = semesters.filter { term in reference.map { term.order < $0.order } ?? true }.prefix(12)
+        earlierLoading = true; earlierError = nil
+        defer { earlierLoading = false }
+        var result: [EarlierSemester] = []
+        var failures = 0
+        for term in terms {
+            do {
+                let found = try await api.courses(term, enrolled: true)
+                guard self.account?.id == account.id else { return }
+                let courses = found.map { Course(id: $0.id, name: $0.name, slug: $0.slug, semester: $0.semester ?? term,
+                                                 streams: $0.streams, lastRecording: $0.lastRecording, visibility: $0.visibility) }
+                if !courses.isEmpty { result.append(EarlierSemester(semester: term, courses: courses.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending })) }
+            } catch { failures += 1 }
+        }
+        earlier = result
+        earlierAccount = account.id
+        if failures > 0 { earlierError = failures == terms.count ? "Earlier semesters could not be loaded." : "Some earlier semesters could not be loaded." }
     }
     func select(_ semester: Semester) async { selectedSemester = semester; courses = []; enrolled = []; liveVideos = []; await refresh() }
     func signOut() async {

@@ -183,6 +183,8 @@ private final class MoodleTransferDelegate: NSObject, URLSessionDownloadDelegate
     func course(for url: URL) -> OfflineMoodleCourse? { selected(id(for: url)) }
     func selected(_ id: String?) -> OfflineMoodleCourse? { courses.first { $0.id == id } }
     private func folder(_ course: OfflineMoodleCourse) -> URL { root.appendingPathComponent(course.id, isDirectory: true) }
+    /// Where a course's downloaded materials are stored (for the storage overview).
+    func storageFolder(_ course: OfflineMoodleCourse) -> URL { folder(course) }
     func localURL(_ item: OfflineMoodleEntry, course: OfflineMoodleCourse) -> URL? {
         guard let name = item.filename, !name.contains(".."), !name.hasPrefix("/") else { return nil }
         let url = folder(course).appendingPathComponent(name)

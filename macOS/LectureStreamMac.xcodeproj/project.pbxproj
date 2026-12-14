@@ -27,6 +27,8 @@
 		000000000000000000000035 = { isa = PBXBuildFile; fileRef = 000000000000000000000034; };
 		000000000000000000000036 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CampusMoveSheet.swift; sourceTree = "<group>"; };
 		000000000000000000000037 = { isa = PBXBuildFile; fileRef = 000000000000000000000036; };
+		000000000000000000000038 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CampusStudyTools.swift; sourceTree = "<group>"; };
+		000000000000000000000039 = { isa = PBXBuildFile; fileRef = 000000000000000000000038; };
 		000000000000000000000026 = {
 			isa = PBXFileReference;
 			lastKnownFileType = sourcecode.swift;
@@ -183,6 +185,7 @@
 				000000000000000000000032,
 				000000000000000000000034,
 				000000000000000000000036,
+				000000000000000000000038,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -216,6 +219,7 @@
 				000000000000000000000033,
 				000000000000000000000035,
 				000000000000000000000037,
+				000000000000000000000039,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

@@ -157,3 +157,15 @@ Select text in any PDF while reading, then choose Highlight, Underline or Strike
   - A folder keeps its identity, so everything inside moves with it, and the move syncs (newest move wins).
   - A file is added again in its new folder with all its versions (original and annotated), and the old copy is deleted. Your viewed mark moves with it. Both changes sync.
   - All devices need this build: older builds reject a moved folder from another device.
+
+## Study tools (`wifi-sync` branch)
+
+- **Highlights overview.** The reader's list button shows every highlight, underline, strike-through, note and bookmark of the open PDF. *Highlights* in a Moodle course and *Highlights & bookmarks* in an external course collect them for the whole course. Tap an entry to open the PDF at that page; export everything as Markdown with the share button.
+- **Notes on marks.** Tap (iPhone/iPad) or right-click (Mac) a mark and choose *Add note…*. Notes are stored in the PDF and appear in the overview.
+- **Page bookmarks.** The bookmark button in the reader's bottom bar marks the current page. Bookmarks live in the PDF outline under "Bookmarks", so they sync with the annotated PDF and show up in other PDF apps.
+- **Search all materials.** In the Moodle menu (⇧⌘F on the Mac): searches inside downloaded Moodle files, your own files and external courses (PDF text and text files, up to five hits per file) and opens the file at the hit's page.
+- **Earlier semesters in TUM Live.** The semester picker is cleaned up (Winter 2025/26, Summer 2025, newest first; the current semester is marked). *Earlier semesters* (bottom of Courses on iPhone/iPad, in the Mac sidebar) lists the courses you were enrolled in during the last six years, so their recordings stay one tap away.
+- **Timestamps linked to slides (iPhone/iPad).** If you read a PDF in the last few hours, *Timestamp* in the lecture notes writes `[0:12:34] · Slides p. 5`. Tap a timestamp to jump in the recording; hold it to open the slide page next to it. The link to the file is kept on this device; the text syncs like all lecture notes.
+- **Exam mode** (per Moodle course): exam date with countdown, how many materials you have viewed, the ones still unviewed, bookmarked pages and your notes. On iPhone/iPad you can link the TUM Live course and see which recordings you have not opened yet.
+- **Storage** (Moodle menu): space used by downloaded Moodle courses, external courses, your own work, lecture downloads and the sync folder. Downloads and external courses can be removed there; your annotations and own files stay.
+- **Undo.** Deleting or moving a file in an external course, and deleting or moving one of your own files or folders in a Moodle course, shows an *Undo* banner for six seconds. Deleted personal folders cannot be restored this way.

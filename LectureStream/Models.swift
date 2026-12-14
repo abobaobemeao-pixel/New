@@ -4,7 +4,26 @@ struct Semester: Codable, Hashable, Identifiable {
     let year: Int
     let teachingTerm: String
     var id: String { "\(year)-\(teachingTerm)" }
-    var label: String { "\(teachingTerm.uppercased().hasPrefix("W") ? "Winter" : "Summer") \(year)" }
+    var isWinter: Bool { teachingTerm.uppercased().hasPrefix("W") }
+    /// "Winter 2025/26" or "Summer 2025".
+    var label: String { isWinter ? "Winter \(year)/" + String(format: "%02d", (year + 1) % 100) : "Summer \(year)" }
+    /// Newest first: a winter term starts after the summer term of the same year.
+    var order: Int { year * 2 + (isWinter ? 1 : 0) }
+    /// Drops impossible or duplicate entries and sorts newest first.
+    static func cleaned(_ terms: [Semester], current: Semester) -> [Semester] {
+        let latest = Calendar.current.component(.year, from: Date()) + 1
+        var seen = Set<Int>()
+        return (terms + [current])
+            .filter { (2000...latest).contains($0.year) && ["W", "S"].contains($0.teachingTerm.uppercased().prefix(1)) }
+            .filter { seen.insert($0.order).inserted }
+            .sorted { $0.order > $1.order }
+    }
+}
+/// Enrolled courses of one earlier semester.
+struct EarlierSemester: Identifiable {
+    let semester: Semester
+    let courses: [Course]
+    var id: String { semester.id }
 }
 struct SemestersResponse: Decodable { let current: Semester; let semesters: [Semester]? }
 struct Account: Decodable { let id: Int; let name: String?; let lastName: String?; let courses: [Course]?

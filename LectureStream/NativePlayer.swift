@@ -468,7 +468,12 @@ struct PlayerScreen: View {
                         .frame(height: min(geometry.size.width * 9 / 16, geometry.size.height * 0.72))
                         .background(.black)
 
-                        CampusPlayerLectureNotes(video: video, playback: playback, scope: downloads.scope)
+                        CampusPlayerLectureNotes(video: video, playback: playback, scope: downloads.scope) { url, page in
+                            let file = CampusStudyPDF.file(at: url)
+                            CampusPageRequest.request(file.url, page: page)
+                            moodle.preview = file
+                            browsingMoodle = true
+                        }
                             .padding(.horizontal)
                         Divider().padding(.horizontal)
 
@@ -675,6 +680,7 @@ private struct CustomSpeedSheet: View {
     let video: Video
     @ObservedObject var playback: NativePlayback
     let scope: String
+    var openSlides: (URL, Int) -> Void = { _, _ in }
     @ObservedObject private var notes = CampusLectureTextStore.shared
     @AppStorage("lectureNotes.expanded") private var expanded = true
     var body: some View {
@@ -695,9 +701,13 @@ private struct CustomSpeedSheet: View {
                         let time = playback.player.currentTime().seconds
                         guard time.isFinite, time >= 0, time < Double(Int.max) else { return }
                         let n = Int(time)
-                        let stamp = String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60)
+                        var stamp = "[" + String(format: "%d:%02d:%02d", n / 3600, n / 60 % 60, n % 60) + "]"
+                        if let slides = CampusReadingPosition.shared.recent {
+                            stamp += " · " + CampusTimestamps.slideTitle(slides.title) + " p. \(slides.page + 1)"
+                            CampusTimestamps.remember(title: slides.title, url: slides.url)
+                        }
                         let old = notes.text(video.id, scope: scope)
-                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + "[\(stamp)] ", lectureID: video.id, scope: scope, video: video)
+                        notes.set(old + (old.isEmpty || old.hasSuffix("\n") ? "" : "\n") + stamp + " ", lectureID: video.id, scope: scope, video: video)
                     } label: { Label("Timestamp", systemImage: "clock") }
                     .buttonStyle(.bordered)
                     Spacer()
@@ -707,6 +717,27 @@ private struct CustomSpeedSheet: View {
                     .frame(minHeight: 180)
                     .padding(5)
                     .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color.secondary.opacity(0.25)))
+                let stamps = CampusTimestamps.parse(notes.text(video.id, scope: scope))
+                if !stamps.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(stamps) { stamp in
+                                Menu {
+                                    Button { seek(stamp.seconds) } label: { Label("Jump to \(stamp.time)", systemImage: "play.circle") }
+                                    if let slides = stamp.slides, let url = CampusTimestamps.url(for: slides) {
+                                        Button { openSlides(url, stamp.page - 1) } label: { Label("Open \(slides) p. \(stamp.page)", systemImage: "doc.richtext") }
+                                        Button { seek(stamp.seconds); openSlides(url, stamp.page - 1) } label: { Label("Both", systemImage: "rectangle.split.2x1") }
+                                    }
+                                } label: {
+                                    Label(stamp.slides == nil ? stamp.time : "\(stamp.time) · p. \(stamp.page)", systemImage: stamp.slides == nil ? "clock" : "doc.richtext")
+                                        .font(.caption)
+                                } primaryAction: { seek(stamp.seconds) }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+                    }
+                    Text("Tap a timestamp to jump there. Hold it to open the linked slide page.").font(.caption2).foregroundStyle(.secondary)
+                }
                 if let warning = notes.warning {
                     Text(warning).font(.caption).foregroundStyle(.red)
                 } else {
@@ -715,5 +746,45 @@ private struct CustomSpeedSheet: View {
             }
         }.padding(.vertical, 8)
             .task(id: video.id) { notes.register([video], scope: scope) }
+    }
+    private func seek(_ seconds: Int) {
+        playback.player.seek(to: CMTime(seconds: Double(seconds), preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+}
+
+/// "[0:12:34] · Slides p. 5" lines in lecture notes. The slide link itself
+/// is remembered on this device, the text syncs as written.
+@MainActor enum CampusTimestamps {
+    struct Stamp: Identifiable {
+        let id: Int
+        let seconds: Int
+        let time: String
+        let slides: String?
+        let page: Int
+    }
+    private static let key = "CampusTimestamps.slides"
+    static func slideTitle(_ title: String) -> String {
+        title.replacingOccurrences(of: "]", with: ")").replacingOccurrences(of: "\n", with: " ")
+    }
+    static func remember(title: String, url: URL) {
+        var map = UserDefaults.standard.dictionary(forKey: key) as? [String: String] ?? [:]
+        map[slideTitle(title)] = url.path
+        if map.count > 300 { map = Dictionary(uniqueKeysWithValues: map.prefix(300).map { ($0.key, $0.value) }) }
+        UserDefaults.standard.set(map, forKey: key)
+    }
+    static func url(for title: String) -> URL? {
+        guard let path = (UserDefaults.standard.dictionary(forKey: key) as? [String: String])?[title],
+              FileManager.default.fileExists(atPath: path) else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+    static func parse(_ text: String) -> [Stamp] {
+        guard let pattern = try? NSRegularExpression(pattern: #"\[(\d+):(\d{2}):(\d{2})\](?: · (.+?) p\. (\d+))?"#) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        return pattern.matches(in: text, range: range).prefix(60).enumerated().compactMap { index, match in
+            func group(_ i: Int) -> String? { Range(match.range(at: i), in: text).map { String(text[$0]) } }
+            guard let h = group(1).flatMap(Int.init), let m = group(2).flatMap(Int.init), let s = group(3).flatMap(Int.init), m < 60, s < 60 else { return nil }
+            let time = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)
+            return Stamp(id: index, seconds: h * 3600 + m * 60 + s, time: time, slides: group(4), page: group(5).flatMap(Int.init) ?? 1)
+        }
     }
 }

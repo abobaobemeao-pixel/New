@@ -14,6 +14,26 @@ struct CoursesView: View {
                 if other.isEmpty { Text("No public courses loaded.").foregroundStyle(.secondary) }
                 ForEach(other) { course in CourseLink(course: course) }
             }
+            if store.account != nil {
+                Section {
+                    if store.earlier.isEmpty {
+                        Button { Task { await store.loadEarlier(force: true) } } label: {
+                            HStack {
+                                Label("Show enrolled courses of earlier semesters", systemImage: "clock.arrow.circlepath")
+                                if store.earlierLoading { Spacer(); ProgressView() }
+                            }
+                        }.disabled(store.earlierLoading)
+                    }
+                    if let message = store.earlierError { Text(message).font(.caption).foregroundStyle(.secondary) }
+                } header: { Text("Earlier semesters") } footer: {
+                    Text("Recordings of courses you were enrolled in stay available here. You can also switch the semester at the top right.")
+                }
+                ForEach(store.earlier) { group in
+                    Section(group.semester.label) {
+                        ForEach(group.courses) { course in CourseLink(course: course) }
+                    }
+                }
+            }
             if let error = store.error { Section { ErrorBanner(message: error) } }
         }.navigationTitle("Courses").toolbar { ToolbarItem(placement: .topBarTrailing) { SemesterMenu() } }.refreshable { await store.refresh() }
     }

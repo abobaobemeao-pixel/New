@@ -162,7 +162,7 @@ enum CampusTextFile {
     private func describe() -> String? {
         guard let info else { return nil }
         let lines = text.reduce(into: 1) { if $1 == "\n" { $0 += 1 } }
-        var parts = ["\(lines) lines"]
+        var parts = [lines == 1 ? "1 line" : "\(lines) lines"]
         if info.encoding != .utf8 { parts.append(info.encoding == .utf16 ? "UTF-16" : "Windows Latin-1") }
         if info.truncated { parts.append("first 20 MB, read-only") }
         else if saver == nil { parts.append("read-only") }
@@ -177,7 +177,7 @@ enum CampusTextFile {
             info = loaded
             text = loaded.text
             saved = loaded.text
-            saver = ExternalCourseText.saver(for: url)
+            saver = ExternalCourseText.saver(for: url) ?? CampusImportedPDFs.shared.textSaver(for: url)
             failure = nil
             status = describe()
         } catch {

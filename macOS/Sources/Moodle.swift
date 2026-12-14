@@ -1858,6 +1858,11 @@ struct MacMoodleWorkspace: View {
                 }
             }.padding(24).frame(minWidth: 420, idealWidth: 480)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .campusPersonalFileMoved)) { note in
+            guard let course = model.currentCourse, let old = note.userInfo?["old"] as? URL, let new = note.userInfo?["new"] as? URL,
+                  offline.isViewed(old, course: course.url), !offline.isViewed(new, course: course.url) else { return }
+            offline.toggleViewed(new, course: course.url)
+        }
         .sheet(item: $movingMaterial) { item in
             if let course = model.currentCourse {
                 CampusMoveSheet(itemName: item.title,

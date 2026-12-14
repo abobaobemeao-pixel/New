@@ -21,6 +21,16 @@ private struct CampusNoteVersion: Codable, Identifiable, Equatable {
     var label: String { kind == "file" ? "Imported file" : kind == "original" ? "Original PDF" : ext == "goodnotes" ? "Editable GoodNotes file" : "Annotated PDF" }
 }
 // Immutable placement, keyed by Moodle course ID and folder activity ID.
+extension Notification.Name {
+    /// userInfo: "old" and "new" campus-local URLs of a personal file.
+    static let campusPersonalFileMoved = Notification.Name("CampusStream.personalFileMoved")
+}
+/// Mutable holder for an ID captured by a closure.
+private final class CampusIDBox {
+    var id: String
+    init(_ id: String) { self.id = id }
+}
+
 private struct CampusPDFPlacement: Codable, Equatable {
     let courseID: String
     let folderKey: String
@@ -866,7 +876,49 @@ private enum CampusNotesError: LocalizedError {
         try remove(item)
         let isFile = item.versions.contains { $0.kind == "file" }
         guard let moved = URL(string: isFile ? "campus-local://file/" + placement.documentID : "campus-local://pdf/" + placement.documentID + ".pdf") else { throw CampusNotesError.invalid }
+        Self.announceMove(from: url.absoluteString, to: moved.absoluteString)
         return moved
+    }
+    /// Saves new contents for one of your own text (or other non-PDF) files.
+    /// The contents are part of the file's identity, so the new contents are
+    /// added as a file in the same folder and the old copy is deleted; both
+    /// changes sync. Returns the file's new ID.
+    func replacePersonalFile(id: String, data: Data) throws -> String {
+        guard let item = record(id), let old = item.placement, !deletedIDs.contains(id),
+              item.versions.contains(where: { $0.kind == "file" }) else { throw CampusNotesError.invalid }
+        let digest = Self.hash(data)
+        var placement = CampusPDFPlacement(courseID: old.courseID, folderKey: old.folderKey,
+            folderTitle: old.folderTitle, originalDigest: digest)
+        placement.importID = UUID().uuidString.lowercased()
+        let version = CampusNoteVersion(digest: digest, kind: "file", ext: "bin", date: Date(), device: Self.device)
+        guard try add(CampusNotePayload(documentID: placement.documentID, title: item.title, version: version, data: data, placement: placement)) else {
+            throw CampusNotesError.invalid
+        }
+        try remove(item)
+        Self.announceMove(from: "campus-local://file/" + id, to: "campus-local://file/" + placement.documentID)
+        return placement.documentID
+    }
+    /// A save function for the text editor if `url` is the stored copy of one
+    /// of your own non-PDF files. Each save moves the file to a new ID, so the
+    /// closure keeps track of the current one.
+    func personalTextSaver(for url: URL) -> ((Data) throws -> Void)? {
+        let target = url.standardizedFileURL.path
+        guard let item = records.first(where: { record in
+            record.placement != nil && !deletedIDs.contains(record.id) && record.versions.contains { version in
+                version.kind == "file" && self.url(version, in: record)?.standardizedFileURL.path == target
+            }
+        }) else { return nil }
+        let current = CampusIDBox(item.id)
+        return { [weak self] data in
+            guard let self else { return }
+            current.id = try self.replacePersonalFile(id: current.id, data: data)
+        }
+    }
+    /// Tells open views that a personal file now has a new address, so marks
+    /// such as "viewed" can follow it.
+    static func announceMove(from old: String, to new: String) {
+        guard let oldURL = URL(string: old), let newURL = URL(string: new) else { return }
+        NotificationCenter.default.post(name: .campusPersonalFileMoved, object: nil, userInfo: ["old": oldURL, "new": newURL])
     }
     func removePersonal(_ url: URL) throws {
         guard url.scheme == "campus-local", ["pdf", "file"].contains(url.host ?? ""),
@@ -933,6 +985,14 @@ private enum CampusNotesError: LocalizedError {
         }
         guard let folder else { throw CampusNotesError.invalid }
         return try CampusNoteLibrary.shared.movePersonal(item.url, course: course, to: folder)
+    }
+    /// A save function for the text editor if `url` is one of your own files.
+    func textSaver(for url: URL) -> ((Data) throws -> Void)? {
+        guard let save = CampusNoteLibrary.shared.personalTextSaver(for: url) else { return nil }
+        return { [weak self] data in
+            try save(data)
+            self?.changed()
+        }
     }
     /// Whether files can be placed in this folder (Moodle section or folder, or a personal folder).
     func canHold(_ folder: MoodleLink, course: URL) -> Bool {

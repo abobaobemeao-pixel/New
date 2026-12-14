@@ -140,7 +140,8 @@ Plain-text files now open in a built-in viewer on iPhone, iPad and Mac. This cov
 - Display menu: monospaced font, line wrapping, larger or smaller text. These settings are remembered.
 - Encoding is detected (UTF-8, UTF-16 with byte-order mark, or Windows Latin-1), and saving keeps the encoding.
 - Files of external courses can be edited (pencil button). Changes save when you tap Save or Done, or when you close the file. A saved change counts as a change to the file, so it syncs if the course syncs. Files up to 5 MB can be edited; files up to 20 MB open read-only, and longer files show their first 20 MB.
-- Moodle downloads and files imported into Moodle courses open read-only.
+- Your own text files in Moodle courses can be edited too. Their contents are part of their identity in the sync, so each save stores the new text as a new file in the same folder and deletes the old copy. Both changes sync, and the viewed mark moves with the file.
+- Files downloaded from Moodle open read-only.
 
 ## Highlighting text in PDFs (`wifi-sync` branch)
 Select text in any PDF while reading, then choose Highlight, Underline or Strike through. The actions are in the text menu (iPhone/iPad), the right-click menu (Mac), and the bar at the bottom of the reader while text is selected. A colour menu offers yellow, green, blue, pink and orange, and remembers your choice.

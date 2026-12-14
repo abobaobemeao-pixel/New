@@ -32,13 +32,19 @@ workflows:
         script: bash scripts/build-av.sh iphoneos
       - name: Build unsigned iPhone and iPad IPA
         script: |
-          bash scripts/build-ipa.sh
+          # Stop here if the app does not build, so the build shows as failed
+          # instead of finishing with only the source files.
+          set -euo pipefail
+          bash scripts/build-ipa.sh 2>&1 | tee build-ipa.log | grep -E "error:|warning: unre|BUILD (SUCCEEDED|FAILED)|Verified" || true
+          test "${PIPESTATUS[0]}" -eq 0 || { echo "---- Compiler errors ----"; grep -E "error:" build-ipa.log | sort -u | head -40; exit 1; }
+          test -f build/LectureStream.ipa
           mkdir -p build/Source
           git archive --format=zip -o build/Source/CampusStream.zip HEAD
           cp build/av-iphoneos/source.tar.gz build/av-iphoneos/COPYING.LGPLv2.1 build/Source/
     artifacts:
       - build/LectureStream.ipa
       - build/Source/**
+      - build-ipa.log
 
   macos-app:
     name: Mac app
@@ -70,7 +76,11 @@ workflows:
       - name: Build offline media helper (cached after the first build)
         script: bash macOS/build-remux.sh
       - name: Build Mac app and disk image
-        script: bash macOS/build-mac.sh
+        script: |
+          set -euo pipefail
+          bash macOS/build-mac.sh 2>&1 | tee build-mac.log | grep -E "error:|BUILD (SUCCEEDED|FAILED)" || true
+          test "${PIPESTATUS[0]}" -eq 0 || { echo "---- Compiler errors ----"; grep -E "error:" build-mac.log | sort -u | head -40; exit 1; }
     artifacts:
       - macOS/build/CampusStream-macOS.dmg
       - macOS/build/CampusStream-macOS.zip
+      - build-mac.log

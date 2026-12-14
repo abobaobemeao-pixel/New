@@ -24,6 +24,18 @@ targets:
         CFBundleDisplayName: CampusStream
         UILaunchScreen: {}
         UIBackgroundModes: [audio]
+        # All four iPad orientations and no full-screen requirement are what
+        # iPadOS needs to offer Split View, Slide Over and Stage Manager.
+        UIRequiresFullScreen: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         NSLocalNetworkUsageDescription: CampusStream finds your paired iPhone, iPad and Mac on the local network to sync study notes over Wi-Fi.
         NSBonjourServices: [_campusstream._tcp]
         UIFileSharingEnabled: true

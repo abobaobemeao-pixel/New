@@ -18,6 +18,10 @@ echo "Verified iPhone and iPad support"
 # Without these keys iOS silently blocks Bonjour discovery for Wi-Fi sync.
 test "$(/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices:0' "$app/Info.plist")" = _campusstream._tcp
 /usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$app/Info.plist" >/dev/null
+# iPad multitasking (Split View) needs all four orientations and no full-screen flag.
+test "$(/usr/libexec/PlistBuddy -c 'Print :UISupportedInterfaceOrientations~ipad' "$app/Info.plist" | grep -c UIInterfaceOrientation)" = 4
+test "$(/usr/libexec/PlistBuddy -c 'Print :UIRequiresFullScreen' "$app/Info.plist" 2>/dev/null || echo false)" = false
+echo "Verified iPad multitasking support"
 xcrun lipo "$app/LectureStream" -verify_arch arm64
 cp build/av-iphoneos/COPYING.LGPLv2.1 "$app/FFmpeg-LICENSE.txt"
 echo 'Includes unmodified FFmpeg libraries under LGPL 2.1 or later. See the accompanying source and rebuild files.' > "$app/FFmpeg.txt"

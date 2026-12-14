@@ -12,14 +12,31 @@ struct RootView: View {
     let moodle: MoodleBrowserModel
     var onCampus: () -> Void
     @State private var tab = "Courses"
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    // On iPad (regular width) iPadOS shows the tabs as a bar at the top of
+    // the screen, which covered the custom bar below. There the tabs are
+    // already visible, so only a Campus button is added to each tab's own
+    // navigation bar. iPhones and narrow Split View windows keep the bar.
+    private var compact: Bool { sizeClass != .regular }
     var body: some View {
         TabView(selection: $tab) {
-            NavigationStack { HomeView() }.tabItem { Label("Home", systemImage: "house.fill") }.tag("Home")
-            NavigationStack { CoursesView() }.tabItem { Label("Courses", systemImage: "rectangle.stack.fill") }.tag("Courses")
-            NavigationStack { SearchView() }.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag("Search")
-            NavigationStack { LibraryView() }.tabItem { Label("Library", systemImage: "bookmark.fill") }.tag("Library")
-            NavigationStack { ProfileView() }.tabItem { Label("You", systemImage: "person.crop.circle") }.tag("You")
+            NavigationStack { HomeView().campusButton(!compact, action: onCampus) }.tabItem { Label("Home", systemImage: "house.fill") }.tag("Home")
+            NavigationStack { CoursesView().campusButton(!compact, action: onCampus) }.tabItem { Label("Courses", systemImage: "rectangle.stack.fill") }.tag("Courses")
+            NavigationStack { SearchView().campusButton(!compact, action: onCampus) }.tabItem { Label("Search", systemImage: "magnifyingglass") }.tag("Search")
+            NavigationStack { LibraryView().campusButton(!compact, action: onCampus) }.tabItem { Label("Library", systemImage: "bookmark.fill") }.tag("Library")
+            NavigationStack { ProfileView().campusButton(!compact, action: onCampus) }.tabItem { Label("You", systemImage: "person.crop.circle") }.tag("You")
         }.safeAreaInset(edge: .top, spacing: 0) {
+            if compact { navigationBar }
+        }.task {
+            await store.start()
+            if store.account == nil && CampusUniversityAccount.shared.remembered { store.showLogin = true }
+        }
+        .sheet(isPresented: $store.showLogin) { LoginScreen() }
+        .fullScreenCover(item: $store.player, onDismiss: { playback.stop() }) { video in
+            PlayerScreen(playback: playback, video: video, moodle: moodle)
+        }
+    }
+    private var navigationBar: some View {
             HStack {
                 Button(action: onCampus) { Label("Campus", systemImage: "square.grid.2x2") }
                 Spacer()
@@ -33,14 +50,27 @@ struct RootView: View {
                 } label: { Label(tab, systemImage: "chevron.down").font(.subheadline.bold()) }
                 Text("TUM Live").font(.subheadline.bold())
             }.padding(.horizontal).padding(.vertical, 8).background(.bar)
-        }.task {
-            await store.start()
-            if store.account == nil && CampusUniversityAccount.shared.remembered { store.showLogin = true }
+    }
+}
+private struct CampusButtonToolbar: ViewModifier {
+    let shown: Bool
+    let action: () -> Void
+    // Always the same view structure, so resizing a Split View window does
+    // not reset the tab's state; only the button inside appears or disappears.
+    func body(content: Content) -> some View {
+        content.toolbar {
+            ToolbarItem(placement: .topBarLeading) {
+                if shown {
+                    Button(action: action) { Label("Campus", systemImage: "square.grid.2x2").labelStyle(.titleAndIcon) }
+                }
+            }
         }
-        .sheet(isPresented: $store.showLogin) { LoginScreen() }
-        .fullScreenCover(item: $store.player, onDismiss: { playback.stop() }) { video in
-            PlayerScreen(playback: playback, video: video, moodle: moodle)
-        }
+    }
+}
+extension View {
+    /// Adds a Campus button to the navigation bar of a TUM Live tab.
+    func campusButton(_ shown: Bool, action: @escaping () -> Void) -> some View {
+        modifier(CampusButtonToolbar(shown: shown, action: action))
     }
 }
 struct HomeView: View {

@@ -169,6 +169,11 @@ enum CampusSyncSpool {
         return CampusSyncName.newest(items)
     }
 
+    /// Short summary of an inventory; equal fingerprints mean equal content.
+    static func fingerprint(_ inventory: [String: CampusSyncEntry]) -> String {
+        CampusSyncEnvelope.sha256(Data(inventory.values.map(\.name).sorted().joined(separator: "\n").utf8))
+    }
+
     static func read(_ name: String) -> Data? {
         guard CampusSyncName.parse(name) != nil else { return nil }
         for folder in [outbox, inbox] {
@@ -256,7 +261,7 @@ struct CampusWiFiGroup {
         }.joined(separator: "-")
     }
 
-    func parameters() -> NWParameters {
+    func parameters(peerToPeer: Bool = true) -> NWParameters {
         let tls = NWProtocolTLS.Options()
         let key = psk.withUnsafeBytes { DispatchData(bytes: $0) }
         let identity = Data("CampusStream-WiFi-v1".utf8).withUnsafeBytes { DispatchData(bytes: $0) }
@@ -270,7 +275,7 @@ struct CampusWiFiGroup {
         tcp.keepaliveIdle = 10
         tcp.connectionTimeout = 15
         let parameters = NWParameters(tls: tls, tcp: tcp)
-        parameters.includePeerToPeer = true
+        parameters.includePeerToPeer = peerToPeer
         return parameters
     }
 }
@@ -340,14 +345,23 @@ final class CampusOnce: @unchecked Sendable {
 }
 
 final class CampusWiFiSession: @unchecked Sendable {
-    enum Kind: UInt8 { case hello = 1, inventory = 2, request = 3, file = 4, missing = 5, done = 6 }
-    struct Outcome { var peerID: String?; var peerName: String?; var received = 0; var sent = 0; var rejected = 0 }
+    enum Kind: UInt8 { case hello = 1, inventory = 2, request = 3, file = 4, missing = 5, done = 6, unchanged = 7 }
+    struct Outcome {
+        var peerID: String?
+        var peerName: String?
+        var received = 0
+        var sent = 0
+        var rejected = 0
+        var skipped = false
+        var fingerprints: CampusWiFiPair?
+    }
 
     let connection: NWConnection
     let initiator: Bool
     private let deviceID: String
     private let deviceName: String
     private let queue: DispatchQueue
+    private let lastSeen: [String: CampusWiFiPair]
     private let lock = NSLock()
     private var lastActivity = Date()
     private var peerID: String?
@@ -356,7 +370,9 @@ final class CampusWiFiSession: @unchecked Sendable {
         set { lock.lock(); peerID = newValue; lock.unlock() }
     }
 
-    init(connection: NWConnection, initiator: Bool, deviceID: String, deviceName: String, peerID: String? = nil) {
+    init(connection: NWConnection, initiator: Bool, deviceID: String, deviceName: String, peerID: String? = nil,
+         lastSeen: [String: CampusWiFiPair] = [:]) {
+        self.lastSeen = lastSeen
         self.connection = connection
         self.initiator = initiator
         self.deviceID = deviceID
@@ -386,22 +402,48 @@ final class CampusWiFiSession: @unchecked Sendable {
         try await ready()
         var outcome = Outcome()
         let local = CampusSyncSpool.inventory()
-        let hello = try JSONSerialization.data(withJSONObject: ["v": 1, "d": deviceID, "n": deviceName] as [String: Any])
+        let names = local.values.map(\.name).sorted()
+        let mine = CampusSyncSpool.fingerprint(local)
+        let hello = try JSONSerialization.data(withJSONObject: ["v": 2, "d": deviceID, "n": deviceName, "f": mine] as [String: Any])
         try await send(.hello, hello)
-        try await send(.inventory, try JSONSerialization.data(withJSONObject: local.values.map(\.name).sorted()))
 
         let (helloKind, peerHello) = try await receiveMessage()
         guard helloKind == .hello,
               let info = try? JSONSerialization.jsonObject(with: peerHello) as? [String: Any],
-              (info["v"] as? NSNumber)?.intValue == 1,
-              let peerID = info["d"] as? String, peerID.count == 32, peerID != deviceID else {
+              (info["v"] as? NSNumber)?.intValue == 2,
+              let peerID = info["d"] as? String, peerID.count == 32, peerID != deviceID,
+              let theirs = info["f"] as? String, theirs.count == 64 else {
             throw CampusSyncError.protocolError("unexpected greeting")
         }
         outcome.peerID = peerID
         if knownPeerID == nil { knownPeerID = peerID }
         outcome.peerName = (info["n"] as? String).map { String($0.prefix(40)) }
+        let pair = CampusWiFiPair(mine: mine, theirs: theirs)
+        outcome.fingerprints = pair
 
-        let peerNames = try await receiveList(.inventory)
+        // Skip the file lists when both sides already hold the same files, or
+        // nothing changed on either side since the last exchange. Each side
+        // decides for itself; if only one says "unchanged", it sends its list after all.
+        let unchanged = mine == theirs || lastSeen[peerID] == pair
+        if unchanged { try await send(.unchanged, Data()) }
+        else { try await send(.inventory, try JSONSerialization.data(withJSONObject: names)) }
+        let (firstKind, firstPayload) = try await receiveMessage()
+        let peerList: [String]?
+        switch firstKind {
+        case .unchanged: peerList = nil
+        case .inventory: peerList = try decodeList(firstPayload)
+        default: throw CampusSyncError.protocolError("expected inventory")
+        }
+        if unchanged && peerList == nil {
+            outcome.skipped = true
+            try await send(.done, Data())
+            let (finalKind, _) = try await receiveMessage()
+            guard finalKind == .done else { throw CampusSyncError.protocolError("missing end of exchange") }
+            return outcome
+        }
+        if unchanged { try await send(.inventory, try JSONSerialization.data(withJSONObject: names)) }
+        let peerNames: [String]
+        if let peerList { peerNames = peerList } else { peerNames = try await receiveList(.inventory) }
         let wants = CampusSyncName.wanted(local: local, peer: peerNames)
         try await send(.request, try JSONSerialization.data(withJSONObject: wants))
         let requested = try await receiveList(.request)
@@ -477,7 +519,12 @@ final class CampusWiFiSession: @unchecked Sendable {
 
     private func receiveList(_ expected: Kind) async throws -> [String] {
         let (kind, payload) = try await receiveMessage()
-        guard kind == expected, let list = try? JSONSerialization.jsonObject(with: payload) as? [String] else {
+        guard kind == expected else { throw CampusSyncError.protocolError("unexpected message") }
+        return try decodeList(payload)
+    }
+
+    private func decodeList(_ payload: Data) throws -> [String] {
+        guard let list = try? JSONSerialization.jsonObject(with: payload) as? [String] else {
             throw CampusSyncError.protocolError("malformed list")
         }
         return list
@@ -544,6 +591,12 @@ final class CampusWiFiSession: @unchecked Sendable {
 
 // MARK: - Discovery, listening and scheduling
 
+/// Fingerprints of both inventories from the last exchange with a peer.
+struct CampusWiFiPair: Equatable, Sendable {
+    let mine: String
+    let theirs: String
+}
+
 @MainActor final class CampusWiFiSync: ObservableObject {
     static let shared = CampusWiFiSync()
     static let serviceType = "_campusstream._tcp"
@@ -561,28 +614,59 @@ final class CampusWiFiSession: @unchecked Sendable {
     @Published private(set) var status = ""
     @Published private(set) var peers: [Peer] = []
 
+    // Scheduling: sync soon after a change, back off while nothing happens.
+    private static let tick: UInt64 = 10_000_000_000
+    private static let shortInterval: TimeInterval = 30
+    private static let longestInterval: TimeInterval = 300
+    // iOS stops peer-to-peer (AWDL) discovery after this long without peers.
+    private static let peerToPeerWindow: TimeInterval = 180
+    // In Low Power Mode, Sync now keeps Wi-Fi sync running for this long.
+    private static let manualWindow: TimeInterval = 90
+
     private let deviceID = CampusWiFiStorage.deviceID
     private let queue = DispatchQueue(label: "de.lecturestream.wifisync")
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var endpoints: [String: NWEndpoint] = [:]
     private var sessions: [ObjectIdentifier: CampusWiFiSession] = [:]
-    private var lastAttempt: [String: Date] = [:]
+    private var nextAttempt: [String: Date] = [:]
+    private var interval: [String: TimeInterval] = [:]
+    private var lastSeen: [String: CampusWiFiPair] = [:]
+    private var localFingerprint: String?
     private var scheduler: Task<Void, Never>?
     private var active = false
+    private var peerToPeer = true
+    private var peerToPeerUntil = Date.distantPast
+    private var manualUntil = Date.distantPast
+    private var powerObserver: NSObjectProtocol?
 
     private init() {
         if group == nil && enabled { enabled = false }
         status = enabled ? "Starting…" : "Wi-Fi sync is off."
+        powerObserver = NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.powerStateChanged() }
+        }
     }
 
     var shortID: String { String(deviceID.prefix(4)) }
 
+    private var lowPower: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    private var allowedToRun: Bool { !lowPower || manualUntil > Date() }
+
     // MARK: Settings
 
     func setActive(_ value: Bool) {
+        let wasActive = active
         active = value
-        value ? start() : stop()
+        guard value else { stop(); return }
+        if !wasActive {
+            // Coming to the foreground: look everywhere again and sync soon.
+            wakePeerToPeer()
+            nextAttempt.removeAll()
+        }
+        start()
     }
 
     func setEnabled(_ value: Bool) {
@@ -591,7 +675,7 @@ final class CampusWiFiSession: @unchecked Sendable {
         UserDefaults.standard.set(value, forKey: "CampusWiFi.enabled")
         if value { CampusSyncHooks.enableSpool() }
         stop()
-        if value { start() } else { status = "Wi-Fi sync is off." }
+        if value { wakePeerToPeer(); start() } else { status = "Wi-Fi sync is off." }
     }
 
     func createCode() { _ = use(CampusWiFiGroup.generate()) }
@@ -601,6 +685,7 @@ final class CampusWiFiSession: @unchecked Sendable {
         do { try CampusWiFiStorage.save(new) } catch { status = "Could not save the pairing code: " + error.localizedDescription; return false }
         group = new
         peers = []
+        lastSeen.removeAll()
         setEnabled(true)
         return true
     }
@@ -609,35 +694,44 @@ final class CampusWiFiSession: @unchecked Sendable {
         try? CampusWiFiStorage.save(nil)
         group = nil
         peers = []
+        lastSeen.removeAll()
         setEnabled(false)
         status = "Pairing removed. This device no longer syncs over Wi-Fi."
     }
 
     func syncNow() {
         guard enabled, group != nil else { return }
+        if lowPower { manualUntil = Date().addingTimeInterval(Self.manualWindow) }
         CampusSyncHooks.tick()
-        if listener == nil { start() }
-        lastAttempt.removeAll()
+        // A manual sync always compares full inventories again.
+        lastSeen.removeAll()
+        nextAttempt.removeAll()
+        wakePeerToPeer()
+        start()
         attemptSyncs()
-        if endpoints.isEmpty { status = "Looking for paired devices on this network…" }
+        if endpoints.isEmpty { status = "Looking for paired devices…" }
     }
 
     // MARK: Lifecycle
 
     private func start() {
         guard enabled, active, let group, listener == nil else { return }
+        guard allowedToRun else {
+            status = "Paused in Low Power Mode. Tap Sync now to sync once."
+            return
+        }
         guard CampusSyncHooks.spoolEnabled else {
             status = "Turn on automatic synchronization above to share notes."
             scheduler?.cancel()
             scheduler = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                try? await Task.sleep(nanoseconds: Self.tick)
                 if !Task.isCancelled { self?.start() }
             }
             return
         }
         do {
-            let listener = try NWListener(using: group.parameters())
-            let txt = NWTXTRecord(["v": "1", "d": deviceID, "g": group.tag, "n": CampusWiFiStorage.deviceName])
+            let listener = try NWListener(using: group.parameters(peerToPeer: peerToPeer))
+            let txt = NWTXTRecord(["v": "2", "d": deviceID, "g": group.tag, "n": CampusWiFiStorage.deviceName])
             listener.service = NWListener.Service(name: "CampusStream-" + String(deviceID.prefix(12)), type: Self.serviceType, domain: nil, txtRecord: txt)
             listener.stateUpdateHandler = { [weak self] state in
                 Task { @MainActor in self?.listenerChanged(state) }
@@ -649,7 +743,7 @@ final class CampusWiFiSession: @unchecked Sendable {
             self.listener = listener
 
             let browseParameters = NWParameters()
-            browseParameters.includePeerToPeer = true
+            browseParameters.includePeerToPeer = peerToPeer
             let browser = NWBrowser(for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil), using: browseParameters)
             browser.browseResultsChangedHandler = { [weak self] results, _ in
                 Task { @MainActor in self?.update(results) }
@@ -659,7 +753,7 @@ final class CampusWiFiSession: @unchecked Sendable {
             }
             browser.start(queue: queue)
             self.browser = browser
-            status = "Looking for paired devices on this network…"
+            if endpoints.isEmpty { status = peerToPeer ? "Looking for paired devices…" : "Looking for paired devices on this network…" }
         } catch {
             status = "Wi-Fi sync could not start: " + error.localizedDescription
             return
@@ -667,8 +761,9 @@ final class CampusWiFiSession: @unchecked Sendable {
         scheduler?.cancel()
         scheduler = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 15_000_000_000)
-                self?.attemptSyncs()
+                try? await Task.sleep(nanoseconds: Self.tick)
+                guard !Task.isCancelled else { return }
+                await self?.periodic()
             }
         }
     }
@@ -682,6 +777,57 @@ final class CampusWiFiSession: @unchecked Sendable {
         // Running exchanges are allowed to finish; on iOS they hold a short background task.
     }
 
+    private func restart() {
+        stop()
+        start()
+    }
+
+    /// Turns peer-to-peer Wi-Fi back on for a while (foreground, Sync now, local changes).
+    private func wakePeerToPeer() {
+        peerToPeerUntil = Date().addingTimeInterval(Self.peerToPeerWindow)
+        if !peerToPeer {
+            peerToPeer = true
+            if listener != nil { restart() }
+        }
+    }
+
+    private func powerStateChanged() {
+        guard enabled, active else { return }
+        if allowedToRun { start() } else {
+            stop()
+            status = "Paused in Low Power Mode. Tap Sync now to sync once."
+        }
+    }
+
+    private func periodic() async {
+        guard enabled, active, listener != nil else { return }
+        if !allowedToRun {
+            stop()
+            status = "Paused in Low Power Mode. Tap Sync now to sync once."
+            return
+        }
+        // Reading two local folder listings is cheap; it tells us whether
+        // anything here changed since the last check.
+        let fingerprint = await Task.detached(priority: .utility) {
+            CampusSyncSpool.fingerprint(CampusSyncSpool.inventory())
+        }.value
+        if let previous = localFingerprint, previous != fingerprint {
+            nextAttempt.removeAll()
+            wakePeerToPeer()
+        }
+        localFingerprint = fingerprint
+        #if os(iOS)
+        // AWDL costs battery. Stop it when nobody has been around for a while;
+        // normal-network discovery continues.
+        if peerToPeer, endpoints.isEmpty, sessions.isEmpty, Date() > peerToPeerUntil {
+            peerToPeer = false
+            restart()
+            return
+        }
+        #endif
+        attemptSyncs()
+    }
+
     private func listenerChanged(_ state: NWListener.State) {
         switch state {
         case .failed(let error):
@@ -689,7 +835,7 @@ final class CampusWiFiSession: @unchecked Sendable {
             listener?.cancel(); listener = nil
             browser?.cancel(); browser = nil
             Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                try? await Task.sleep(nanoseconds: Self.tick)
                 self?.start()
             }
         case .waiting(let error):
@@ -710,7 +856,7 @@ final class CampusWiFiSession: @unchecked Sendable {
         var found: [String: NWEndpoint] = [:]
         for result in results {
             guard case .bonjour(let txt) = result.metadata,
-                  txt["v"] == "1", txt["g"] == group.tag,
+                  txt["v"] == "2", txt["g"] == group.tag,
                   let id = txt["d"], id.count == 32, id != deviceID else { continue }
             found[id] = result.endpoint
             let name = txt["n"].map { String($0.prefix(20)) } ?? "Device"
@@ -720,10 +866,13 @@ final class CampusWiFiSession: @unchecked Sendable {
             } else {
                 peers.append(Peer(id: id, name: name, nearby: true, lastSync: nil, detail: "Found"))
             }
+            // A device that just appeared is synced right away.
+            if endpoints[id] == nil { nextAttempt[id] = nil }
         }
         for index in peers.indices where found[peers[index].id] == nil { peers[index].nearby = false }
         endpoints = found
-        if found.isEmpty, sessions.isEmpty { status = "Looking for paired devices on this network…" }
+        if !found.isEmpty { peerToPeerUntil = max(peerToPeerUntil, Date().addingTimeInterval(Self.peerToPeerWindow)) }
+        if found.isEmpty, sessions.isEmpty { status = "Looking for paired devices…" }
         attemptSyncs()
     }
 
@@ -732,22 +881,24 @@ final class CampusWiFiSession: @unchecked Sendable {
     }
 
     private func attemptSyncs() {
-        guard enabled, active, let group else { return }
+        guard enabled, active, allowedToRun, let group else { return }
+        let now = Date()
+        let due = endpoints.filter { id, _ in !isBusy(with: id) && (nextAttempt[id] ?? .distantPast) <= now }
+        guard !due.isEmpty else { return }
         CampusSyncHooks.tick()
-        for (peerID, endpoint) in endpoints {
-            guard !isBusy(with: peerID) else { continue }
-            if let last = lastAttempt[peerID], Date().timeIntervalSince(last) < 30 { continue }
-            lastAttempt[peerID] = Date()
-            let connection = NWConnection(to: endpoint, using: group.parameters())
+        for (peerID, endpoint) in due {
+            // Reserve the slot now; finished() sets the real next time.
+            nextAttempt[peerID] = now.addingTimeInterval(Self.shortInterval)
+            let connection = NWConnection(to: endpoint, using: group.parameters(peerToPeer: peerToPeer))
             launch(CampusWiFiSession(connection: connection, initiator: true, deviceID: deviceID,
-                                     deviceName: CampusWiFiStorage.deviceName, peerID: peerID))
+                                     deviceName: CampusWiFiStorage.deviceName, peerID: peerID, lastSeen: lastSeen))
         }
     }
 
     private func accept(_ connection: NWConnection) {
         guard enabled, group != nil, sessions.count < 8 else { connection.cancel(); return }
         launch(CampusWiFiSession(connection: connection, initiator: false, deviceID: deviceID,
-                                 deviceName: CampusWiFiStorage.deviceName))
+                                 deviceName: CampusWiFiStorage.deviceName, lastSeen: lastSeen))
     }
 
     private func launch(_ session: CampusWiFiSession) {
@@ -769,14 +920,23 @@ final class CampusWiFiSession: @unchecked Sendable {
         }
     }
 
+    private func scheduleNext(_ id: String, changed: Bool) {
+        let current = interval[id] ?? Self.shortInterval
+        let next = changed ? Self.shortInterval : min(Self.longestInterval, current * 2)
+        interval[id] = next
+        nextAttempt[id] = Date().addingTimeInterval(next)
+    }
+
     private func finished(_ key: ObjectIdentifier, session: CampusWiFiSession, result: Result<CampusWiFiSession.Outcome, Error>) {
         sessions[key] = nil
         switch result {
         case .success(let outcome):
             guard let id = outcome.peerID else { return }
-            lastAttempt[id] = Date()
-            var detail = "Up to date"
-            if outcome.received > 0 || outcome.sent > 0 { detail = "Received \(outcome.received), sent \(outcome.sent)" }
+            let changed = outcome.received > 0 || outcome.sent > 0
+            // Rejected files are offered again next time, so only remember clean exchanges.
+            if let pair = outcome.fingerprints, outcome.rejected == 0 { lastSeen[id] = pair } else { lastSeen[id] = nil }
+            scheduleNext(id, changed: changed)
+            var detail = changed ? "Received \(outcome.received), sent \(outcome.sent)" : "Up to date"
             if outcome.rejected > 0 { detail += ", \(outcome.rejected) rejected" }
             if let index = peers.firstIndex(where: { $0.id == id }) {
                 peers[index].lastSync = Date()
@@ -788,10 +948,12 @@ final class CampusWiFiSession: @unchecked Sendable {
             status = "Last Wi-Fi sync: " + Date().formatted(date: .omitted, time: .standard)
             if outcome.received > 0 { CampusSyncHooks.tick() }
         case .failure(let error):
-            guard session.initiator, let id = session.knownPeerID,
-                  let index = peers.firstIndex(where: { $0.id == id }) else { return }
-            // A handshake failure usually means the other device has a different pairing code.
-            peers[index].detail = "Sync failed: " + error.localizedDescription
+            guard session.initiator, let id = session.knownPeerID else { return }
+            scheduleNext(id, changed: false)
+            if let index = peers.firstIndex(where: { $0.id == id }) {
+                // A handshake failure usually means the other device has a different pairing code.
+                peers[index].detail = "Sync failed: " + error.localizedDescription
+            }
         }
     }
 }
@@ -899,9 +1061,9 @@ final class CampusBackgroundTask: @unchecked Sendable {
 
     private var platformNote: String {
         #if os(iOS)
-        return "iOS only allows syncing while CampusStream is open, plus a short time after you leave it."
+        return "iOS only allows syncing while CampusStream is open, plus a short time after you leave it. Automatic sync pauses in Low Power Mode; Sync now still works."
         #else
-        return "The Mac syncs whenever CampusStream is running."
+        return "The Mac syncs whenever CampusStream is running, except in Low Power Mode, where only Sync now works."
         #endif
     }
 }

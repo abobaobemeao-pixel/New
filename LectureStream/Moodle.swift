@@ -2302,6 +2302,10 @@ private struct MoodleFileSheet: View {
                             }
                             Button("Save") { saveCheckboxEditing() }.fontWeight(.semibold)
                         } else if markup.editing {
+                            if markup.selectedImage != nil {
+                                Button(role: .destructive) { markup.deleteSelectedImage() } label: { Label("Delete image", systemImage: "trash") }
+                                Button("Done") { markup.deselectImage() }.fontWeight(.semibold)
+                            }
                             Button { markup.undoPageEdit() } label: { Label("Undo page change", systemImage: "arrow.uturn.backward") }
                                 .disabled(!markup.canUndoPage)
                             Button { markup.redoPageEdit() } label: { Label("Redo page change", systemImage: "arrow.uturn.forward") }
@@ -2683,6 +2687,8 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         view.isInMarkupMode = markup.editing
         context.coordinator.longPress?.isEnabled = markup.editing
         context.coordinator.tickGesture?.isEnabled = markMode
+        context.coordinator.imageTap?.isEnabled = markup.editing && !markMode
+        context.coordinator.imagePan?.isEnabled = markup.editing
         if markup.editing {
             markup.attach(view)
             if let current = view.currentPage { markup.focus(page: current) }
@@ -2711,6 +2717,11 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         weak var pdfView: PDFView?
         weak var longPress: UILongPressGestureRecognizer?
         weak var tickGesture: UITapGestureRecognizer?
+        weak var imageTap: UITapGestureRecognizer?
+        weak var imagePan: UIPanGestureRecognizer?
+        private enum ImageDrag { case move, resize(anchor: CGPoint, corner: CGPoint) }
+        private var imageDrag = ImageDrag.move
+        private var dragStart = CGRect.zero
         private var menu: UIEditMenuInteraction?
         private weak var menuPage: PDFPage?
         private var menuPoint = CGPoint.zero
@@ -2733,6 +2744,91 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             tick.isEnabled = parent.markMode
             view.addGestureRecognizer(tick)
             tickGesture = tick
+            // Fingers select, move and resize pasted images; the Pencil keeps drawing.
+            let select = UITapGestureRecognizer(target: self, action: #selector(imageTapped(_:)))
+            select.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            select.cancelsTouchesInView = false
+            select.delegate = self
+            select.isEnabled = parent.markup.editing && !parent.markMode
+            view.addGestureRecognizer(select)
+            imageTap = select
+            let drag = UIPanGestureRecognizer(target: self, action: #selector(imagePanned(_:)))
+            drag.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
+            drag.maximumNumberOfTouches = 1
+            drag.delegate = self
+            drag.isEnabled = parent.markup.editing
+            view.addGestureRecognizer(drag)
+            imagePan = drag
+        }
+        @objc private func imageTapped(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, parent.markup.editing, !parent.markMode, let view = pdfView else { return }
+            let editor = parent.markup
+            let point = gesture.location(in: view)
+            guard let page = view.page(for: point, nearest: false), page.document === editor.document else {
+                editor.deselectImage(); return
+            }
+            let pagePoint = view.convert(point, to: page)
+            guard let stamp = editor.imageStamp(at: pagePoint, on: page) else { editor.deselectImage(); return }
+            if stamp === editor.selectedImage {
+                // Second tap on the selected image offers Delete.
+                menuPage = page
+                menuPoint = pagePoint
+                menu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
+            } else if UIDevice.current.userInterfaceIdiom == .pad || editor.selectedImage != nil {
+                // On iPhone a finger also draws, so a first tap would leave a dot;
+                // there, images are selected from the long-press menu instead.
+                editor.selectImage(stamp, on: page)
+            }
+        }
+        @objc private func imagePanned(_ gesture: UIPanGestureRecognizer) {
+            let editor = parent.markup
+            guard let view = pdfView, editor.selectedImage != nil, let page = editor.selectedImagePage else { return }
+            switch gesture.state {
+            case .changed:
+                let t = gesture.translation(in: view)
+                let rect: CGRect
+                switch imageDrag {
+                case .move:
+                    rect = dragStart.offsetBy(dx: t.x, dy: t.y)
+                case .resize(let anchor, let corner):
+                    // Keep the aspect ratio; the opposite corner stays in place.
+                    let target = CGPoint(x: corner.x + t.x, y: corner.y + t.y)
+                    let sx = abs(target.x - anchor.x) / max(1, dragStart.width)
+                    let sy = abs(target.y - anchor.y) / max(1, dragStart.height)
+                    let scale = max(0.05, (sx + sy) / 2)
+                    let w = dragStart.width * scale, h = dragStart.height * scale
+                    rect = CGRect(x: corner.x >= anchor.x ? anchor.x : anchor.x - w,
+                                  y: corner.y >= anchor.y ? anchor.y : anchor.y - h, width: w, height: h)
+                }
+                editor.setSelectedImageBounds(view.convert(rect, to: page))
+            case .ended, .cancelled:
+                editor.finishImageChange()
+            default: break
+            }
+        }
+        /// Decides whether a finger drag starts on the selected image (move)
+        /// or near one of its corners (resize).
+        private func beginImageDrag(at point: CGPoint, in view: PDFView) -> Bool {
+            let editor = parent.markup
+            guard editor.editing, let stamp = editor.selectedImage, let page = editor.selectedImagePage,
+                  page.document === editor.document else { return false }
+            let rect = view.convert(stamp.bounds, from: page).standardized
+            let corners = [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
+                           CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)]
+            func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot(a.x - b.x, a.y - b.y) }
+            let reach = min(36, max(18, min(rect.width, rect.height) / 3))
+            if let corner = corners.min(by: { distance($0, point) < distance($1, point) }), distance(corner, point) <= reach {
+                let anchor = CGPoint(x: rect.minX + rect.maxX - corner.x, y: rect.minY + rect.maxY - corner.y)
+                imageDrag = .resize(anchor: anchor, corner: corner)
+                dragStart = rect
+                return true
+            }
+            if rect.insetBy(dx: -8, dy: -8).contains(point) {
+                imageDrag = .move
+                dragStart = rect
+                return true
+            }
+            return false
         }
         @objc private func tapped(_ gesture: UITapGestureRecognizer) {
             guard gesture.state == .ended, parent.markMode, let view = pdfView else { return }
@@ -2746,9 +2842,23 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         }
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
             guard parent.markup.editing, let view = pdfView else { return false }
+            if gestureRecognizer === imagePan, let pan = gestureRecognizer as? UIPanGestureRecognizer {
+                // Use where the finger started, not where it is after the drag threshold.
+                let now = pan.location(in: view), moved = pan.translation(in: view)
+                return beginImageDrag(at: CGPoint(x: now.x - moved.x, y: now.y - moved.y), in: view)
+            }
             return view.page(for: gestureRecognizer.location(in: view), nearest: false) != nil
         }
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool { true }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // Dragging an image must not scroll or zoom the page at the same time.
+            !(gestureRecognizer === imagePan || otherGestureRecognizer === imagePan)
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // While an image is selected, PDFKit's scroll view waits for the
+            // image drag to decline first. Otherwise scrolling is untouched.
+            gestureRecognizer === imagePan && parent.markup.selectedImage != nil
+                && otherGestureRecognizer.view is UIScrollView && !(otherGestureRecognizer.view is PKCanvasView)
+        }
         @objc private func held(_ gesture: UILongPressGestureRecognizer) {
             guard gesture.state == .began, parent.markup.editing, let view = pdfView,
                   let page = view.page(for: gesture.location(in: view), nearest: false),
@@ -2769,6 +2879,21 @@ private struct MoodlePDFSurface: UIViewRepresentable {
                 editor.insertBlankPaper(after: page)
             }
             var actions: [UIMenuElement] = [blank, graph]
+            if let image = editor.imageStamp(at: point, on: page) {
+                var imageActions: [UIMenuElement] = []
+                if image !== editor.selectedImage {
+                    imageActions.append(UIAction(title: "Move or resize image", image: UIImage(systemName: "arrow.up.and.down.and.arrow.left.and.right")) { _ in
+                        editor.selectImage(image, on: page)
+                    })
+                }
+                imageActions.append(UIAction(title: "Delete image", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
+                    editor.selectImage(image, on: page)
+                    editor.deleteSelectedImage()
+                })
+                // When opened on a selected image, only show image actions.
+                if image === editor.selectedImage { return UIMenu(children: imageActions) }
+                actions = imageActions + actions
+            }
             if UIPasteboard.general.hasImages {
                 actions.append(UIAction(title: "Paste image here", image: UIImage(systemName: "photo")) { _ in
                     editor.pasteImage(onPage: true, at: point, page: page)
@@ -2787,10 +2912,29 @@ private struct MoodlePDFSurface: UIViewRepresentable {
 // our own editable stamps are removed from the working document.
 private final class CampusPencilStamp: PDFAnnotation {
     var image: CGImage?
+    /// A pasted image (as opposed to rendered PencilKit ink).
+    var isImage = false
+    /// Drawn with a frame and corner handles while being moved or resized.
+    /// Never saved: the selection is cleared before writing the PDF.
+    var selected = false
+    var handleRadius: CGFloat = 7
     override func draw(with box: PDFDisplayBox, in context: CGContext) {
         guard let image else { return }
         context.saveGState()
         context.draw(image, in: bounds)
+        if selected {
+            let r = max(2, min(handleRadius, min(bounds.width, bounds.height) / 4))
+            context.setStrokeColor(UIColor.systemBlue.cgColor)
+            context.setLineWidth(r / 3)
+            context.stroke(bounds.insetBy(dx: r / 6, dy: r / 6))
+            context.setFillColor(UIColor.white.cgColor)
+            for corner in [CGPoint(x: bounds.minX + r, y: bounds.minY + r), CGPoint(x: bounds.maxX - r, y: bounds.minY + r),
+                           CGPoint(x: bounds.minX + r, y: bounds.maxY - r), CGPoint(x: bounds.maxX - r, y: bounds.maxY - r)] {
+                let dot = CGRect(x: corner.x - r * 0.8, y: corner.y - r * 0.8, width: r * 1.6, height: r * 1.6)
+                context.fillEllipse(in: dot)
+                context.strokeEllipse(in: dot)
+            }
+        }
         context.restoreGState()
     }
 }
@@ -2818,7 +2962,13 @@ private final class CampusPencilStamp: PDFAnnotation {
     private var toolsSuspended = false
     private weak var responder: PKCanvasView?
     private static let drawingKey = PDFAnnotationKey(rawValue: "CampusStreamPencilDrawingV1")
+    // Pasted images keep their original PNG here so they stay movable and
+    // resizable when the PDF is opened in Markup again.
+    private static let imageKey = PDFAnnotationKey(rawValue: "CampusStreamPastedImageV1")
+    private static let maxStoredImage = 8_000_000
     private var baseline: [PDFPage: Data] = [:]
+    @Published private(set) var selectedImage: CampusPencilStamp?
+    private(set) weak var selectedImagePage: PDFPage?
 
     func begin(_ file: MoodleFile) throws {
         guard !editing else { return }
@@ -2840,6 +2990,17 @@ private final class CampusPencilStamp: PDFAnnotation {
         for index in 0..<pdf.pageCount {
             guard let page = pdf.page(at: index) else { continue }
             for annotation in page.annotations {
+                if let png = annotation.value(forAnnotationKey: Self.imageKey) as? Data,
+                   png.count <= Self.maxStoredImage, let image = UIImage(data: png)?.cgImage {
+                    let stamp = CampusPencilStamp(bounds: annotation.bounds, forType: .stamp, withProperties: nil)
+                    stamp.image = image
+                    stamp.isImage = true
+                    stamp.shouldPrint = true
+                    _ = stamp.setValue(png, forAnnotationKey: Self.imageKey)
+                    page.removeAnnotation(annotation)
+                    page.addAnnotation(stamp)
+                    continue
+                }
                 guard let bytes = annotation.value(forAnnotationKey: Self.drawingKey) as? Data,
                       let drawing = try? PKDrawing(data: bytes) else { continue }
                 drawings[page] = drawing
@@ -3017,12 +3178,73 @@ private final class CampusPencilStamp: PDFAnnotation {
         let y = min(max(anchor.y - h / 2, crop.minY), crop.maxY - h)
         let stamp = CampusPencilStamp(bounds: CGRect(x: x, y: y, width: w, height: h), forType: .stamp, withProperties: nil)
         stamp.image = bitmap
+        stamp.isImage = true
         stamp.shouldPrint = true
+        if let png = UIImage(cgImage: bitmap).pngData(), png.count <= Self.maxStoredImage {
+            _ = stamp.setValue(png, forAnnotationKey: Self.imageKey)
+        }
         // This is a separate image annotation, not an editable PencilKit stroke.
         page.addAnnotation(stamp)
         structureChanged = true
         structureRevision &+= 1
         activeView?.annotationsChanged(on: page)
+        // Select it right away so it can be dragged into place.
+        selectImage(stamp, on: page)
+    }
+
+    // MARK: Pasted image editing
+
+    /// Topmost pasted image at a point in page coordinates.
+    func imageStamp(at point: CGPoint, on page: PDFPage) -> CampusPencilStamp? {
+        guard page.document === document else { return nil }
+        return page.annotations.reversed().lazy.compactMap { $0 as? CampusPencilStamp }
+            .first { $0.isImage && $0.bounds.contains(point) }
+    }
+    func selectImage(_ stamp: CampusPencilStamp, on page: PDFPage) {
+        guard editing, page.document === document else { return }
+        if selectedImage !== stamp { deselectImage() }
+        stamp.selected = true
+        stamp.handleRadius = 7 / max(0.2, activeView?.scaleFactor ?? 1)
+        selectedImage = stamp
+        selectedImagePage = page
+        // While an image is selected, fingers move it instead of drawing.
+        canvases[page]?.isUserInteractionEnabled = false
+        activeView?.annotationsChanged(on: page)
+    }
+    func deselectImage() {
+        guard let stamp = selectedImage else { return }
+        stamp.selected = false
+        if let page = selectedImagePage {
+            canvases[page]?.isUserInteractionEnabled = true
+            activeView?.annotationsChanged(on: page)
+        }
+        selectedImage = nil
+        selectedImagePage = nil
+    }
+    func deleteSelectedImage() {
+        guard let stamp = selectedImage, let page = selectedImagePage else { return }
+        deselectImage()
+        page.removeAnnotation(stamp)
+        structureChanged = true
+        structureRevision &+= 1
+        activeView?.annotationsChanged(on: page)
+    }
+    /// Moves or resizes the selected image, kept inside the page.
+    func setSelectedImageBounds(_ proposed: CGRect) {
+        guard let stamp = selectedImage, let page = selectedImagePage,
+              proposed.width.isFinite, proposed.height.isFinite, proposed.width > 0, proposed.height > 0 else { return }
+        let crop = page.bounds(for: .cropBox)
+        var rect = proposed.standardized
+        let fit = min(1, crop.width / rect.width, crop.height / rect.height)
+        rect.size = CGSize(width: max(12, rect.width * fit), height: max(12, rect.height * fit))
+        rect.origin.x = min(max(rect.minX, crop.minX), crop.maxX - rect.width)
+        rect.origin.y = min(max(rect.minY, crop.minY), crop.maxY - rect.height)
+        stamp.bounds = rect
+        activeView?.annotationsChanged(on: page)
+    }
+    func finishImageChange() {
+        structureChanged = true
+        structureRevision &+= 1
     }
     func pdfView(_ view: PDFView, overlayViewFor page: PDFPage) -> UIView? {
         guard let document, page.document === document else { return nil }
@@ -3036,6 +3258,7 @@ private final class CampusPencilStamp: PDFAnnotation {
         canvas.drawing = drawings[page] ?? PKDrawing()
         canvas.tool = picker.selectedTool
         canvas.delegate = self
+        canvas.isUserInteractionEnabled = !(selectedImage != nil && selectedImagePage === page)
         picker.addObserver(canvas)
         canvases[page] = canvas
         return canvas
@@ -3092,6 +3315,7 @@ private final class CampusPencilStamp: PDFAnnotation {
     }
     func save() throws -> MoodleFile? {
         guard let session, let document else { return nil }
+        deselectImage()
         for (page, canvas) in canvases { drawings[page] = canvas.drawing }
         let modified = structureChanged || drawings.contains { page, drawing in
             if let old = baseline[page] { return drawing.dataRepresentation() != old }
@@ -3131,6 +3355,7 @@ private final class CampusPencilStamp: PDFAnnotation {
         return try session.save(target)
     }
     func end() {
+        deselectImage()
         suspendTools()
         for canvas in canvases.values { picker.removeObserver(canvas); canvas.delegate = nil }
         canvases.removeAll(); drawings.removeAll(); baseline.removeAll()

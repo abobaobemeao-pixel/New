@@ -1,7 +1,7 @@
 name: Build CampusStream macOS
 on:
   push:
-    branches: [campusstream-offline-067]
+    branches: [campusstream-offline-067, wifi-sync]
     paths:
       - 'macOS/**'
       - '.github/workflows/build-macos.yml'

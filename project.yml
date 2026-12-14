@@ -24,6 +24,8 @@ targets:
         CFBundleDisplayName: CampusStream
         UILaunchScreen: {}
         UIBackgroundModes: [audio]
+        NSLocalNetworkUsageDescription: CampusStream finds your paired iPhone, iPad and Mac on the local network to sync study notes over Wi-Fi.
+        NSBonjourServices: [_campusstream._tcp]
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         CFBundleDocumentTypes:

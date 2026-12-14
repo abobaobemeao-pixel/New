@@ -15,6 +15,9 @@ test -f "$app/LectureStream"
 test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:0' "$app/Info.plist")" = 1
 test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:1' "$app/Info.plist")" = 2
 echo "Verified iPhone and iPad support"
+# Without these keys iOS silently blocks Bonjour discovery for Wi-Fi sync.
+test "$(/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices:0' "$app/Info.plist")" = _campusstream._tcp
+/usr/libexec/PlistBuddy -c 'Print :NSLocalNetworkUsageDescription' "$app/Info.plist" >/dev/null
 xcrun lipo "$app/LectureStream" -verify_arch arm64
 cp build/av-iphoneos/COPYING.LGPLv2.1 "$app/FFmpeg-LICENSE.txt"
 echo 'Includes unmodified FFmpeg libraries under LGPL 2.1 or later. See the accompanying source and rebuild files.' > "$app/FFmpeg.txt"

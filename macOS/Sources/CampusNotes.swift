@@ -94,6 +94,14 @@ private enum CampusNotesError: LocalizedError {
         }
     }
 }
+/// Lets the Wi-Fi transport (CampusWiFiSync.swift) use the sync spool
+/// without exposing the private note library.
+@MainActor enum CampusSyncHooks {
+    static var spoolEnabled: Bool { CampusNoteLibrary.shared.usbEnabled }
+    static func enableSpool() { if !CampusNoteLibrary.shared.usbEnabled { CampusNoteLibrary.shared.setUSB(true) } }
+    static func tick() { CampusNoteLibrary.shared.usbTick() }
+}
+
 @MainActor private final class CampusNoteLibrary: ObservableObject {
     static let shared = CampusNoteLibrary()
     @Published private(set) var records: [CampusNoteRecord] = []
@@ -926,7 +934,7 @@ private struct CampusNoteTransfer: FileDocument {
     @Environment(\.scenePhase) private var phase
     @StateObject private var library = CampusNoteLibrary.shared
     func body(content: Content) -> some View {
-        content.task(id: phase) {
+        content.modifier(CampusWiFiObserver()).task(id: phase) {
             // A minimized main window must still exchange notes while the app runs.
             while !Task.isCancelled {
                 library.returnTick()
@@ -1049,8 +1057,8 @@ private struct CampusNoteTransfer: FileDocument {
                                 Button("Remove local document and versions", role: .destructive) { removing = item }
                             }
                         }
-                        Section("Automatic USB synchronization") {
-                            Toggle("Automatically sync study notes and reading progress over USB", isOn: Binding(
+                        Section("Automatic synchronization") {
+                            Toggle("Automatically sync study notes and reading progress (USB and Wi-Fi)", isOn: Binding(
                                 get: { library.usbEnabled }, set: { library.setUSB($0) }))
                             Text(library.usbStatus).font(.caption).foregroundStyle(.secondary)
                             if library.usbEnabled && !library.usbExchangeStatus.isEmpty {
@@ -1062,8 +1070,9 @@ private struct CampusNoteTransfer: FileDocument {
                             #else
                             Text("Authorize each iPhone or iPad once using USB setup on your trusted Mac. Keep the helper running. Sync now prepares local files; the Mac helper transfers them. Received files appear when CampusStream is active.").font(.caption).foregroundStyle(.secondary)
                             #endif
-                            Text("Only explicitly authorized trusted devices and CampusStream's shared sync folder are used. No network service. Latest export wins; personal file and folder deletions are propagated to updated devices.").font(.caption).foregroundStyle(.secondary)
+                            Text("USB sync only uses explicitly authorized trusted devices and CampusStream's shared sync folder. Wi-Fi sync is set up separately below. Latest export wins; personal file and folder deletions are propagated to updated devices.").font(.caption).foregroundStyle(.secondary)
                         }
+                        CampusWiFiSyncSection()
                         Section("Manual USB / file transfer") {
                             Button { export(nil) } label: { Label("Export all study documents", systemImage: "arrow.up.document") }
                                 .disabled(library.records.isEmpty)

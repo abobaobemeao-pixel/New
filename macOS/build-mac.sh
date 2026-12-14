@@ -24,6 +24,7 @@ cp build/icon/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 test -s "$app/Contents/Resources/AppIcon.icns"
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")" = AppIcon.icns
 /usr/bin/plutil -lint "$app/Contents/Info.plist"
+test "$(/usr/libexec/PlistBuddy -c 'Print :NSBonjourServices:0' "$app/Contents/Info.plist")" = _campusstream._tcp
 
 mkdir -p "$app/Contents/Resources/USBHelper"
 cp USBHelper/campus_usb.py USBHelper/setup-usb-sync.command "$app/Contents/Resources/USBHelper/"

@@ -1,7 +1,7 @@
 name: Build LectureStream IPA
 on:
   push:
-    branches: [campusstream-offline-067]
+    branches: [campusstream-offline-067, wifi-sync]
     paths: ['LectureStream/**', 'project.yml', 'scripts/**', '.github/workflows/build-ipa.yml']
   workflow_dispatch:
 permissions:

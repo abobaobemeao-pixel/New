@@ -515,10 +515,9 @@ struct CampusExamMaterial: Identifiable {
                         if case .bookmark = entry.kind { return (group, entry) }; return nil } }
                     if !pages.isEmpty {
                         Section("Bookmarked pages") {
-                            ForEach(Array(pages.enumerated()), id: \.offset) { _, pair in
-                                let (group, entry) = pair
-                                Button { open(group.url, entry.page) } label: {
-                                    Label(group.title + " · p. \(entry.page + 1)", systemImage: "bookmark.fill")
+                            ForEach(Array(pages.enumerated()), id: \.offset) { item in
+                                Button { open(item.element.0.url, item.element.1.page) } label: {
+                                    Label(item.element.0.title + " · p. \(item.element.1.page + 1)", systemImage: "bookmark.fill")
                                 }.buttonStyle(.plain)
                             }
                         }
@@ -526,12 +525,11 @@ struct CampusExamMaterial: Identifiable {
                     let noted = marks.flatMap { group in group.entries.filter { !$0.note.isEmpty }.map { (group, $0) } }
                     if !noted.isEmpty {
                         Section("Your notes") {
-                            ForEach(Array(noted.enumerated()), id: \.offset) { _, pair in
-                                let (group, entry) = pair
-                                Button { open(group.url, entry.page) } label: {
+                            ForEach(Array(noted.enumerated()), id: \.offset) { item in
+                                Button { open(item.element.0.url, item.element.1.page) } label: {
                                     VStack(alignment: .leading, spacing: 2) {
-                                        Text(entry.note)
-                                        Text(group.title + " · p. \(entry.page + 1)").font(.caption).foregroundStyle(.secondary)
+                                        Text(item.element.1.note)
+                                        Text(item.element.0.title + " · p. \(item.element.1.page + 1)").font(.caption).foregroundStyle(.secondary)
                                     }
                                 }.buttonStyle(.plain)
                             }
@@ -768,28 +766,28 @@ struct CampusStudyItem {
         let action: () -> Void
         let expire: () -> Void
     }
-    @Published private(set) var offer: Offer?
+    @Published private(set) var current: Offer?
 
     /// `expire` runs when the offer is no longer available (to free space).
     func offer(_ title: String, expire: @escaping () -> Void = {}, undo: @escaping () -> Void) {
-        offer?.expire()
+        current?.expire()
         let next = Offer(title: title, action: undo, expire: expire)
-        offer = next
+        current = next
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-            guard let self, self.offer?.id == next.id else { return }
-            self.offer = nil
+            guard let self, self.current?.id == next.id else { return }
+            self.current = nil
             next.expire()
         }
     }
     func perform() {
-        guard let current = offer else { return }
-        offer = nil
-        current.action()
+        guard let value = current else { return }
+        current = nil
+        value.action()
     }
     func dismiss() {
-        guard let current = offer else { return }
-        offer = nil
-        current.expire()
+        guard let value = current else { return }
+        current = nil
+        value.expire()
     }
 }
 
@@ -797,7 +795,7 @@ struct CampusUndoBanner: ViewModifier {
     @ObservedObject private var undo = CampusUndo.shared
     func body(content: Content) -> some View {
         content.overlay(alignment: .bottom) {
-            if let offer = undo.offer {
+            if let offer = undo.current {
                 HStack(spacing: 14) {
                     Text(offer.title).font(.subheadline).lineLimit(2)
                     Spacer(minLength: 8)
@@ -814,7 +812,7 @@ struct CampusUndoBanner: ViewModifier {
                 .id(offer.id)
             }
         }
-        .animation(.easeOut(duration: 0.2), value: undo.offer?.id)
+        .animation(.easeOut(duration: 0.2), value: undo.current?.id)
     }
 }
 

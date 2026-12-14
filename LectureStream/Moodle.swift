@@ -2781,16 +2781,10 @@ private struct MoodlePDFReader: View {
                     } else {
                         Text("Page \(page) of \(count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
-                        if marker.enabled {
-                            let marked = marker.bookmarkedPages.contains(page - 1)
-                            Button { marker.toggleBookmark(page: page - 1) } label: {
-                                Label(marked ? "Remove bookmark" : "Bookmark page", systemImage: marked ? "bookmark.fill" : "bookmark")
-                            }.labelStyle(.iconOnly).accessibilityLabel(marked ? "Remove bookmark" : "Bookmark this page")
-                            Button {
-                                markGroups = document.map { [CampusMarkGroup(title: url.deletingPathExtension().lastPathComponent, url: url, entries: CampusStudyScan.entries(in: $0))] }
-                                showingMarks = true
-                            } label: { Label("Highlights and bookmarks", systemImage: "list.bullet.rectangle") }
-                                .labelStyle(.iconOnly).accessibilityLabel("Highlights and bookmarks")
+                        CampusReaderStudyButtons(marker: marker, page: page) {
+                            markGroups = [CampusMarkGroup(title: url.deletingPathExtension().lastPathComponent, url: url,
+                                                          entries: CampusStudyScan.entries(in: document))]
+                            showingMarks = true
                         }
                         Button {
                             showSearch = true
@@ -2812,18 +2806,7 @@ private struct MoodlePDFReader: View {
             count = loaded?.pageCount ?? 0
             matches = []; target = nil; query = ""; targetRevision += 1
         }
-        .onChange(of: page) { _, value in CampusReadingPosition.shared.update(url: url, page: value - 1) }
-        .sheet(isPresented: $showingMarks) {
-            CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: markGroups) { _, entry in
-                showingMarks = false
-                marker.go(toPage: entry.page)
-            } close: { showingMarks = false }
-        }
-        .alert("Note", isPresented: Binding(get: { marker.noteTarget != nil }, set: { if !$0 { marker.noteTarget = nil } })) {
-            TextField("Note for this mark", text: $marker.noteText)
-            Button("Save") { marker.saveNote() }
-            Button("Cancel", role: .cancel) { marker.noteTarget = nil }
-        } message: { Text("Notes appear in the highlights overview and are saved in the PDF.") }
+        .modifier(CampusReaderStudySheets(url: url, page: page, marker: marker, groups: markGroups, showingMarks: $showingMarks))
         .onChange(of: markup.editing) { _, editing in
             if editing {
                 searchFocused = false; showSearch = false
@@ -3830,5 +3813,51 @@ private struct CampusExamLectures: View {
             do { lectures = try await store.api.details(course, fallback: term).recordings }
             catch { failure = error.localizedDescription }
         }
+    }
+}
+
+
+/// Bookmark and overview buttons in the reader's bottom bar (kept apart so
+/// the reader's body stays small enough for the type checker).
+private struct CampusReaderStudyButtons: View {
+    @ObservedObject var marker: CampusSelectionMarker
+    let page: Int
+    let showOverview: () -> Void
+    var body: some View {
+        if marker.enabled {
+            let marked = marker.bookmarkedPages.contains(page - 1)
+            Button { marker.toggleBookmark(page: page - 1) } label: {
+                Label(marked ? "Remove bookmark" : "Bookmark page", systemImage: marked ? "bookmark.fill" : "bookmark")
+            }.labelStyle(.iconOnly).accessibilityLabel(marked ? "Remove bookmark" : "Bookmark this page")
+            Button(action: showOverview) { Label("Highlights and bookmarks", systemImage: "list.bullet.rectangle") }
+                .labelStyle(.iconOnly).accessibilityLabel("Highlights and bookmarks")
+        }
+    }
+}
+
+/// Reading position, the overview sheet and the note editor of the reader.
+private struct CampusReaderStudySheets: ViewModifier {
+    let url: URL
+    let page: Int
+    @ObservedObject var marker: CampusSelectionMarker
+    let groups: [CampusMarkGroup]?
+    @Binding var showingMarks: Bool
+    private var editingNote: Binding<Bool> {
+        Binding(get: { marker.noteTarget != nil }, set: { if !$0 { marker.noteTarget = nil } })
+    }
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: page) { _, value in CampusReadingPosition.shared.update(url: url, page: value - 1) }
+            .sheet(isPresented: $showingMarks) {
+                CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: groups) { _, entry in
+                    showingMarks = false
+                    marker.go(toPage: entry.page)
+                } close: { showingMarks = false }
+            }
+            .alert("Note", isPresented: editingNote) {
+                TextField("Note for this mark", text: $marker.noteText)
+                Button("Save") { marker.saveNote() }
+                Button("Cancel", role: .cancel) { marker.noteTarget = nil }
+            } message: { Text("Notes appear in the highlights overview and are saved in the PDF.") }
     }
 }

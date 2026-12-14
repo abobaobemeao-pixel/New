@@ -780,7 +780,7 @@ private struct CustomSpeedSheet: View {
     static func parse(_ text: String) -> [Stamp] {
         guard let pattern = try? NSRegularExpression(pattern: #"\[(\d+):(\d{2}):(\d{2})\](?: · (.+?) p\. (\d+))?"#) else { return [] }
         let range = NSRange(text.startIndex..., in: text)
-        return pattern.matches(in: text, range: range).prefix(60).enumerated().compactMap { index, match in
+        return pattern.matches(in: text, range: range).prefix(60).enumerated().compactMap { (index, match) -> Stamp? in
             func group(_ i: Int) -> String? { Range(match.range(at: i), in: text).map { String(text[$0]) } }
             guard let h = group(1).flatMap(Int.init), let m = group(2).flatMap(Int.init), let s = group(3).flatMap(Int.init), m < 60, s < 60 else { return nil }
             let time = h > 0 ? String(format: "%d:%02d:%02d", h, m, s) : String(format: "%d:%02d", m, s)

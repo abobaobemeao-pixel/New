@@ -11,7 +11,7 @@ jobs:
     concurrency:
       group: mobile-${{ github.ref }}-${{ matrix.sdk }}
       cancel-in-progress: true
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 25
     strategy:
       fail-fast: false

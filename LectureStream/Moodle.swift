@@ -2971,7 +2971,9 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             view.addInteraction(removal)
             markupMenu = removal
             let markTap = UITapGestureRecognizer(target: self, action: #selector(markTapped(_:)))
-            markTap.cancelsTouchesInView = false
+            // A tap on a mark is ours: PDFKit must not also select the word
+            // and replace our menu with Copy / Select All.
+            markTap.cancelsTouchesInView = true
             markTap.delegate = self
             markTap.isEnabled = parent.marker.enabled && !parent.markup.editing && !parent.markMode
             view.addGestureRecognizer(markTap)
@@ -3084,7 +3086,11 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             menu = nil; pdfView = nil; menuPage = nil
         }
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            if gestureRecognizer === markupTap { return !parent.markup.editing && parent.marker.enabled }
+            if gestureRecognizer === markupTap {
+                guard !parent.markup.editing, parent.marker.enabled, let view = pdfView,
+                      view.currentSelection?.string?.isEmpty ?? true else { return false }
+                return parent.marker.mark(at: gestureRecognizer.location(in: view)) != nil
+            }
             guard parent.markup.editing, let view = pdfView else { return false }
             if gestureRecognizer === imagePan, let pan = gestureRecognizer as? UIPanGestureRecognizer {
                 // Use where the finger started, not where it is after the drag threshold.
@@ -3098,9 +3104,16 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             !(gestureRecognizer === imagePan || otherGestureRecognizer === imagePan)
         }
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+            // PDFKit's own taps wait until a tap is known not to be on a mark
+            // (decided at once when the finger lifts), so they do not show
+            // their menu over ours.
+            if gestureRecognizer === markupTap {
+                return otherGestureRecognizer is UITapGestureRecognizer && otherGestureRecognizer !== tickGesture
+                    && otherGestureRecognizer !== imageTap
+            }
             // While an image is selected, PDFKit's scroll view waits for the
             // image drag to decline first. Otherwise scrolling is untouched.
-            gestureRecognizer === imagePan && parent.markup.selectedImage != nil
+            return gestureRecognizer === imagePan && parent.markup.selectedImage != nil
                 && otherGestureRecognizer.view is UIScrollView && !(otherGestureRecognizer.view is PKCanvasView)
         }
         @objc private func held(_ gesture: UILongPressGestureRecognizer) {
@@ -3173,6 +3186,13 @@ extension CampusSelectionMarker {
                      state: value.name == colorName ? .on : .off) { [weak self] _ in self?.colorName = value.name }
         }
         var items: [UIMenuElement] = actions
+        if let hit = marksInSelection().first {
+            let mark = hit.0, page = hit.1
+            items.append(UIAction(title: (mark.contents ?? "").isEmpty ? "Add note…" : "Edit note…", image: UIImage(systemName: "text.bubble")) { [weak self] _ in
+                self?.view?.clearSelection()
+                self?.beginNote(mark, on: page)
+            })
+        }
         if !marksInSelection().isEmpty {
             items.append(UIAction(title: "Remove marks", image: UIImage(systemName: "eraser"), attributes: .destructive) { [weak self] _ in
                 self?.removeMarksInSelection()

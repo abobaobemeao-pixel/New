@@ -762,6 +762,7 @@ private enum CampusNotesError: LocalizedError {
             try CampusMaterialNames.shared.usbTick(inbox: incoming, outbox: outgoing)
             CampusLectureTextStore.shared.usbTick(inbox: incoming, outbox: outgoing)
             CampusBookmarkStore.shared.usbTick(inbox: incoming, outbox: outgoing)
+            ExternalCourseSync.tick(inbox: incoming, outbox: outgoing)
             let fm = FileManager.default
             for id in deletedIDs { try publishDeletion(id) }
             let deletions = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: nil).filter { $0.lastPathComponent.contains("-deleted-json-") }
@@ -782,7 +783,7 @@ private enum CampusNotesError: LocalizedError {
             }
             var applied = 0
             let files = try fm.contentsOfDirectory(at: incoming, includingPropertiesForKeys: [.isRegularFileKey])
-                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") && !$0.lastPathComponent.contains("-rename-json-") && !$0.lastPathComponent.contains("-lecturenote-json-") && !$0.lastPathComponent.contains("-bookmark-json-") }
+                .filter { $0.pathExtension == "json" && !$0.lastPathComponent.contains("-progress-json-") && !$0.lastPathComponent.contains("-folder-json-") && !$0.lastPathComponent.contains("-deleted-json-") && !$0.lastPathComponent.contains("-rename-json-") && !$0.lastPathComponent.contains("-lecturenote-json-") && !$0.lastPathComponent.contains("-bookmark-json-") && !$0.lastPathComponent.contains("-excourse-json-") && !$0.lastPathComponent.contains("-exitem-json-") && !$0.lastPathComponent.contains("-exblob-bin-") }
             for file in files.filter({ !usbFailures.contains($0.lastPathComponent) }).prefix(100) {
                 do {
                     let bytes = try read(file, maximum: 96_000_000)

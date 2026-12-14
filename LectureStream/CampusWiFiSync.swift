@@ -40,7 +40,7 @@ struct CampusSyncEntry {
 }
 
 enum CampusSyncName {
-    static let jsonKinds: Set<String> = ["progress", "folder", "deleted", "rename", "lecturenote", "bookmark"]
+    static let jsonKinds: Set<String> = ["progress", "folder", "deleted", "rename", "lecturenote", "bookmark", "excourse", "exitem"]
 
     private static func isLowerHex(_ value: Substring, count: Int) -> Bool {
         value.utf8.count == count && value.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }
@@ -55,7 +55,7 @@ enum CampusSyncName {
         switch kind {
         case "original": guard ext == "pdf" else { return nil }
         case "annotated": guard ext == "pdf" || ext == "goodnotes" else { return nil }
-        case "file": guard ext == "bin" else { return nil }
+        case "file", "exblob": guard ext == "bin" else { return nil }
         default: guard jsonKinds.contains(kind), ext == "json" else { return nil }
         }
         guard let bits = UInt64(stamp, radix: 16) else { return nil }
@@ -124,13 +124,14 @@ enum CampusSyncEnvelope {
         guard date.isFinite else { throw CampusSyncError.invalid("date") }
         let expected = documentID + "-" + kind + "-" + ext + "-" + String(format: "%016llx", date.bitPattern) + "-" + digest + ".json"
         guard expected == name else { throw CampusSyncError.invalid("name does not match contents") }
-        guard data.count <= maxData, !data.isEmpty || kind == "file" else { throw CampusSyncError.invalid("payload size") }
+        guard data.count <= maxData, !data.isEmpty || kind == "file" || kind == "exblob" else { throw CampusSyncError.invalid("payload size") }
         guard sha256(data) == digest else { throw CampusSyncError.invalid("checksum mismatch") }
         if ext == "pdf", data.prefix(1024).range(of: Data("%PDF-".utf8)) == nil { throw CampusSyncError.invalid("not a PDF") }
         let limit: Int?
         switch kind {
         case "progress", "deleted": limit = 4096
-        case "folder", "rename": limit = 8192
+        case "folder", "rename", "excourse": limit = 8192
+        case "exitem": limit = 16384
         case "bookmark": limit = 2_000_000
         case "lecturenote": limit = 8_000_000
         default: limit = nil

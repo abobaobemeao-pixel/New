@@ -27,7 +27,7 @@ MARKER = b"CampusStreamUSB/1\n"
 LABEL = "de.lecturestream.usbsync"
 MAX = 96_000_000
 RAW_MAX = 64_000_000
-NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted|file|rename|lecturenote|bookmark)-(pdf|goodnotes|json|bin)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
+NAME = re.compile(r"([0-9a-f]{64})-(original|annotated|progress|folder|deleted|file|rename|lecturenote|bookmark|excourse|exitem|exblob)-(pdf|goodnotes|json|bin)-([0-9a-f]{16})-([0-9a-f]{64})\.json\Z")
 
 def atomic(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -50,7 +50,7 @@ def key(name):
     if not m:
         return None
     doc, kind, ext, stamp, digest = m.groups()
-    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted", "rename", "lecturenote", "bookmark") and ext != "json") or (kind == "file" and ext != "bin"):
+    if (kind == "original" and ext != "pdf") or (kind == "annotated" and ext not in ("pdf", "goodnotes")) or (kind in ("progress", "folder", "deleted", "rename", "lecturenote", "bookmark", "excourse", "exitem") and ext != "json") or (kind in ("file", "exblob") and ext != "bin"):
         return None
     date = struct.unpack(">d", bytes.fromhex(stamp))[0]
     if not math.isfinite(date):
@@ -87,7 +87,7 @@ def verify(name, blob):
     body = json.loads(blob)
     v = body["version"]
     data = base64.b64decode(body["data"], validate=True)
-    if (not data and v["kind"] != "file") or len(data) > RAW_MAX or hashlib.sha256(data).hexdigest() != v["digest"]:
+    if (not data and v["kind"] not in ("file", "exblob")) or len(data) > RAW_MAX or hashlib.sha256(data).hexdigest() != v["digest"]:
         raise ValueError("USB checksum mismatch")
     date = float(v["date"])
     if not math.isfinite(date):
@@ -131,6 +131,8 @@ def verify(name, blob):
         else:
             if course is not None or not isinstance(video, dict) or not isinstance(video.get("lecture"), dict) or video["lecture"].get("id") != item or video["lecture"].get("playlistUrl") is not None or video["lecture"].get("hlsUrl") is not None:
                 raise ValueError("Invalid lecture bookmark")
+    if v["kind"] in ("excourse", "exitem", "exblob"):
+        verify_external(body, v, data, date)
     if v["kind"] == "lecturenote":
         if len(blob) > 8_000_000 or date < 0:
             raise ValueError("Lecture note envelope exceeds limits")
@@ -160,6 +162,48 @@ def verify(name, blob):
             raise ValueError("Invalid folder title")
         if hashlib.sha256(("campus-folder-v1|" + fid).encode()).hexdigest() != body["documentID"] or float(f["date"]) != date:
             raise ValueError("Folder identity mismatch")
+
+def clean_name(name):
+    return isinstance(name, str) and name.strip() != "" and name not in (".", "..") and "/" not in name and ":" not in name \
+        and len(name.encode("utf-8")) <= 255 and not any(ord(c) < 32 or ord(c) == 127 for c in name)
+
+def verify_external(body, v, data, date):
+    """External courses: course settings, items and file contents."""
+    kind, doc = v["kind"], body["documentID"]
+    if kind == "excourse":
+        if len(data) > 8192:
+            raise ValueError("Course metadata exceeds limit")
+        c = json.loads(data)
+        cid = c.get("id")
+        if not isinstance(cid, str) or str(uuid.UUID(cid)) != cid or hashlib.sha256(("campus-excourse-v1|" + cid).encode()).hexdigest() != doc:
+            raise ValueError("Invalid course identity")
+        title = c.get("title")
+        if not isinstance(title, str) or len(title) > 200 or any(ord(ch) < 32 or ord(ch) == 127 for ch in title):
+            raise ValueError("Invalid course title")
+        if any(type(c.get(k)) is not bool for k in ("sync", "large", "deleted")) or type(c.get("date")) not in (int, float) or float(c["date"]) != date:
+            raise ValueError("Invalid course settings")
+    elif kind == "exitem":
+        if len(data) > 16384:
+            raise ValueError("Item metadata exceeds limit")
+        it = json.loads(data)
+        course, iid, parent, digest, size = it.get("course"), it.get("id"), it.get("parent"), it.get("digest"), it.get("size")
+        if not isinstance(course, str) or str(uuid.UUID(course)) != course or not isinstance(iid, str) or not re.fullmatch(r"[0-9a-f]{32}", iid):
+            raise ValueError("Invalid item identity")
+        if hashlib.sha256(f"campus-exitem-v1|{course}|{iid}".encode()).hexdigest() != doc:
+            raise ValueError("Item identity mismatch")
+        if parent is not None and (not isinstance(parent, str) or not re.fullmatch(r"[0-9a-f]{32}", parent) or parent == iid):
+            raise ValueError("Invalid item parent")
+        if not clean_name(it.get("name")) or type(it.get("folder")) is not bool or type(it.get("deleted")) is not bool:
+            raise ValueError("Invalid item")
+        if digest is not None and (not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise ValueError("Invalid item digest")
+        if size is not None and (type(size) is not int or size < 0):
+            raise ValueError("Invalid item size")
+        if type(it.get("date")) not in (int, float) or float(it["date"]) != date:
+            raise ValueError("Item revision mismatch")
+    elif kind == "exblob":
+        if date != 0 or body["title"] != "" or hashlib.sha256(("campus-exblob-v1|" + v["digest"]).encode()).hexdigest() != doc:
+            raise ValueError("Invalid file contents envelope")
 
 def local_entries():
     result = []

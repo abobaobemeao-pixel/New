@@ -3,6 +3,7 @@ import hashlib
 import json
 import struct
 import unittest
+import uuid
 from campus_usb import key, newest, plan, verify
 
 def sample(date=1.0, data=b"%PDF-1.7\nexample", kind="annotated"):
@@ -132,3 +133,41 @@ class MergeTests(unittest.TestCase):
         bad, blob = bookmark(4,4.0,True,mismatch=True)
         with self.assertRaises(ValueError):
             verify(bad,blob)
+
+
+def external(kind, ext, doc, date, data):
+    digest = hashlib.sha256(data).hexdigest()
+    name = f"{doc}-{kind}-{ext}-{struct.pack('>d', date).hex()}-{digest}.json"
+    blob = json.dumps({"documentID": doc, "title": "", "version": {"digest": digest, "kind": kind, "ext": ext, "date": date, "device": "CampusStream"}, "data": base64.b64encode(data).decode()}, sort_keys=True).encode()
+    return name, blob
+
+class ExternalCourseTests(unittest.TestCase):
+    course = str(uuid.uuid4())
+    def test_course_settings(self):
+        doc = hashlib.sha256(("campus-excourse-v1|" + self.course).encode()).hexdigest()
+        data = json.dumps({"id": self.course, "title": "Analysis", "sync": True, "large": False, "deleted": False, "date": 5.5}, sort_keys=True).encode()
+        verify(*external("excourse", "json", doc, 5.5, data))
+        bad = json.dumps({"id": self.course, "title": "Analysis", "sync": "yes", "large": False, "deleted": False, "date": 5.5}).encode()
+        with self.assertRaises(ValueError):
+            verify(*external("excourse", "json", doc, 5.5, bad))
+    def test_item(self):
+        iid = "b" * 32
+        doc = hashlib.sha256(f"campus-exitem-v1|{self.course}|{iid}".encode()).hexdigest()
+        item = {"course": self.course, "id": iid, "parent": None, "name": "Blatt 1.pdf", "folder": False, "digest": "c" * 64, "size": 1200, "deleted": False, "date": 7.25}
+        verify(*external("exitem", "json", doc, 7.25, json.dumps(item, sort_keys=True).encode()))
+        for change in ({"name": "../x"}, {"parent": iid}, {"date": 8.0}, {"id": "B" * 32}):
+            with self.assertRaises(ValueError):
+                verify(*external("exitem", "json", doc, 7.25, json.dumps({**item, **change}).encode()))
+    def test_blob(self):
+        data = b"any file contents"
+        digest = hashlib.sha256(data).hexdigest()
+        doc = hashlib.sha256(("campus-exblob-v1|" + digest).encode()).hexdigest()
+        name, blob = external("exblob", "bin", doc, 0.0, data)
+        self.assertTrue(name.endswith("-exblob-bin-0000000000000000-" + digest + ".json"))
+        verify(name, blob)
+        empty = hashlib.sha256(b"").hexdigest()
+        verify(*external("exblob", "bin", hashlib.sha256(("campus-exblob-v1|" + empty).encode()).hexdigest(), 0.0, b""))
+        with self.assertRaises(ValueError):
+            verify(*external("exblob", "bin", "d" * 64, 0.0, data))
+        with self.assertRaises(ValueError):
+            verify(*external("exblob", "bin", doc, 1.0, data))

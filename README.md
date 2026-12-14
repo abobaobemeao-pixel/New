@@ -118,3 +118,18 @@ Limits: iOS only lets the app sync while CampusStream is open, plus a short time
 
 ## Multiple windows on iPad (`wifi-sync` branch)
 CampusStream can now run in several windows at once, for example TUM Live in one and Moodle in another, side by side or in Stage Manager. You can open a new window from the New window menu at the top of the Campus home screen, or with iPadOS's own controls (the ••• button at the top of a window, App Exposé, or by dragging the app icon from the Dock). Each window has its own Moodle browser, video player and sign-in sheet, while courses, downloads, notes, reading progress and sync are shared. Editing the same PDF in two windows at once is not coordinated: whichever window saves last wins. Wi-Fi sync runs while at least one window is in the foreground.
+
+## External courses: editing, empty courses and sync (`wifi-sync` branch)
+External courses can now be edited the same way as Moodle courses:
+- **New empty course** in the course list creates a course with nothing in it, so you can build it up one file at a time.
+- **Add to course** (top of a course), or the long-press/right-click menu on any folder: New folder, Add files, Import folder (copies a whole folder with its subfolders).
+- Long-press or right-click any file or folder to **Rename** or **Delete** it. Deleting a folder deletes everything inside it.
+- Imported ZIP courses work the same way. Their files and folders become editable when this version first opens them, and existing viewed marks carry over.
+
+**Course settings** (gear menu in a course) has two switches per course:
+- **Sync this course** (on by default): the course, its files and folders, names, deletions and viewed marks sync over USB and Wi-Fi with your other devices. Turning it off keeps the course on each device as it is and stops syncing changes.
+- **Include files larger than 20 MB** (off by default): larger files then stay on the device that has them, and other devices show "Not synced: larger than 20 MB". Files over 64 MB never sync.
+
+Both switches belong to the course and sync themselves, so all your devices use the same settings. Deleting a synced course deletes it on your other devices too. Categories stay on each device.
+
+How it works: three new kinds of sync file go through the existing sync folder. `excourse` carries the course title, switches and deletion. `exitem` carries one file or folder (name, place, contents fingerprint, deletion). `exblob` carries file contents, stored once per distinct file. Newest change wins per course and per item, as with study notes. Synced file contents are kept as sync files in the outbox, so a synced course uses roughly twice its size on each device. The Mac app updates the installed USB helper automatically, so USB sync carries the new files without rerunning setup. All devices need this build.

@@ -1397,7 +1397,6 @@ struct MoodleScreen: View {
     @State private var studySheet: CampusStudySheet?
     @State private var studyGroups: [CampusMarkGroup]?
     @State private var studyFiles: [String: MoodleFile] = [:]
-    @EnvironmentObject private var window: CampusWindow
     @State private var showHidden = false
 
     private var currentSaved: OfflineMoodleCourse? {
@@ -1412,9 +1411,6 @@ struct MoodleScreen: View {
             let items = CampusStudyMaterials.moodle(course: course.url, offline: offline)
             studyFiles = Dictionary(items.map { ($0.file.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
             Task { studyGroups = await CampusStudyScan.scan(CampusStudyMaterials.pdfs(items)) }
-        case .exam(let course):
-            let items = CampusStudyMaterials.moodle(course: course.url, offline: offline, everything: true)
-            studyFiles = Dictionary(items.map { ($0.file.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
         case .storage: break
         }
         studySheet = sheet
@@ -1436,21 +1432,6 @@ struct MoodleScreen: View {
             CampusMarksView(title: course.title, groups: studyGroups) { group, entry in
                 openStudyFile(group.url, page: entry.page)
             } close: { studySheet = nil }
-        case .exam(let course):
-            let items = CampusStudyMaterials.moodle(course: course.url, offline: offline, everything: true)
-            let materials = items.filter { $0.key.hasPrefix("campus-local") == false }.map {
-                CampusExamMaterial(id: $0.key, title: $0.title, viewed: $0.viewed,
-                                   file: FileManager.default.fileExists(atPath: $0.file.url.path) ? $0.file : nil)
-            }
-            CampusExamView(title: course.title, key: course.url.absoluteString, materials: materials,
-                           pdfs: CampusStudyMaterials.pdfs(items.filter { FileManager.default.isReadableFile(atPath: $0.file.url.path) }),
-                           open: { url, page in openStudyFile(url, page: page) },
-                           close: { studySheet = nil }) {
-                CampusExamLectures(key: course.url.absoluteString) { video in
-                    studySheet = nil
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { window.player = video }
-                }
-            }
         case .storage:
             CampusStorageView(entries: {
                 CampusStudyMaterials.storage(offline: offline, lectures: [FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -2016,7 +1997,6 @@ struct MoodleScreen: View {
                     Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
                     HStack(spacing: 16) {
                         Button { openStudySheet(.marks(course)) } label: { Label("Highlights", systemImage: "highlighter") }
-                        Button { openStudySheet(.exam(course)) } label: { Label("Exam mode", systemImage: "graduationcap") }
                     }
                     if let saved = currentSaved {
                         let materials = saved.entries.filter { !$0.link.isFolder }
@@ -2799,7 +2779,6 @@ private struct MoodlePDFReader: View {
         }
         .task(id: url) {
             if let requested = CampusPageRequest.take(url) { marker.pendingPage = requested }
-            CampusReadingPosition.shared.update(url: url, page: marker.pendingPage ?? 0)
             if url == adoptedURL, document != nil { marker.applyPendingPage(); return }
             let loaded = PDFDocument(url: url)
             document = loaded
@@ -3750,72 +3729,15 @@ private struct MoodleNativeTable: View {
 
 enum CampusStudySheet: Identifiable {
     case search, storage
-    case marks(MoodleLink), exam(MoodleLink)
+    case marks(MoodleLink)
     var id: String {
         switch self {
         case .search: return "search"
         case .storage: return "storage"
         case .marks(let course): return "marks." + course.url.absoluteString
-        case .exam(let course): return "exam." + course.url.absoluteString
         }
     }
 }
-
-/// Exam mode: links a Moodle course to a TUM Live course and lists the
-/// recordings you have not opened yet.
-private struct CampusExamLectures: View {
-    let key: String
-    let play: (Video) -> Void
-    @EnvironmentObject private var store: Store
-    @State private var slug = ""
-    @State private var lectures: [Lecture]?
-    @State private var failure: String?
-    private var storageKey: String { "CampusExam.live." + key }
-    private var linked: Course? { store.enrolled.first { $0.slug == slug } ?? store.courses.first { $0.slug == slug } }
-
-    var body: some View {
-        Section("TUM Live lectures") {
-            Picker("Lecture course", selection: $slug) {
-                Text("None").tag("")
-                ForEach(store.enrolled) { course in Text(course.name).tag(course.slug) }
-                if !slug.isEmpty && !store.enrolled.contains(where: { $0.slug == slug }) { Text(slug).tag(slug) }
-            }
-            if let lectures, let course = linked {
-                let opened = Set(store.library.history.map(\.id))
-                let missing = lectures.filter { !opened.contains($0.id) }
-                ProgressView(value: Double(lectures.count - missing.count), total: Double(max(1, lectures.count)))
-                Text("\(lectures.count - missing.count) of \(lectures.count) recordings opened").font(.subheadline)
-                ForEach(missing.prefix(40)) { lecture in
-                    Button {
-                        let video = Video(lecture: lecture, courseName: course.name, courseSlug: course.slug)
-                        store.open(video)
-                        play(video)
-                    } label: {
-                        Label(lecture.name?.isEmpty == false ? lecture.name! : "Lecture \(lecture.id)", systemImage: "play.circle")
-                    }
-                }
-            } else if let failure {
-                Text(failure).font(.caption).foregroundStyle(.secondary)
-            } else if !slug.isEmpty {
-                ProgressView()
-            } else {
-                Text("Choose the TUM Live course to see which recordings you have not opened.").font(.caption).foregroundStyle(.secondary)
-            }
-        }
-        .onAppear { slug = UserDefaults.standard.string(forKey: storageKey) ?? "" }
-        .task(id: slug) {
-            UserDefaults.standard.set(slug.isEmpty ? nil : slug, forKey: storageKey)
-            lectures = nil; failure = nil
-            guard let course = linked, let term = course.semester ?? store.selectedSemester else {
-                if !slug.isEmpty { failure = "This course is not in the selected semester." }
-                return
-            }
-            do { lectures = try await store.api.details(course, fallback: term).recordings }
-            catch { failure = error.localizedDescription }
-        }
-    }
-}
-
 
 /// Bookmark and overview buttons in the reader's bottom bar (kept apart so
 /// the reader's body stays small enough for the type checker).
@@ -3847,7 +3769,6 @@ private struct CampusReaderStudySheets: ViewModifier {
     }
     func body(content: Content) -> some View {
         content
-            .onChange(of: page) { _, value in CampusReadingPosition.shared.update(url: url, page: value - 1) }
             .sheet(isPresented: $showingMarks) {
                 CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: groups) { _, entry in
                     showingMarks = false

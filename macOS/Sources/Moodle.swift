@@ -1420,9 +1420,6 @@ struct MacMoodleWorkspace: View {
             let items = CampusStudyMaterials.moodle(course: course.url, offline: offline)
             studyFiles = Dictionary(items.map { ($0.file.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
             Task { studyGroups = await CampusStudyScan.scan(CampusStudyMaterials.pdfs(items)) }
-        case .exam(let course):
-            let items = CampusStudyMaterials.moodle(course: course.url, offline: offline, everything: true)
-            studyFiles = Dictionary(items.map { ($0.file.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
         case .storage: break
         }
         studySheet = sheet
@@ -1444,16 +1441,6 @@ struct MacMoodleWorkspace: View {
             CampusMarksView(title: course.title, groups: studyGroups) { group, entry in
                 openStudyFile(group.url, page: entry.page)
             } close: { studySheet = nil }
-        case .exam(let course):
-            let items = CampusStudyMaterials.moodle(course: course.url, offline: offline, everything: true)
-            let materials = items.filter { $0.key.hasPrefix("campus-local") == false }.map {
-                CampusExamMaterial(id: $0.key, title: $0.title, viewed: $0.viewed,
-                                   file: FileManager.default.fileExists(atPath: $0.file.url.path) ? $0.file : nil)
-            }
-            CampusExamView(title: course.title, key: course.url.absoluteString, materials: materials,
-                           pdfs: CampusStudyMaterials.pdfs(items.filter { FileManager.default.isReadableFile(atPath: $0.file.url.path) }),
-                           open: { url, page in openStudyFile(url, page: page) },
-                           close: { studySheet = nil }) { EmptyView() }
         case .storage:
             CampusStorageView(entries: {
                 CampusStudyMaterials.storage(offline: offline, lectures: [
@@ -2265,7 +2252,6 @@ struct MacMoodleWorkspace: View {
                     courseTabBar
                     HStack(spacing: 14) {
                         Button { openStudySheet(.marks(course)) } label: { Label("Highlights", systemImage: "highlighter") }
-                        Button { openStudySheet(.exam(course)) } label: { Label("Exam mode", systemImage: "graduationcap") }
                     }.buttonStyle(.borderless)
                     Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
                         .buttonStyle(.borderless)
@@ -2773,7 +2759,6 @@ private struct MoodlePDFReader: View {
         }
         .task(id: url) {
             if let requested = CampusPageRequest.take(url) { marker.pendingPage = requested }
-            CampusReadingPosition.shared.update(url: url, page: marker.pendingPage ?? 0)
             if url == adoptedURL, document != nil { marker.applyPendingPage(); return }
             let loaded = PDFDocument(url: url)
             document = loaded
@@ -3044,13 +3029,12 @@ private struct MoodleNativeTable: View {
 
 enum CampusStudySheet: Identifiable {
     case search, storage
-    case marks(MoodleLink), exam(MoodleLink)
+    case marks(MoodleLink)
     var id: String {
         switch self {
         case .search: return "search"
         case .storage: return "storage"
         case .marks(let course): return "marks." + course.url.absoluteString
-        case .exam(let course): return "exam." + course.url.absoluteString
         }
     }
 }
@@ -3086,7 +3070,6 @@ private struct CampusReaderStudySheets: ViewModifier {
     }
     func body(content: Content) -> some View {
         content
-            .onChange(of: page) { _, value in CampusReadingPosition.shared.update(url: url, page: value - 1) }
             .sheet(isPresented: $showingMarks) {
                 CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: groups) { _, entry in
                     showingMarks = false

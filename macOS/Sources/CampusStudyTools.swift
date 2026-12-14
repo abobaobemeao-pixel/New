@@ -1,6 +1,5 @@
 // Study tools shared by the iOS and macOS apps (this file is identical in both):
-// - jumping to a page when a PDF opens (from overviews, search and lecture notes)
-// - the page most recently read, for slide-linked lecture timestamps
+// - jumping to a page when a PDF opens (from overviews and search)
 // - page bookmarks, stored in the PDF's outline under "Bookmarks"
 // - collecting highlights, notes and bookmarks for overviews and export
 // - search across all of your materials
@@ -24,26 +23,6 @@ import SwiftUI
     }
 }
 
-/// The PDF page read most recently, so a lecture timestamp can point to the slide.
-@MainActor final class CampusReadingPosition {
-    static let shared = CampusReadingPosition()
-    private(set) var url: URL?
-    private(set) var title = ""
-    private(set) var page = 0
-    private(set) var date = Date.distantPast
-    func update(url: URL, page: Int) {
-        self.url = url
-        title = url.deletingPathExtension().lastPathComponent
-        self.page = max(0, page)
-        date = Date()
-    }
-    /// The position if a PDF was read within the last few hours.
-    var recent: (url: URL, title: String, page: Int)? {
-        guard let url, Date().timeIntervalSince(date) < 4 * 3600, FileManager.default.fileExists(atPath: url.path) else { return nil }
-        return (url, title, page)
-    }
-}
-
 // MARK: - Bookmarks in the PDF outline
 
 enum CampusBookmarks {
@@ -56,7 +35,10 @@ enum CampusBookmarks {
         }
         guard let root = document.outlineRoot else { return nil }
         for index in 0..<root.numberOfChildren {
-            if let child = root.child(at: index), child.label == folderTitle, child.destination == nil { return child }
+            // Some PDF writers give folders a destination too; a folder with
+            // entries is ours either way.
+            if let child = root.child(at: index), child.label == folderTitle,
+               child.destination == nil || child.numberOfChildren > 0 { return child }
         }
         guard create else { return nil }
         let folder = PDFOutline()
@@ -80,8 +62,11 @@ enum CampusBookmarks {
         list(document).contains { $0.page == page }
     }
     static func add(_ document: PDFDocument, page index: Int, title: String) {
-        guard let page = document.page(at: index), let folder = folder(in: document, create: true) else { return }
+        guard let page = document.page(at: index) else { return }
+        // Clear an old bookmark first: removing the last one also removes an
+        // empty folder, so the folder must be looked up (or made) afterwards.
         remove(document, page: index)
+        guard let folder = folder(in: document, create: true) else { return }
         let item = PDFOutline()
         item.label = title
         let top = page.bounds(for: .cropBox)
@@ -437,134 +422,6 @@ enum CampusStorage {
     }
 }
 
-// MARK: - Exam mode
-
-struct CampusExamMaterial: Identifiable {
-    let id: String
-    let title: String
-    let viewed: Bool
-    let file: MoodleFile?
-}
-
-/// Exam preparation for one course: exam date countdown, viewed materials,
-/// highlights, notes and bookmarks. `lectures` adds a lecture section where
-/// TUM Live data is available.
-@MainActor struct CampusExamView<Lectures: View>: View {
-    let title: String
-    let key: String
-    let materials: [CampusExamMaterial]
-    let pdfs: [(title: String, url: URL)]
-    let open: (URL, Int?) -> Void
-    let close: () -> Void
-    @ViewBuilder let lectures: () -> Lectures
-    @State private var examDate: Date?
-    @State private var marks: [CampusMarkGroup]?
-
-    private var storageKey: String { "CampusExam.date." + key }
-    private var viewedCount: Int { materials.filter(\.viewed).count }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section("Exam") {
-                    if let date = examDate {
-                        DatePicker("Exam date", selection: Binding(get: { date }, set: { examDate = $0; save() }),
-                                   displayedComponents: [.date, .hourAndMinute])
-                        Text(countdown(to: date)).font(.title3.bold()).foregroundStyle(date < Date() ? Color.secondary : Color.accentColor)
-                        Button("Remove exam date", role: .destructive) { examDate = nil; save() }
-                    } else {
-                        Button { examDate = Calendar.current.date(byAdding: .day, value: 14, to: Date()); save() } label: {
-                            Label("Set exam date", systemImage: "calendar.badge.plus")
-                        }
-                    }
-                }
-                Section("Materials") {
-                    if materials.isEmpty {
-                        Text("Download the course (Sync settings) to track which materials you have viewed.").foregroundStyle(.secondary)
-                    } else {
-                        ProgressView(value: Double(viewedCount), total: Double(max(1, materials.count)))
-                        Text("\(viewedCount) of \(materials.count) materials viewed").font(.subheadline)
-                    }
-                    if let marks {
-                        let entries = marks.flatMap(\.entries)
-                        let highlights = entries.filter { if case .mark = $0.kind { return true }; return false }.count
-                        let bookmarks = entries.filter { if case .bookmark = $0.kind { return true }; return false }.count
-                        let notes = entries.filter { !$0.note.isEmpty }.count
-                        Text("\(highlights) marks · \(notes) notes · \(bookmarks) bookmarks in \(marks.count) PDFs")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else {
-                        HStack { ProgressView(); Text("Collecting highlights…").font(.caption).foregroundStyle(.secondary) }
-                    }
-                }
-                lectures()
-                let unviewed = materials.filter { !$0.viewed }
-                if !unviewed.isEmpty {
-                    Section("Not viewed yet (\(unviewed.count))") {
-                        ForEach(unviewed.prefix(60)) { item in
-                            Button { if let file = item.file { open(file.url, nil) } } label: {
-                                HStack {
-                                    Image(systemName: "circle").foregroundStyle(.secondary)
-                                    Text(item.title).foregroundStyle(item.file == nil ? Color.secondary : Color.primary).lineLimit(2)
-                                }
-                            }.buttonStyle(.plain).disabled(item.file == nil)
-                        }
-                    }
-                }
-                if let marks {
-                    let pages = marks.flatMap { group in group.entries.compactMap { entry -> (CampusMarkGroup, CampusMarkEntry)? in
-                        if case .bookmark = entry.kind { return (group, entry) }; return nil } }
-                    if !pages.isEmpty {
-                        Section("Bookmarked pages") {
-                            ForEach(Array(pages.enumerated()), id: \.offset) { item in
-                                Button { open(item.element.0.url, item.element.1.page) } label: {
-                                    Label(item.element.0.title + " · p. \(item.element.1.page + 1)", systemImage: "bookmark.fill")
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                    }
-                    let noted = marks.flatMap { group in group.entries.filter { !$0.note.isEmpty }.map { (group, $0) } }
-                    if !noted.isEmpty {
-                        Section("Your notes") {
-                            ForEach(Array(noted.enumerated()), id: \.offset) { item in
-                                Button { open(item.element.0.url, item.element.1.page) } label: {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(item.element.1.note)
-                                        Text(item.element.0.title + " · p. \(item.element.1.page + 1)").font(.caption).foregroundStyle(.secondary)
-                                    }
-                                }.buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-            }
-            .navigationTitle("Exam mode · " + title)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done", action: close) } }
-            .task {
-                let stored = UserDefaults.standard.double(forKey: storageKey)
-                examDate = stored > 0 ? Date(timeIntervalSinceReferenceDate: stored) : nil
-                marks = await CampusStudyScan.scan(pdfs)
-            }
-        }
-        #if os(macOS)
-        .frame(minWidth: 480, minHeight: 600)
-        #endif
-    }
-    private func save() {
-        if let examDate { UserDefaults.standard.set(examDate.timeIntervalSinceReferenceDate, forKey: storageKey) }
-        else { UserDefaults.standard.removeObject(forKey: storageKey) }
-    }
-    private func countdown(to date: Date) -> String {
-        let calendar = Calendar.current
-        let days = calendar.dateComponents([.day], from: calendar.startOfDay(for: Date()), to: calendar.startOfDay(for: date)).day ?? 0
-        if date < Date() { return "The exam date has passed." }
-        if days == 0 { return "The exam is today." }
-        return days == 1 ? "1 day left" : "\(days) days left"
-    }
-}
-
 // MARK: - Storage overview
 
 struct CampusStorageEntry: Identifiable {
@@ -663,23 +520,19 @@ struct CampusStudyItem {
         url.pathExtension.lowercased() == "pdf" || CampusTextFile.isText(url)
     }
     /// Downloaded Moodle materials and your own files of one course.
-    static func moodle(course: URL, offline: MoodleOfflineLibrary, everything: Bool = false) -> [CampusStudyItem] {
+    static func moodle(course: URL, offline: MoodleOfflineLibrary) -> [CampusStudyItem] {
         var items: [CampusStudyItem] = []
         if let saved = offline.course(for: course) {
             for entry in saved.entries where !entry.link.isFolder {
                 let viewed = offline.isViewed(entry.url, course: saved.url)
                 guard let local = offline.localURL(entry, course: saved),
-                      FileManager.default.fileExists(atPath: local.path) else {
-                    if everything { items.append(CampusStudyItem(title: entry.title, place: entry.section, file: MoodleFile(url: entry.url), viewed: viewed, key: entry.url.absoluteString)) }
-                    continue
-                }
-                guard everything || isReadable(local) else { continue }
+                      FileManager.default.fileExists(atPath: local.path), isReadable(local) else { continue }
                 let file = local.pathExtension.lowercased() == "pdf" ? CampusStudyPDF.preferred(MoodleFile(url: local, source: entry.url)) : MoodleFile(url: local, source: entry.url)
                 items.append(CampusStudyItem(title: entry.title, place: entry.section, file: file, viewed: viewed, key: entry.url.absoluteString))
             }
         }
         for link in CampusImportedPDFs.shared.links(course: course) {
-            guard let found = CampusImportedPDFs.shared.file(link.url), everything || isReadable(found.url) else { continue }
+            guard let found = CampusImportedPDFs.shared.file(link.url), isReadable(found.url) else { continue }
             let file = found.url.pathExtension.lowercased() == "pdf" ? CampusStudyPDF.preferred(found) : found
             items.append(CampusStudyItem(title: link.title, place: link.section.isEmpty ? "Your files" : link.section, file: file,
                                          viewed: true, key: link.url.absoluteString))

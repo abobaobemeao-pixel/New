@@ -11,8 +11,15 @@ permissions:
   contents: read
 jobs:
   mac:
-    runs-on: macos-15
+    # GitHub's macOS machines are sometimes unavailable for hours. Each build
+    # runs on both Apple-silicon and Intel machines; both produce the same
+    # Apple-silicon app, so either result is usable.
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version
@@ -52,7 +59,7 @@ jobs:
       - name: Upload Xcode project
         uses: actions/upload-artifact@v4
         with:
-          name: CampusStream-Xcode
+          name: CampusStream-Xcode-${{ matrix.runner }}
           path: ${{ runner.temp }}/CampusStream-Xcode.zip
           if-no-files-found: error
       - name: Build macOS 14.5 arm64 app and disk image
@@ -60,7 +67,7 @@ jobs:
       - name: Upload Mac installer
         uses: actions/upload-artifact@v4
         with:
-          name: CampusStream-macOS
+          name: CampusStream-macOS-${{ matrix.runner }}
           path: |
             macOS/build/CampusStream-macOS.dmg
             macOS/build/CampusStream-macOS.zip

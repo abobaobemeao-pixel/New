@@ -9,14 +9,17 @@ permissions:
 jobs:
   media:
     concurrency:
-      group: mobile-${{ github.ref }}-${{ matrix.sdk }}
+      group: mobile-${{ github.ref }}-${{ matrix.sdk }}-${{ matrix.runner }}
       cancel-in-progress: true
-    runs-on: macos-15
+    # GitHub's macOS machines are sometimes unavailable for hours. Each build
+    # runs on both Apple-silicon and Intel machines; either result is usable.
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
         sdk: [iphoneos, macosx]
+        runner: [macos-15, macos-15-intel]
     steps:
       - uses: actions/checkout@v4
       - run: xcodebuild -version
@@ -47,7 +50,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: matrix.sdk == 'iphoneos'
         with:
-          name: LectureStream-IPA
+          name: LectureStream-IPA-${{ matrix.runner }}
           path: |
             build/LectureStream.ipa
             build/Source/

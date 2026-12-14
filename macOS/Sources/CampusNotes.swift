@@ -835,6 +835,39 @@ private enum CampusNotesError: LocalizedError {
             }
         } catch { usbStatus = "USB staging: " + error.localizedDescription }
     }
+    /// Moves one of your own files into another folder of the same course.
+    /// A file's folder is part of its identity, so the file is added again
+    /// in the new place with all of its versions, and the old copy is
+    /// deleted; both changes sync. Returns the file's new address.
+    func movePersonal(_ url: URL, course: URL, to folder: MoodleLink) throws -> URL {
+        guard url.scheme == "campus-local", ["pdf", "file"].contains(url.host ?? ""),
+              let item = record(url.deletingPathExtension().lastPathComponent), let old = item.placement,
+              !deletedIDs.contains(item.id),
+              let courseID = CampusPDFPlacement.course(course), old.courseID == courseID,
+              let folderKey = CampusPDFPlacement.folder(folder.url),
+              folder.url.scheme != "campus-local" || CampusPersonalFolders.shared.contains(folder.url, course: course) else { throw CampusNotesError.invalid }
+        guard folderKey != old.folderKey else { return url }
+        var placement = CampusPDFPlacement(courseID: courseID, folderKey: folderKey,
+            folderTitle: String(folder.title.prefix(200)), originalDigest: old.originalDigest)
+        placement.importID = UUID().uuidString.lowercased()
+        // Originals first, then later versions, so annotated copies stay newest.
+        let versions = item.versions.sorted { a, b in
+            let firstA = a.kind == "original" || a.kind == "file", firstB = b.kind == "original" || b.kind == "file"
+            return firstA != firstB ? firstA : a.date < b.date
+        }
+        var copied = 0
+        for version in versions {
+            guard let local = self.url(version, in: item) else { continue }
+            let data = try read(local, maximum: maxBytes, allowEmpty: version.kind == "file")
+            _ = try add(CampusNotePayload(documentID: placement.documentID, title: item.title, version: version, data: data, placement: placement))
+            copied += 1
+        }
+        guard copied > 0 else { throw CampusNotesError.invalid }
+        try remove(item)
+        let isFile = item.versions.contains { $0.kind == "file" }
+        guard let moved = URL(string: isFile ? "campus-local://file/" + placement.documentID : "campus-local://pdf/" + placement.documentID + ".pdf") else { throw CampusNotesError.invalid }
+        return moved
+    }
     func removePersonal(_ url: URL) throws {
         guard url.scheme == "campus-local", ["pdf", "file"].contains(url.host ?? ""),
               let item = record(url.deletingPathExtension().lastPathComponent), item.placement != nil else { throw CampusNotesError.invalid }
@@ -888,6 +921,23 @@ private enum CampusNotesError: LocalizedError {
     func delete(_ url: URL) throws {
         if url.host == "folder" { try CampusPersonalFolders.shared.delete(url) }
         else { try CampusNoteLibrary.shared.removePersonal(url) }
+    }
+    /// Moves one of your own files or folders into another folder of the
+    /// same course. Returns the item's address after the move.
+    /// `folder` nil moves a personal folder to the course's top level.
+    func move(_ item: MoodleLink, to folder: MoodleLink?, course: URL) throws -> URL {
+        defer { changed() }
+        if item.url.scheme == "campus-local", item.url.host == "folder" {
+            try CampusPersonalFolders.shared.move(item.url, to: folder?.url, course: course)
+            return item.url
+        }
+        guard let folder else { throw CampusNotesError.invalid }
+        return try CampusNoteLibrary.shared.movePersonal(item.url, course: course, to: folder)
+    }
+    /// Whether files can be placed in this folder (Moodle section or folder, or a personal folder).
+    func canHold(_ folder: MoodleLink, course: URL) -> Bool {
+        guard folder.isFolder, CampusPDFPlacement.folder(folder.url) != nil else { return false }
+        return folder.url.scheme != "campus-local" || CampusPersonalFolders.shared.contains(folder.url, course: course)
     }
     func createFolder(_ name: String, course: URL, parent: URL?) throws -> MoodleLink {
         try CampusPersonalFolders.shared.create(name, course: course, parent: parent)
@@ -1495,6 +1545,29 @@ private struct CampusPersonalFolder: Codable, Equatable {
         guard let id = CampusPDFPlacement.course(course), let key = CampusPDFPlacement.folder(url) else { return false }
         return records.values.contains { $0.courseID == id && $0.key == key } && !isDeletedKey(key)
     }
+    /// Moves a personal folder, with everything in it, into another folder
+    /// of the same course: a Moodle section or folder, or a personal folder.
+    func move(_ url: URL, to parent: URL?, course: URL) throws {
+        let parentKey = parent.flatMap(CampusPDFPlacement.folder)
+        guard let courseID = CampusPDFPlacement.course(course), let key = CampusPDFPlacement.folder(url),
+              let folder = records.values.first(where: { $0.key == key && $0.courseID == courseID && $0.deleted != true }),
+              parent == nil || parentKey != nil else { throw CampusNotesError.invalid }
+        if let parent, parent.scheme == "campus-local", !contains(parent, course: course) { throw CampusNotesError.invalid }
+        // A folder cannot go inside itself or one of its own subfolders.
+        var current: String? = parentKey
+        var seen = Set<String>()
+        while let k = current, seen.insert(k).inserted {
+            if k == key { throw CampusNotesError.invalid }
+            current = records.values.first(where: { $0.key == k })?.parent
+        }
+        guard folder.parent != parentKey else { return }
+        let value = CampusPersonalFolder(id: folder.id, courseID: folder.courseID, parent: parentKey, title: folder.title, date: Date(), deleted: folder.deleted)
+        guard value.valid else { throw CampusNotesError.invalid }
+        var next = records; next[value.id] = value
+        try commit(next)
+        lastPublish = .distantPast
+        if UserDefaults.standard.bool(forKey: "CampusNotes.usbEnabled") { try? publish(value) }
+    }
     func create(_ title: String, course: URL, parent: URL?, reuseExisting: Bool = true) throws -> MoodleLink {
         guard let courseID = CampusPDFPlacement.course(course) else { throw CampusNotesError.invalid }
         let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1572,8 +1645,15 @@ private struct CampusPersonalFolder: Codable, Equatable {
                           envelope.version.date == value.date, envelope.version.digest == CampusProgress.hash(envelope.data),
                           name(value, data: envelope.data) == file.lastPathComponent else { throw CampusNotesError.invalid }
                     if let old = next[value.id], old != value {
-                        guard old.courseID == value.courseID, old.parent == value.parent, old.title == value.title else { throw CampusNotesError.invalid }
-                        if old.deleted != true && value.deleted == true { next[value.id] = value }
+                        guard old.courseID == value.courseID, old.title == value.title else { throw CampusNotesError.invalid }
+                        if old.deleted == true {
+                            // Deleted stays deleted.
+                        } else if value.deleted == true {
+                            next[value.id] = value
+                        } else if value.date > old.date, value.parent != old.parent {
+                            // Moved on another device; the newest move wins.
+                            next[value.id] = value
+                        }
                     } else { next[value.id] = value }
                     accepted.append((file, value.id))
                 } catch is DecodingError { badFiles.insert(file.lastPathComponent) }

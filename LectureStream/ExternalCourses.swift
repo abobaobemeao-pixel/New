@@ -478,6 +478,46 @@ private enum ExternalSync {
             update(course.id) { $0.items = ($0.items ?? []) + added }
         } catch { self.error = error.localizedDescription }
     }
+    /// Folders an item can be moved into: every visible folder except the
+    /// item itself and anything inside it. nil stands for the course's top level.
+    func moveTargets(for item: ExternalItem, in course: ExternalCourse) -> [(id: String, name: String, depth: Int)] {
+        let visible = visibleItems(course)
+        let folders = visible.filter(\.folder)
+        var excluded: Set<String> = [item.id]
+        var grew = true
+        while grew {
+            grew = false
+            for folder in folders where !excluded.contains(folder.id) {
+                if let parent = folder.parent, excluded.contains(parent) { excluded.insert(folder.id); grew = true }
+            }
+        }
+        let children = Dictionary(grouping: folders.filter { !excluded.contains($0.id) }, by: { $0.parent ?? "" })
+        var result: [(id: String, name: String, depth: Int)] = []
+        func visit(_ parent: String, _ depth: Int) {
+            for folder in (children[parent] ?? []).sorted(by: { $0.name.localizedStandardCompare($1.name) == .orderedAscending }) {
+                guard result.count < 5_000 else { return }
+                result.append((folder.id, folder.name, depth))
+                visit(folder.id, depth + 1)
+            }
+        }
+        visit("", 0)
+        return result
+    }
+    /// Moves a file or folder into another folder (nil = top level). The
+    /// move syncs like a rename.
+    func moveItem(_ item: ExternalItem, to parent: String?, in course: ExternalCourse) {
+        guard parent != item.parent else { return }
+        if let parent {
+            guard moveTargets(for: item, in: course).contains(where: { $0.id == parent }) else {
+                self.error = "A folder cannot be moved into itself."; return
+            }
+        }
+        update(course.id) { value in
+            guard let i = value.items?.firstIndex(where: { $0.id == item.id }) else { return }
+            value.items?[i].parent = parent
+            value.items?[i].date = Date()
+        }
+    }
     func renameItem(_ item: ExternalItem, to title: String, in course: ExternalCourse) {
         guard let name = ExternalFiles.cleanName(title) else { self.error = "Enter a name without slashes or colons."; return }
         update(course.id) { value in
@@ -896,6 +936,7 @@ private enum ExternalSync {
     @State private var renamingItem: ExternalItem?
     @State private var itemName = ""
     @State private var deletingItem: ExternalItem?
+    @State private var movingItem: ExternalItem?
 
     /// What the file picker is open for.
     private enum Picking: Identifiable, Equatable {
@@ -1118,6 +1159,21 @@ private enum ExternalSync {
             }
             Button("Cancel", role: .cancel) { newFolderParent = nil }
         }
+        .sheet(item: $movingItem) { item in
+            if let course = selected {
+                let folders = library.moveTargets(for: item, in: course).map {
+                    CampusMoveTarget(id: $0.id, name: $0.name, depth: $0.depth, symbol: "folder.fill", current: $0.id == item.parent)
+                }
+                CampusMoveSheet(itemName: item.name,
+                                footer: item.folder ? "The folder moves with everything inside it." : "Choose where the file should go.",
+                                targets: [CampusMoveTarget(id: "", name: "Course top level", depth: 0, symbol: "tray.full", current: item.parent == nil)] + folders) { target in
+                    let parent: String? = target.id.isEmpty ? nil : target.id
+                    library.moveItem(item, to: parent, in: course)
+                    if let parent { expanded.insert(parent) }
+                    movingItem = nil
+                } cancel: { movingItem = nil }
+            }
+        }
         .alert("Rename", isPresented: Binding(get: { renamingItem != nil }, set: { if !$0 { renamingItem = nil } })) {
             TextField("Name", text: $itemName)
             Button("Save") {
@@ -1201,6 +1257,13 @@ private enum ExternalSync {
             if item.folder {
                 addMenu(parent: item.id)
                 Divider()
+            }
+            Button { movingItem = item } label: { Label("Move to…", systemImage: "folder") }
+            if let parent = item.parent {
+                let outside = library.visibleItems(course).first { $0.id == parent }?.parent
+                Button { library.moveItem(item, to: outside, in: course) } label: {
+                    Label("Move out of folder", systemImage: "arrow.up.left")
+                }
             }
             Button { itemName = item.name; renamingItem = item } label: { Label("Rename", systemImage: "pencil") }
             Button(role: .destructive) { deletingItem = item } label: { Label("Delete", systemImage: "trash") }

@@ -149,3 +149,10 @@ Select text in any PDF while reading, then choose Highlight, Underline or Strike
 - To remove marks, select the marked words and choose Remove marks (eraser) in the text menu or the bar at the bottom. This removes every highlight, underline and strike-through on the selection. You can also tap a single mark (iPhone/iPad) or right-click it (Mac).
 - The page stays where it is after marking: the saved file is not reloaded, because the page on screen already shows the change.
 - While drawing with the Pencil or filling in a form, the usual tools apply instead.
+
+## Moving files and folders (`wifi-sync` branch)
+- External courses: long-press (right-click on the Mac) a file or folder and choose Move to…, then pick a folder or the course's top level. Items inside a folder also offer Move out of folder. A folder moves with everything in it. Moves sync like other course changes.
+- Moodle courses: your own files and folders (not Moodle's materials) have Move to… too. Targets are the course's Moodle sections and folders and your own folders; your own folders can also go to the course's top level.
+  - A folder keeps its identity, so everything inside moves with it, and the move syncs (newest move wins).
+  - A file is added again in its new folder with all its versions (original and annotated), and the old copy is deleted. Your viewed mark moves with it. Both changes sync.
+  - All devices need this build: older builds reject a moved folder from another device.

@@ -1329,6 +1329,7 @@ struct MoodleScreen: View {
     @State private var includeLarge = false
     @State private var removeCourse: OfflineMoodleCourse?
     @State private var materialError: String?
+    @State private var movingMaterial: MoodleLink?
     private struct MaterialDeletion: Identifiable {
         let id = UUID()
         let item: MoodleLink
@@ -1503,6 +1504,51 @@ struct MoodleScreen: View {
     private func sectionKey(_ name: String) -> String {
         let cleaned = name.replacingOccurrences(of: #"(?i)^(Einklappen|Ausklappen|Collapse|Expand)\s+"#, with: "", options: .regularExpression)
         return MoodleSearch.normalized(cleaned.trimmingCharacters(in: CharacterSet(charactersIn: "◀◄‹«←▶►›»→ ").union(.whitespacesAndNewlines)))
+    }
+    /// Where one of your own files or folders can go: the course's Moodle
+    /// sections and folders and your own folders, never into itself.
+    private func moveTargets(for item: MoodleLink, course: MoodleLink) -> [CampusMoveTarget] {
+        let personal = importedPDFs.folders(course: course.url, all: true)
+        var excluded: Set<URL> = []
+        if item.isPersonalFolder {
+            excluded.insert(item.url)
+            for folder in personal where importedPDFs.ancestors(of: folder.url, course: course.url).contains(item.url) { excluded.insert(folder.url) }
+        }
+        var result: [CampusMoveTarget] = []
+        var seen = Set<URL>()
+        func add(_ folder: MoodleLink, depth: Int) {
+            guard !excluded.contains(folder.url), seen.insert(folder.url).inserted, result.count < 3000 else { return }
+            result.append(CampusMoveTarget(id: folder.url.absoluteString, name: folder.title, depth: depth,
+                                           symbol: folder.isPersonalFolder ? "folder.fill" : "books.vertical"))
+            for child in importedPDFs.folders(course: course.url, parent: folder.url) { add(child, depth: depth + 1) }
+        }
+        if item.isPersonalFolder {
+            result.append(CampusMoveTarget(id: "", name: "Course top level", depth: 0, symbol: "tray.full"))
+        }
+        for root in courseRoots where importedPDFs.canHold(root, course: course.url) { add(root, depth: 0) }
+        for folder in importedPDFs.folders(course: course.url) { add(folder, depth: 0) }
+        for folder in personal { add(folder, depth: 0) }
+        return result
+    }
+    private func move(_ item: MoodleLink, to target: CampusMoveTarget, course: MoodleLink) {
+        movingMaterial = nil
+        let folders = importedPDFs.folders(course: course.url, all: true) + courseRoots
+        let destination = target.id.isEmpty ? nil : folders.first { $0.url.absoluteString == target.id }
+        guard target.id.isEmpty || destination != nil else { materialError = "That folder is no longer available."; return }
+        do {
+            let moved = try importedPDFs.move(item, to: destination, course: course.url)
+            // Keep the viewed mark with the file at its new address.
+            if moved != item.url, offline.isViewed(item.url, course: course.url), !offline.isViewed(moved, course: course.url) {
+                offline.toggleViewed(moved, course: course.url)
+            }
+            if let destination {
+                search = ""
+                expandedFolders.insert(destination.url)
+                for ancestor in importedPDFs.ancestors(of: destination.url, course: course.url) { expandedFolders.insert(ancestor) }
+            }
+        } catch {
+            materialError = "Could not move \u{201C}" + item.title + "\u{201D}: " + error.localizedDescription
+        }
     }
     private var courseRoots: [MoodleLink] {
         let roots = model.links
@@ -1786,6 +1832,16 @@ struct MoodleScreen: View {
                 }
             }.padding(24).presentationDetents([.medium, .large])
         }
+        .sheet(item: $movingMaterial) { item in
+            if let course = model.currentCourse {
+                CampusMoveSheet(itemName: item.title,
+                                footer: item.isPersonalFolder ? "The folder moves with everything inside it, also on your other devices."
+                                                              : "Choose a Moodle section or folder, or one of your own folders.",
+                                targets: moveTargets(for: item, course: course)) { target in
+                    move(item, to: target, course: course)
+                } cancel: { movingMaterial = nil }
+            }
+        }
         .alert("Material unavailable", isPresented: Binding(get: { materialError != nil }, set: { if !$0 { materialError = nil } })) {
                 Button("OK") { materialError = nil }
             } message: { Text(materialError ?? "") }
@@ -1978,6 +2034,9 @@ struct MoodleScreen: View {
                                         renameActions(item, course: course.url)
                                     }
                                     if item.url.scheme == "campus-local" && (["pdf", "file"].contains(item.url.host ?? "") || item.isPersonalFolder) {
+                                        if model.currentCourse != nil {
+                                            Button { movingMaterial = item } label: { Label("Move to…", systemImage: "folder") }
+                                        }
                                         Button(role: .destructive) {
                                             requestMaterialDeletion(item, course: nil)
                                         } label: { Label(item.isFolder ? "Delete personal folder" : "Delete personal file", systemImage: "trash") }
@@ -2013,6 +2072,9 @@ struct MoodleScreen: View {
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                 if item.url.scheme == "campus-local" && (["pdf", "file"].contains(item.url.host ?? "") || item.isPersonalFolder) {
+                                        if model.currentCourse != nil {
+                                            Button { movingMaterial = item } label: { Label("Move to…", systemImage: "folder") }
+                                        }
                                     Button { requestMaterialDeletion(item, course: nil) } label: { Label("Delete", systemImage: "trash") }.tint(.red)
                                 } else if !item.isCourse, item.note == nil, let saved = currentSaved, item.url.scheme == "https",
                                           item.isFolder || offline.entry(item.url, in: saved).flatMap({ offline.localURL($0, course: saved) }) != nil {

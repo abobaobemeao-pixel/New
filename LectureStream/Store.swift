@@ -13,8 +13,8 @@ import Combine
     @Published var loading = false
     @Published var error: String?
     @Published var library = LibraryData()
-    @Published var showLogin = false
-    @Published var player: Video?
+    // The open video and the sign-in sheet belong to a window, not the
+    // app: see CampusWindow. Otherwise every window would show them.
     private var bookmarkObserver: AnyCancellable?
     init() {
         bookmarkObserver = NotificationCenter.default.publisher(for: CampusBookmarkStore.didChange).sink { [weak self] _ in
@@ -40,7 +40,7 @@ import Combine
             do { nextAccount = try await api.account() }
             catch APIError.status(let n) where [401, 403, 404].contains(n) { nextAccount = nil }
             guard ticket == generation else { return }
-            if account?.id != nextAccount?.id { courses = []; enrolled = []; liveVideos = []; player = nil }; account = nextAccount; downloads.setAccount(nextAccount?.id); loadLibrary()
+            if account?.id != nextAccount?.id { courses = []; enrolled = []; liveVideos = [] }; account = nextAccount; downloads.setAccount(nextAccount?.id); loadLibrary()
             let terms = try await api.semesters()
             guard ticket == generation else { return }
             semesters = terms.semesters ?? [terms.current]
@@ -68,15 +68,14 @@ import Combine
         // Explicit sign-out must also disable saved automatic sign-in.
         do { try CampusUniversityAccount.shared.forget() }
         catch { self.error = error.localizedDescription; return }
-        showLogin = false
-        generation += 1; loading = true; player = nil; downloads.signOut(); account = nil; courses = []; enrolled = []; liveVideos = []; library = LibraryData(); await api.clearSession(); await refresh() }
+        generation += 1; loading = true; downloads.signOut(); account = nil; courses = []; enrolled = []; liveVideos = []; library = LibraryData(); await api.clearSession(); await refresh() }
     var videos: [Video] {
         var seen = Set<Int>()
         return (liveVideos + courses.flatMap { course in course.recordings.map { Video(lecture: $0, courseName: course.name, courseSlug: course.slug) } }).filter { seen.insert($0.id).inserted }.sorted { a,b in
         if (a.lecture.liveNow == true) != (b.lecture.liveNow == true) { return a.lecture.liveNow == true }
         return (a.lecture.date ?? .distantPast) > (b.lecture.date ?? .distantPast)
     } }
-    func open(_ video: Video) { library.history.removeAll { $0.id == video.id }; library.history.insert(video.localCopy, at: 0); library.history = Array(library.history.prefix(150)); persist(); player = video }
+    func open(_ video: Video) { library.history.removeAll { $0.id == video.id }; library.history.insert(video.localCopy, at: 0); library.history = Array(library.history.prefix(150)); persist() }
     func toggle(_ video: Video) {
         CampusBookmarkStore.shared.toggle(video, scope: downloads.scope)
         refreshBookmarks()

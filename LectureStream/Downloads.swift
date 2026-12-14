@@ -580,6 +580,7 @@ struct DownloadProgressRow: View {
 }
 
 struct DownloadsView: View {
+    @EnvironmentObject private var window: CampusWindow
     @EnvironmentObject var store: Store
     @EnvironmentObject var downloads: DownloadStore
     @State private var deleting: OfflineLecture?
@@ -600,7 +601,7 @@ struct DownloadsView: View {
                     EmptyPanel(icon: "arrow.down.circle", title: "No offline videos", detail: "Download eligible lectures from the native video player and watch them without internet.")
                 }
                 ForEach(downloads.items) { item in
-                    Button { store.open(item.video) } label: {
+                    Button { store.open(item.video); window.player = item.video } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                             VStack(alignment: .leading, spacing: 4) {

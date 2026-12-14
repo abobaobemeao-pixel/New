@@ -410,6 +410,7 @@ private struct SystemVideoPlayer: UIViewControllerRepresentable {
 struct PlayerScreen: View {
     @EnvironmentObject var store: Store
     @Environment(\.dismiss) var dismiss
+    @EnvironmentObject private var window: CampusWindow
     @ObservedObject var playback: NativePlayback
     @EnvironmentObject private var downloads: DownloadStore
     @State private var showDownloads = false
@@ -561,7 +562,7 @@ struct PlayerScreen: View {
                             if playback.error != nil {
                                 Button("Sign in again") {
                                     dismiss()
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { store.showLogin = true }
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { window.showLogin = true }
                                 }.buttonStyle(.bordered)
                             }
                             Label("Native iOS video • TUM Live", systemImage: "play.rectangle").font(.caption).foregroundStyle(.secondary)

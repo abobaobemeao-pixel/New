@@ -3,11 +3,18 @@ import SwiftUI
 @main struct LectureStreamApp: App {
     @StateObject private var store = Store()
     var body: some Scene {
-        WindowGroup { CampusRoot().environmentObject(store).environmentObject(store.downloads).tint(Color(red: 0.13, green: 0.46, blue: 0.94)).modifier(CampusUSBObserver()) }
+        // One window group with an optional request: the first window opens on
+        // the Campus home; "New window" opens another with Live or Moodle.
+        WindowGroup(id: "campus", for: CampusWindowRequest.self) { $request in
+            CampusRoot(start: request.flatMap { CampusRoot.Area(rawValue: $0.area) } ?? .home)
+                .environmentObject(store).environmentObject(store.downloads)
+                .tint(Color(red: 0.13, green: 0.46, blue: 0.94)).modifier(CampusUSBObserver())
+        }
     }
 }
 struct RootView: View {
     @EnvironmentObject var store: Store
+    @EnvironmentObject private var window: CampusWindow
     @StateObject private var playback = NativePlayback()
     let moodle: MoodleBrowserModel
     var onCampus: () -> Void
@@ -29,10 +36,10 @@ struct RootView: View {
             if compact { navigationBar }
         }.task {
             await store.start()
-            if store.account == nil && CampusUniversityAccount.shared.remembered { store.showLogin = true }
+            if store.account == nil && CampusUniversityAccount.shared.remembered { window.showLogin = true }
         }
-        .sheet(isPresented: $store.showLogin) { LoginScreen() }
-        .fullScreenCover(item: $store.player, onDismiss: { playback.stop() }) { video in
+        .sheet(isPresented: $window.showLogin) { LoginScreen() }
+        .fullScreenCover(item: $window.player, onDismiss: { playback.stop() }) { video in
             PlayerScreen(playback: playback, video: video, moodle: moodle)
         }
     }
@@ -113,12 +120,13 @@ struct HomeView: View {
     }
 }
 struct SignInCard: View {
+    @EnvironmentObject private var window: CampusWindow
     @EnvironmentObject var store: Store
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Label("Unlock your lectures", systemImage: "graduationcap.fill").font(.headline)
             Text("Sign in with your TUM account to see your enrolled courses and restricted recordings.").font(.subheadline).foregroundStyle(.secondary)
-            Button { store.showLogin = true } label: { Text("Sign in with TUM").bold().frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
+            Button { window.showLogin = true } label: { Text("Sign in with TUM").bold().frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent)
         }.padding(16).background(Color(uiColor: .secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
     }
 }

@@ -1,11 +1,42 @@
 import SwiftUI
 
+/// State that belongs to one window: the open lecture and the sign-in sheet.
+/// App-wide data (courses, library, notes, sync) stays in Store and the shared stores.
+@MainActor final class CampusWindow: ObservableObject {
+    @Published var player: Video?
+    @Published var showLogin = false
+}
+
+/// What a new window should show. The ID keeps every request distinct, so
+/// iPadOS opens another window instead of bringing an existing one forward.
+struct CampusWindowRequest: Codable, Hashable {
+    var area: String
+    var id = UUID()
+}
+
 struct CampusRoot: View {
-    private enum Area { case home, live, moodle }
-    @State private var area: Area = .home
+    enum Area: String { case home, live, moodle }
+    @State private var area: Area
     @StateObject private var moodle = MoodleBrowserModel()
+    @StateObject private var window = CampusWindow()
+    @EnvironmentObject private var store: Store
+    @Environment(\.supportsMultipleWindows) private var supportsMultipleWindows
+    @Environment(\.openWindow) private var openWindow
+
+    init(start: Area = .home) { _area = State(initialValue: start) }
 
     var body: some View {
+        content
+            .environmentObject(window)
+            // Signing out or switching accounts closes this window's lecture.
+            .onChange(of: store.account?.id) { _, _ in window.player = nil }
+    }
+
+    private func newWindow(_ area: Area) {
+        openWindow(id: "campus", value: CampusWindowRequest(area: area.rawValue))
+    }
+
+    @ViewBuilder private var content: some View {
         switch area {
         case .home:
             NavigationStack {
@@ -26,6 +57,17 @@ struct CampusRoot: View {
                         Text("Independent student app · Not an official TUM product").font(.caption2).foregroundStyle(.secondary)
                     }.padding(22).frame(maxWidth: 620)
                 }.navigationTitle("Campus").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    if supportsMultipleWindows {
+                        ToolbarItem(placement: .primaryAction) {
+                            Menu {
+                                Button { newWindow(.home) } label: { Label("Campus", systemImage: "square.grid.2x2") }
+                                Button { newWindow(.live) } label: { Label("TUM Live", systemImage: "play.rectangle") }
+                                Button { newWindow(.moodle) } label: { Label("TUM Moodle", systemImage: "books.vertical") }
+                            } label: { Label("New window", systemImage: "plus.square.on.square") }
+                        }
+                    }
+                }
             }
         case .live:
             RootView(moodle: moodle, onCampus: { area = .home })

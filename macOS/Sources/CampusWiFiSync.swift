@@ -665,8 +665,17 @@ struct CampusWiFiPair: Equatable, Sendable {
 
     // MARK: Settings
 
+    private var activeWindows = Set<UUID>()
+
+    /// Each window reports its own state; sync runs while any window is active.
+    func setActive(_ value: Bool, window: UUID) {
+        if value { activeWindows.insert(window) } else { activeWindows.remove(window) }
+        setActive(!activeWindows.isEmpty)
+    }
+
     func setActive(_ value: Bool) {
         let wasActive = active
+        guard value != wasActive || value else { return }
         active = value
         guard value else { stop(); return }
         if !wasActive {
@@ -991,16 +1000,24 @@ final class CampusBackgroundTask: @unchecked Sendable {
 /// CampusStream is in the foreground; on the Mac while the app is open.
 @MainActor struct CampusWiFiObserver: ViewModifier {
     @Environment(\.scenePhase) private var phase
+    @State private var window = UUID()
     func body(content: Content) -> some View {
         content
             .onAppear { update(phase) }
             .onChange(of: phase) { _, value in update(value) }
+            .onDisappear {
+                // A closed iPad window must not keep sync running for the others.
+                // The Mac keeps syncing while the app runs, even with no window open.
+                #if os(iOS)
+                CampusWiFiSync.shared.setActive(false, window: window)
+                #endif
+            }
     }
     private func update(_ value: ScenePhase) {
         #if os(iOS)
-        CampusWiFiSync.shared.setActive(value == .active)
+        CampusWiFiSync.shared.setActive(value == .active, window: window)
         #else
-        CampusWiFiSync.shared.setActive(true)
+        CampusWiFiSync.shared.setActive(true, window: window)
         #endif
     }
 }

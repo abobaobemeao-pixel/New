@@ -67,13 +67,14 @@ struct SearchView: View {
     }
 }
 struct VideoRow: View {
+    @EnvironmentObject private var window: CampusWindow
     @EnvironmentObject var store: Store
     @EnvironmentObject private var downloads: DownloadStore
     @ObservedObject private var bookmarks = CampusBookmarkStore.shared
     let video: Video
     var body: some View {
         HStack(spacing: 8) {
-            Button { store.open(video) } label: {
+            Button { store.open(video); window.player = video } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "play.circle.fill")
                         .font(.system(size: 30)).foregroundStyle(Color.accentColor)

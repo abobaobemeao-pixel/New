@@ -27,6 +27,9 @@ targets:
         # All four iPad orientations and no full-screen requirement are what
         # iPadOS needs to offer Split View, Slide Over and Stage Manager.
         UIRequiresFullScreen: false
+        # Lets iPadOS open several CampusStream windows (App Exposé, Stage Manager, "New window").
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft

@@ -146,5 +146,6 @@ Plain-text files now open in a built-in viewer on iPhone, iPad and Mac. This cov
 Select text in any PDF while reading, then choose Highlight, Underline or Strike through. The actions are in the text menu (iPhone/iPad), the right-click menu (Mac), and the bar at the bottom of the reader while text is selected. A colour menu offers yellow, green, blue, pink and orange, and remembers your choice.
 - You stay in reading mode. The mark appears at once and is saved in the background into the annotated version of the PDF, which is created if you were reading the original. Several marks made in quick succession are saved together.
 - Marks are standard PDF annotations, so GoodNotes, Preview and other PDF apps show them, and they sync like other annotated PDFs.
-- Tap a mark (iPhone/iPad) or right-click it (Mac) to remove it.
+- To remove marks, select the marked words and choose Remove marks (eraser) in the text menu or the bar at the bottom. This removes every highlight, underline and strike-through on the selection. You can also tap a single mark (iPhone/iPad) or right-click it (Mac).
+- The page stays where it is after marking: the saved file is not reloaded, because the page on screen already shows the change.
 - While drawing with the Pencil or filling in a form, the usual tools apply instead.

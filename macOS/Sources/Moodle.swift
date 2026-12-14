@@ -1395,6 +1395,7 @@ struct MacMoodleWorkspace: View {
     @State private var checkboxSavedURL: URL?
     @State private var markQueue: [CampusTextMarkupEdit] = []
     @State private var markSaving = false
+    @State private var adoptedURL: URL?
     private var checkboxEditing: Bool { checkboxSession != nil }
     @State private var hideMaterialSidebar = false
     private let compactSidebarWidth: CGFloat = 300
@@ -2356,6 +2357,7 @@ struct MacMoodleWorkspace: View {
                     try CampusTextMarkupEdit.apply(edits, source: input, target: output)
                 }.value
                 let saved = try session.save(output)
+                adoptedURL = saved.url
                 // Keep the same reader so the page and zoom stay where they are.
                 checkboxReaderAnchor = checkboxSavedURL == source.id ? checkboxReaderAnchor ?? source.id : source.id
                 checkboxSavedURL = saved.id
@@ -2416,7 +2418,8 @@ struct MacMoodleWorkspace: View {
                 if file.url.pathExtension.lowercased() == "pdf" {
                     MoodlePDFReader(url: file.url, editingDocument: checkboxDocument,
                                     markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize),
-                                    onTextMarkup: checkboxEditing ? nil : { saveTextMarkup($0) })
+                                    onTextMarkup: checkboxEditing ? nil : { saveTextMarkup($0) },
+                                    adoptedURL: adoptedURL)
                         .id(checkboxSavedURL == file.id ? checkboxReaderAnchor ?? file.id : file.id)
                 } else if CampusTextFile.isText(file.url) {
                     CampusTextDocumentView(url: file.url).id(file.id)
@@ -2545,6 +2548,9 @@ private struct MoodlePDFReader: View {
     let markMode: Bool
     let markSize: CGFloat
     var onTextMarkup: (([CampusTextMarkupEdit]) -> Void)? = nil
+    /// A file saved from this very view (highlights); not reloaded, so the
+    /// position stays where it is.
+    var adoptedURL: URL? = nil
     @StateObject private var marker = CampusSelectionMarker()
     @State private var document: PDFDocument?
     @State private var page = 1
@@ -2601,6 +2607,9 @@ private struct MoodlePDFReader: View {
                         ForEach(CampusTextMarkupKind.allCases, id: \.self) { kind in
                             Button { marker.mark(kind) } label: { Label(kind.title, systemImage: kind.symbol) }
                         }
+                        if marker.selectionHasMarks {
+                            Button(role: .destructive) { marker.removeMarksInSelection() } label: { Label("Remove marks", systemImage: "eraser") }
+                        }
                         Spacer()
                         Picker("Colour", selection: $marker.colorName) {
                             ForEach(CampusMarkerColor.all) { value in Text(value.name).tag(value.name) }
@@ -2620,6 +2629,7 @@ private struct MoodlePDFReader: View {
             }
         }
         .task(id: url) {
+            if url == adoptedURL, document != nil { return }
             let loaded = PDFDocument(url: url)
             document = loaded
             count = loaded?.pageCount ?? 0
@@ -2702,6 +2712,9 @@ private final class CampusReadingPDFView: PDFView {
             let colorItem = NSMenuItem(title: "Marker colour", action: nil, keyEquivalent: "")
             colorItem.submenu = colors
             items.append(colorItem)
+            if !marker.marksInSelection().isEmpty {
+                items.append(CampusMenuAction.item("Remove marks", symbol: "eraser") { [weak marker] in marker?.removeMarksInSelection() })
+            }
         } else if let hit = marker.mark(at: point), let kind = CampusTextMarkupKind.of(hit.0) {
             let mark = hit.0, page = hit.1
             items.append(CampusMenuAction.item(kind.removeTitle, symbol: "eraser") { [weak marker] in marker?.remove(mark, on: page) })

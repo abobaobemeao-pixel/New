@@ -113,6 +113,8 @@ struct CampusTextMarkupEdit: Sendable {
 /// Connects the reader's buttons and the text menu to the PDF view.
 @MainActor final class CampusSelectionMarker: ObservableObject {
     @Published private(set) var hasSelection = false
+    /// The selected text has highlights, underlines or strike-throughs on it.
+    @Published private(set) var selectionHasMarks = false
     @Published var colorName = UserDefaults.standard.string(forKey: "CampusMarker.color") ?? "Yellow" {
         didSet { UserDefaults.standard.set(colorName, forKey: "CampusMarker.color") }
     }
@@ -128,6 +130,42 @@ struct CampusTextMarkupEdit: Sendable {
         let text = view?.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let value = enabled && !text.isEmpty
         if value != hasSelection { hasSelection = value }
+        let marked = value && !marksInSelection().isEmpty
+        if marked != selectionHasMarks { selectionHasMarks = marked }
+    }
+    /// Marks that overlap the selected text, line by line.
+    func marksInSelection() -> [(PDFAnnotation, PDFPage)] {
+        guard let view, let document = view.document, let selection = view.currentSelection else { return [] }
+        var found: [(PDFAnnotation, PDFPage)] = []
+        var seen = Set<ObjectIdentifier>()
+        for line in selection.selectionsByLine() {
+            for page in line.pages where page.document === document {
+                let rect = line.bounds(for: page)
+                guard rect.width > 0.5, rect.height > 0.5 else { continue }
+                for annotation in page.annotations where CampusTextMarkupKind.of(annotation) != nil {
+                    let overlap = annotation.bounds.intersection(rect)
+                    // Ignore marks on neighbouring lines that only touch this one.
+                    guard !overlap.isNull, overlap.width > 0.5,
+                          overlap.height >= 0.3 * min(rect.height, annotation.bounds.height),
+                          seen.insert(ObjectIdentifier(annotation)).inserted else { continue }
+                    found.append((annotation, page))
+                }
+            }
+        }
+        return found
+    }
+    /// Removes every highlight, underline and strike-through on the selected text.
+    func removeMarksInSelection() {
+        guard let onEdits, let view, let document = view.document else { return }
+        var edits: [CampusTextMarkupEdit] = []
+        for (annotation, page) in marksInSelection() {
+            guard let kind = CampusTextMarkupKind.of(annotation) else { continue }
+            edits.append(CampusTextMarkupEdit(page: document.index(for: page), action: .remove(kind, annotation.bounds)))
+            page.removeAnnotation(annotation)
+        }
+        view.clearSelection()
+        selectionChanged()
+        if !edits.isEmpty { onEdits(edits) }
     }
     /// Marks the selected text line by line, shows it at once and hands the
     /// change over for saving.

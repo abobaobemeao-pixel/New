@@ -2233,6 +2233,7 @@ private struct MoodleFileSheet: View {
     @State private var deletePage = false
     @State private var markQueue: [CampusTextMarkupEdit] = []
     @State private var markSaving = false
+    @State private var adoptedURL: URL?
     private var current: MoodleFile { replacement ?? file }
     /// Saves highlights into the annotated version in the background. Marks
     /// made while a save runs are collected and saved together afterwards.
@@ -2256,7 +2257,9 @@ private struct MoodleFileSheet: View {
                 try await Task.detached(priority: .userInitiated) {
                     try CampusTextMarkupEdit.apply(edits, source: input, target: output)
                 }.value
-                replacement = try session.save(output)
+                let saved = try session.save(output)
+                adoptedURL = saved.url
+                replacement = saved
             } catch {
                 markupError = "The highlight could not be saved: " + error.localizedDescription
             }
@@ -2297,7 +2300,8 @@ private struct MoodleFileSheet: View {
                 if current.url.pathExtension.lowercased() == "pdf" {
                     MoodlePDFReader(url: current.url, markup: markup, checkboxDocument: checkboxDocument,
                                     markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize),
-                                    onTextMarkup: markup.editing || checkboxEditing ? nil : { saveTextMarkup($0) })
+                                    onTextMarkup: markup.editing || checkboxEditing ? nil : { saveTextMarkup($0) },
+                                    adoptedURL: adoptedURL)
                 } else if CampusTextFile.isText(current.url) {
                     CampusTextDocumentView(url: current.url)
                 } else if QLPreviewController.canPreview(current.url as NSURL) {
@@ -2544,6 +2548,9 @@ private struct MoodlePDFReader: View {
     let markMode: Bool
     let markSize: CGFloat
     var onTextMarkup: (([CampusTextMarkupEdit]) -> Void)? = nil
+    /// A file saved from this very view (highlights). The page on screen
+    /// already shows it, so it is not reloaded and the position stays put.
+    var adoptedURL: URL? = nil
     @StateObject private var marker = CampusSelectionMarker()
     @State private var document: PDFDocument?
     @State private var page = 1
@@ -2609,6 +2616,10 @@ private struct MoodlePDFReader: View {
                             Button { marker.mark(kind) } label: { Label(kind.title, systemImage: kind.symbol) }
                                 .labelStyle(.iconOnly).accessibilityLabel(kind.title)
                         }
+                        if marker.selectionHasMarks {
+                            Button(role: .destructive) { marker.removeMarksInSelection() } label: { Label("Remove marks", systemImage: "eraser") }
+                                .labelStyle(.iconOnly).accessibilityLabel("Remove marks")
+                        }
                         Spacer()
                         Menu {
                             Picker("Marker colour", selection: $marker.colorName) {
@@ -2632,6 +2643,7 @@ private struct MoodlePDFReader: View {
             }
         }
         .task(id: url) {
+            if url == adoptedURL, document != nil { return }
             let loaded = PDFDocument(url: url)
             document = loaded
             count = loaded?.pageCount ?? 0
@@ -3018,7 +3030,14 @@ extension CampusSelectionMarker {
             UIAction(title: value.name, image: UIImage(systemName: "circle.fill")?.withTintColor(value.platformColor(for: .underline), renderingMode: .alwaysOriginal),
                      state: value.name == colorName ? .on : .off) { [weak self] _ in self?.colorName = value.name }
         }
-        return UIMenu(title: "", options: .displayInline, children: actions + [UIMenu(title: "Marker colour", image: UIImage(systemName: "paintpalette"), children: colors)])
+        var items: [UIMenuElement] = actions
+        if !marksInSelection().isEmpty {
+            items.append(UIAction(title: "Remove marks", image: UIImage(systemName: "eraser"), attributes: .destructive) { [weak self] _ in
+                self?.removeMarksInSelection()
+            })
+        }
+        items.append(UIMenu(title: "Marker colour", image: UIImage(systemName: "paintpalette"), children: colors))
+        return UIMenu(title: "", options: .displayInline, children: items)
     }
 }
 

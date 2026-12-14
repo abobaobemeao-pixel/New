@@ -1549,9 +1549,10 @@ struct MacMoodleWorkspace: View {
         let personal = model.currentCourse.map { importedPDFs.folders(course: $0.url, parent: item.url) + importedPDFs.links(course: $0.url, folder: item.url) } ?? []
         guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
         var seen = Set<String>()
-        // Keep personal folders first, but preserve Moodle's relative ordering
-        // and leave personal PDFs in their existing positions.
-        let children = personal.filter(\.isPersonalFolder) + (remote ?? local) + (remote == nil ? [] : local.filter { item in !(remote ?? []).contains(where: { presentationKey($0) == presentationKey(item) }) && item.note == nil }) + personal.filter { !$0.isPersonalFolder }
+        // Your own folders first, then your own files, then Moodle's
+        // materials in Moodle's order.
+        let moodle = (remote ?? local) + (remote == nil ? [] : local.filter { item in !(remote ?? []).contains(where: { presentationKey($0) == presentationKey(item) }) && item.note == nil })
+        let children = personal.filter(\.isPersonalFolder) + personal.filter { !$0.isPersonalFolder } + moodle
         return children.filter { seen.insert(presentationKey($0)).inserted }
     }
     private func sectionKey(_ name: String) -> String {

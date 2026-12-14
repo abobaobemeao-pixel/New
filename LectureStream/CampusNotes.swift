@@ -1920,15 +1920,24 @@ private struct CampusLectureNoteMetadata: Codable, Equatable {
     let lectureID: Int
     let title: String
     let courseName: String
+    /// Lets the notes list open the recording. Optional: older notes lack it.
+    var courseSlug: String? = nil
     init(_ video: Video) {
         lectureID = video.id
         title = String(video.lecture.title.prefix(500))
         courseName = String(video.courseName.prefix(500))
+        courseSlug = Self.safeSlug(video.courseSlug) ? video.courseSlug : nil
+    }
+    static func safeSlug(_ slug: String) -> Bool {
+        !slug.isEmpty && slug.count <= 200 && slug.unicodeScalars.allSatisfy {
+            CharacterSet.alphanumerics.contains($0) || "-_.".unicodeScalars.contains($0)
+        } && slug.unicodeScalars.allSatisfy(\.isASCII) && !slug.hasPrefix(".")
     }
     var valid: Bool {
         lectureID > 0 && !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         title.count <= 500 && courseName.count <= 500 &&
-        title.utf8.count <= 4000 && courseName.utf8.count <= 4000
+        title.utf8.count <= 4000 && courseName.utf8.count <= 4000 &&
+        (courseSlug.map(Self.safeSlug) ?? true)
     }
 }
 private struct CampusLectureTextRecord: Codable, Equatable {
@@ -1944,6 +1953,7 @@ struct CampusLectureNoteSummary: Identifiable, Hashable {
     let id: Int
     let title: String
     let courseName: String
+    var courseSlug: String? = nil
     let modified: Date
     let preview: String
 }
@@ -2018,9 +2028,10 @@ struct CampusLectureNoteSummary: Identifiable, Hashable {
         var changed = false
         for video in videos {
             let id = key(video.id, scope: scope)
-            guard let old = next.records[id], old.metadata == nil else { continue }
+            guard let old = next.records[id] else { continue }
             let metadata = CampusLectureNoteMetadata(video)
-            guard metadata.valid else { continue }
+            // Fill in missing details once: older notes lack the course address.
+            guard metadata.valid, old.metadata == nil || (old.metadata?.courseSlug == nil && metadata.courseSlug != nil) else { continue }
             next.records[id] = CampusLectureTextRecord(id: old.id, text: old.text,
                 date: old.date.addingTimeInterval(0.001), metadata: metadata, modified: old.modificationDate)
             changed = true
@@ -2040,7 +2051,8 @@ struct CampusLectureNoteSummary: Identifiable, Hashable {
                   let metadata = known[record.id] ?? record.metadata,
                   key(metadata.lectureID, scope: scope) == record.id else { return nil }
             return CampusLectureNoteSummary(id: metadata.lectureID, title: metadata.title,
-                courseName: metadata.courseName, modified: record.modificationDate,
+                courseName: metadata.courseName, courseSlug: metadata.courseSlug ?? record.metadata?.courseSlug,
+                modified: record.modificationDate,
                 preview: String(record.text.trimmingCharacters(in: .whitespacesAndNewlines).prefix(180)))
         }.sorted { a, b in
             if a.modified != b.modified { return a.modified > b.modified }

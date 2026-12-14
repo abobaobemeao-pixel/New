@@ -202,7 +202,7 @@ struct ProfileView: View {
                 Section("Recently modified") {
                     ForEach(rows) { row in
                         NavigationLink {
-                            CampusLectureNoteDetail(note: row, scope: downloads.scope)
+                            CampusLectureNoteDetail(note: row, scope: downloads.scope, known: known.first { $0.id == row.id })
                         } label: {
                             HStack(alignment: .top, spacing: 12) {
                                 Image(systemName: "note.text").font(.title2)
@@ -232,13 +232,35 @@ struct ProfileView: View {
 @MainActor private struct CampusLectureNoteDetail: View {
     let note: CampusLectureNoteSummary
     let scope: String
+    /// The lecture as the app already knows it (history, saved, downloads).
+    let known: Video?
+    @EnvironmentObject private var store: Store
     @EnvironmentObject private var downloads: DownloadStore
+    @EnvironmentObject private var window: CampusWindow
     @ObservedObject private var notes = CampusLectureTextStore.shared
+    /// The lecture to play: a known copy, or one built from the note's details.
+    private var lecture: Video? {
+        if let known { return known }
+        guard let slug = note.courseSlug else { return nil }
+        return Video(lecture: Lecture(id: note.id, name: note.title, start: nil, end: nil, duration: nil, liveNow: nil, ended: nil,
+                                      recording: true, playlistUrl: nil, hlsUrl: nil, isPlanned: nil, isComingUp: nil),
+                     courseName: note.courseName, courseSlug: slug)
+    }
     var body: some View {
         if downloads.scope == scope {
             VStack(alignment: .leading, spacing: 12) {
                 Text(note.title).font(.title2.bold())
                 if !note.courseName.isEmpty { Text(note.courseName).foregroundStyle(.secondary) }
+                if let video = lecture {
+                    Button {
+                        store.open(video)
+                        window.player = video
+                    } label: { Label("Watch lecture", systemImage: "play.circle.fill") }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Text("Open this lecture once from TUM Live to link it to these notes.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 HStack {
                     Text("Lecture notes").font(.headline)
                     Spacer()

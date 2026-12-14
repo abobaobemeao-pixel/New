@@ -2267,6 +2267,8 @@ private struct MoodleFileSheet: View {
                 if current.url.pathExtension.lowercased() == "pdf" {
                     MoodlePDFReader(url: current.url, markup: markup, checkboxDocument: checkboxDocument,
                                     markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize))
+                } else if CampusTextFile.isText(current.url) {
+                    CampusTextDocumentView(url: current.url)
                 } else if QLPreviewController.canPreview(current.url as NSURL) {
                     MoodleQuickLook(url: current.url)
                 } else {

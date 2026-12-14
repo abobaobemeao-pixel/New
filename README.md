@@ -133,3 +133,11 @@ External courses can now be edited the same way as Moodle courses:
 Both switches belong to the course and sync themselves, so all your devices use the same settings. Deleting a synced course deletes it on your other devices too. Categories stay on each device.
 
 How it works: three new kinds of sync file go through the existing sync folder. `excourse` carries the course title, switches and deletion. `exitem` carries one file or folder (name, place, contents fingerprint, deletion). `exblob` carries file contents, stored once per distinct file. Newest change wins per course and per item, as with study notes. Synced file contents are kept as sync files in the outbox, so a synced course uses roughly twice its size on each device. The Mac app updates the installed USB helper automatically, so USB sync carries the new files without rerunning setup. All devices need this build.
+
+## Text files (`wifi-sync` branch)
+Plain-text files now open in a built-in viewer on iPhone, iPad and Mac. This covers .txt, Markdown, CSV/TSV, logs, JSON/XML/YAML, LaTeX, subtitles and common source code.
+- Find with the system find bar (magnifying glass, or Cmd-F with a keyboard).
+- Display menu: monospaced font, line wrapping, larger or smaller text. These settings are remembered.
+- Encoding is detected (UTF-8, UTF-16 with byte-order mark, or Windows Latin-1), and saving keeps the encoding.
+- Files of external courses can be edited (pencil button). Changes save when you tap Save or Done, or when you close the file. A saved change counts as a change to the file, so it syncs if the course syncs. Files up to 5 MB can be edited; files up to 20 MB open read-only, and longer files show their first 20 MB.
+- Moodle downloads and files imported into Moodle courses open read-only.

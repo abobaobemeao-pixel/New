@@ -507,6 +507,35 @@ private enum ExternalSync {
         }
         for url in removed { try? FileManager.default.removeItem(at: url) }
     }
+    /// A save function for `url` if it is a file of an external course here.
+    func saver(for url: URL) -> ((Data) throws -> Void)? {
+        let target = url.standardizedFileURL.path
+        for course in courses {
+            for item in visibleItems(course) where !item.folder && file(item, course: course)?.path == target {
+                let courseID = course.id, itemID = item.id
+                return { [weak self] data in try self?.saveContent(data, course: courseID, item: itemID) }
+            }
+        }
+        return nil
+    }
+    /// Writes new contents for a file. The file gets its own copy, so other
+    /// items that shared the old contents keep them. The change then syncs.
+    func saveContent(_ data: Data, course courseID: UUID, item itemID: String) throws {
+        guard let course = course(courseID), let item = course.items?.first(where: { $0.id == itemID && !$0.deleted }),
+              let name = ExternalFiles.cleanName(item.name) else { throw CocoaError(.fileNoSuchFile) }
+        let relative = "_added/" + itemID + "/" + name
+        let target = directory(course).appendingPathComponent("_added", isDirectory: true)
+            .appendingPathComponent(itemID, isDirectory: true).appendingPathComponent(name, isDirectory: false)
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try data.write(to: target, options: .atomic)
+        update(courseID) { value in
+            guard let i = value.items?.firstIndex(where: { $0.id == itemID }) else { return }
+            value.items?[i].local = relative
+            value.items?[i].digest = nil
+            value.items?[i].size = Int64(data.count)
+            value.items?[i].date = Date()
+        }
+    }
     func setSync(_ course: ExternalCourse, _ value: Bool) { update(course.id) { $0.sync = value; $0.date = Date() } }
     func setLarge(_ course: ExternalCourse, _ value: Bool) { update(course.id) { $0.large = value; $0.date = Date() } }
 
@@ -802,6 +831,11 @@ private enum ExternalSync {
             do { try commit(next) } catch { self.error = error.localizedDescription }
         }
     }
+}
+
+/// Lets the text editor save changes to external course files.
+@MainActor enum ExternalCourseText {
+    static func saver(for url: URL) -> ((Data) throws -> Void)? { ExternalCourseLibrary.shared.saver(for: url) }
 }
 
 /// Lets the sync loop in CampusNotes.swift reach the private course library.

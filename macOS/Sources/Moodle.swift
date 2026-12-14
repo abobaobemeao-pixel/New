@@ -2384,6 +2384,8 @@ struct MacMoodleWorkspace: View {
                     MoodlePDFReader(url: file.url, editingDocument: checkboxDocument,
                                     markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize))
                         .id(checkboxSavedURL == file.id ? checkboxReaderAnchor ?? file.id : file.id)
+                } else if CampusTextFile.isText(file.url) {
+                    CampusTextDocumentView(url: file.url).id(file.id)
                 } else {
                     VStack(spacing: 16) {
                         Image(systemName: "doc").font(.system(size: 48)).foregroundStyle(.secondary)

@@ -2231,7 +2231,37 @@ private struct MoodleFileSheet: View {
     @State private var checkboxSize = 12.0
     private var checkboxEditing: Bool { checkboxSession != nil }
     @State private var deletePage = false
+    @State private var markQueue: [CampusTextMarkupEdit] = []
+    @State private var markSaving = false
     private var current: MoodleFile { replacement ?? file }
+    /// Saves highlights into the annotated version in the background. Marks
+    /// made while a save runs are collected and saved together afterwards.
+    private func saveTextMarkup(_ edits: [CampusTextMarkupEdit]) {
+        markQueue.append(contentsOf: edits)
+        flushTextMarkup()
+    }
+    private func flushTextMarkup() {
+        guard !markSaving, !markQueue.isEmpty, !markup.editing, checkboxSession == nil else { return }
+        let edits = markQueue
+        markQueue = []
+        markSaving = true
+        let source = current
+        Task { @MainActor in
+            defer { markSaving = false; flushTextMarkup() }
+            do {
+                let session = try CampusMarkupSession.begin(source)
+                defer { session.cleanUp() }
+                let input = session.url
+                let output = input.deletingLastPathComponent().appendingPathComponent("Highlighted.pdf")
+                try await Task.detached(priority: .userInitiated) {
+                    try CampusTextMarkupEdit.apply(edits, source: input, target: output)
+                }.value
+                replacement = try session.save(output)
+            } catch {
+                markupError = "The highlight could not be saved: " + error.localizedDescription
+            }
+        }
+    }
     private func beginCheckboxEditing() {
         do {
             let session = try CampusMarkupSession.begin(current)
@@ -2266,7 +2296,8 @@ private struct MoodleFileSheet: View {
             Group {
                 if current.url.pathExtension.lowercased() == "pdf" {
                     MoodlePDFReader(url: current.url, markup: markup, checkboxDocument: checkboxDocument,
-                                    markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize))
+                                    markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize),
+                                    onTextMarkup: markup.editing || checkboxEditing ? nil : { saveTextMarkup($0) })
                 } else if CampusTextFile.isText(current.url) {
                     CampusTextDocumentView(url: current.url)
                 } else if QLPreviewController.canPreview(current.url as NSURL) {
@@ -2512,6 +2543,8 @@ private struct MoodlePDFReader: View {
     let checkboxDocument: PDFDocument?
     let markMode: Bool
     let markSize: CGFloat
+    var onTextMarkup: (([CampusTextMarkupEdit]) -> Void)? = nil
+    @StateObject private var marker = CampusSelectionMarker()
     @State private var document: PDFDocument?
     @State private var page = 1
     @State private var count = 0
@@ -2547,7 +2580,8 @@ private struct MoodlePDFReader: View {
                     }.padding(12).background(.bar)
                 }
                 MoodlePDFSurface(document: document, page: $page, selection: markup.editing || checkboxDocument != nil ? nil : target,
-                                 revision: targetRevision, markup: markup, markMode: markMode, markSize: markSize)
+                                 revision: targetRevision, markup: markup, markMode: markMode, markSize: markSize,
+                                 marker: marker, onTextMarkup: checkboxDocument == nil ? onTextMarkup : nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 HStack(spacing: 16) {
                     if checkboxDocument != nil {
@@ -2569,6 +2603,20 @@ private struct MoodlePDFReader: View {
                         Spacer()
                         Button { jump(selectedMatch + 1) } label: { Image(systemName: "chevron.down") }
                             .disabled(matches.isEmpty).accessibilityLabel("Next match")
+                    } else if marker.hasSelection {
+                        // Text is selected: mark it without leaving reading mode.
+                        ForEach(CampusTextMarkupKind.allCases, id: \.self) { kind in
+                            Button { marker.mark(kind) } label: { Label(kind.title, systemImage: kind.symbol) }
+                                .labelStyle(.iconOnly).accessibilityLabel(kind.title)
+                        }
+                        Spacer()
+                        Menu {
+                            Picker("Marker colour", selection: $marker.colorName) {
+                                ForEach(CampusMarkerColor.all) { value in Text(value.name).tag(value.name) }
+                            }
+                        } label: {
+                            Image(systemName: "circle.fill").foregroundStyle(Color(uiColor: marker.color.platformColor(for: .underline)))
+                        }.accessibilityLabel("Marker colour")
                     } else {
                         Text("Page \(page) of \(count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
@@ -2644,9 +2692,14 @@ private struct MoodlePDFSurface: UIViewRepresentable {
     let markup: CampusInlineMarkup
     let markMode: Bool
     let markSize: CGFloat
+    let marker: CampusSelectionMarker
+    let onTextMarkup: (([CampusTextMarkupEdit]) -> Void)?
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
     func makeUIView(context: Context) -> PDFView {
-        let view = PDFView()
+        let view = CampusReadingPDFView()
+        view.marker = marker
+        marker.view = view
+        marker.onEdits = onTextMarkup
         view.backgroundColor = .secondarySystemBackground
         view.pageOverlayViewProvider = markup
         context.coordinator.installMenu(on: view)
@@ -2667,10 +2720,19 @@ private struct MoodlePDFSurface: UIViewRepresentable {
                 coordinator?.parent.markup.focus(page: current)
             }
         }
+        context.coordinator.selectionObserver = NotificationCenter.default.addObserver(
+            forName: .PDFViewSelectionChanged, object: view, queue: .main
+        ) { [weak marker] _ in
+            MainActor.assumeIsolated { marker?.selectionChanged() }
+        }
         return view
     }
     func updateUIView(_ view: PDFView, context: Context) {
         context.coordinator.parent = self
+        marker.view = view
+        marker.onEdits = markup.editing || markMode ? nil : onTextMarkup
+        (view as? CampusReadingPDFView)?.marker = marker
+        context.coordinator.markupTap?.isEnabled = marker.enabled && !markup.editing && !markMode
         if view.document !== document {
             let oldPage = view.currentPage.flatMap { view.document?.index(for: $0) } ?? max(0, page - 1)
             let position = view.currentDestination?.point
@@ -2710,11 +2772,18 @@ private struct MoodlePDFSurface: UIViewRepresentable {
     static func dismantleUIView(_ view: PDFView, coordinator: Coordinator) {
         if let observer = coordinator.observer { NotificationCenter.default.removeObserver(observer) }
         coordinator.observer = nil
+        if let observer = coordinator.selectionObserver { NotificationCenter.default.removeObserver(observer) }
+        coordinator.selectionObserver = nil
         coordinator.uninstallMenu(from: view)
     }
     @MainActor final class Coordinator: NSObject, UIEditMenuInteractionDelegate, UIGestureRecognizerDelegate {
         var parent: MoodlePDFSurface
         var observer: NSObjectProtocol?
+        var selectionObserver: NSObjectProtocol?
+        weak var markupTap: UITapGestureRecognizer?
+        private var markupMenu: UIEditMenuInteraction?
+        private weak var tappedMark: PDFAnnotation?
+        private weak var tappedMarkPage: PDFPage?
         var appliedRevision = -1
         weak var pdfView: PDFView?
         weak var longPress: UILongPressGestureRecognizer?
@@ -2746,6 +2815,16 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             tick.isEnabled = parent.markMode
             view.addGestureRecognizer(tick)
             tickGesture = tick
+            // In reading mode, tapping an existing highlight offers to remove it.
+            let removal = UIEditMenuInteraction(delegate: self)
+            view.addInteraction(removal)
+            markupMenu = removal
+            let markTap = UITapGestureRecognizer(target: self, action: #selector(markTapped(_:)))
+            markTap.cancelsTouchesInView = false
+            markTap.delegate = self
+            markTap.isEnabled = parent.marker.enabled && !parent.markup.editing && !parent.markMode
+            view.addGestureRecognizer(markTap)
+            markupTap = markTap
             // Fingers select, move and resize pasted images; the Pencil keeps drawing.
             let select = UITapGestureRecognizer(target: self, action: #selector(imageTapped(_:)))
             select.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.direct.rawValue)]
@@ -2761,6 +2840,17 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             drag.isEnabled = parent.markup.editing
             view.addGestureRecognizer(drag)
             imagePan = drag
+        }
+        @objc private func markTapped(_ gesture: UITapGestureRecognizer) {
+            guard gesture.state == .ended, let view = pdfView, !parent.markup.editing,
+                  view.currentSelection?.string?.isEmpty ?? true else { return }
+            let point = gesture.location(in: view)
+            guard let page = view.page(for: point, nearest: false) else { return }
+            let pagePoint = view.convert(point, to: page)
+            guard let mark = page.annotations.reversed().first(where: { CampusTextMarkupKind.of($0) != nil && $0.bounds.insetBy(dx: -2, dy: -2).contains(pagePoint) }) else { return }
+            tappedMark = mark
+            tappedMarkPage = page
+            markupMenu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
         }
         @objc private func imageTapped(_ gesture: UITapGestureRecognizer) {
             guard gesture.state == .ended, parent.markup.editing, !parent.markMode, let view = pdfView else { return }
@@ -2843,6 +2933,7 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             menu = nil; pdfView = nil; menuPage = nil
         }
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === markupTap { return !parent.markup.editing && parent.marker.enabled }
             guard parent.markup.editing, let view = pdfView else { return false }
             if gestureRecognizer === imagePan, let pan = gestureRecognizer as? UIPanGestureRecognizer {
                 // Use where the finger started, not where it is after the drag threshold.
@@ -2871,6 +2962,14 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             menu?.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: point))
         }
         func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration, suggestedActions: [UIMenuElement]) -> UIMenu? {
+            if interaction === markupMenu {
+                guard let mark = tappedMark, let page = tappedMarkPage, let kind = CampusTextMarkupKind.of(mark) else { return nil }
+                let marker = parent.marker
+                let title = kind == .highlight ? "Remove highlight" : kind == .underline ? "Remove underline" : "Remove strike-through"
+                return UIMenu(children: [UIAction(title: title, image: UIImage(systemName: "eraser"), attributes: .destructive) { _ in
+                    marker.remove(mark, on: page)
+                }])
+            }
             guard let page = menuPage, page.document === parent.markup.document else { return nil }
             let point = menuPoint
             let editor = parent.markup
@@ -2909,6 +3008,30 @@ private struct MoodlePDFSurface: UIViewRepresentable {
     }
 }
 
+
+extension CampusSelectionMarker {
+    func menu() -> UIMenu {
+        let actions = CampusTextMarkupKind.allCases.map { kind in
+            UIAction(title: kind.title, image: UIImage(systemName: kind.symbol)) { [weak self] _ in self?.mark(kind) }
+        }
+        let colors = CampusMarkerColor.all.map { value in
+            UIAction(title: value.name, image: UIImage(systemName: "circle.fill")?.withTintColor(value.platformColor(for: .underline), renderingMode: .alwaysOriginal),
+                     state: value.name == colorName ? .on : .off) { [weak self] _ in self?.colorName = value.name }
+        }
+        return UIMenu(title: "", options: .displayInline, children: actions + [UIMenu(title: "Marker colour", image: UIImage(systemName: "paintpalette"), children: colors)])
+    }
+}
+
+/// Adds Highlight, Underline and Strike through to the text selection menu.
+private final class CampusReadingPDFView: PDFView {
+    weak var marker: CampusSelectionMarker?
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard builder.system == .context, let marker, marker.enabled,
+              let text = currentSelection?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        builder.insertChild(marker.menu(), atStartOfMenu: .root)
+    }
+}
 
 // PDFKit owns page layout and zoom; PencilKit owns drawing tools. Only
 // our own editable stamps are removed from the working document.

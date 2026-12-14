@@ -1393,6 +1393,8 @@ struct MacMoodleWorkspace: View {
     @State private var checkboxDiscard = false
     @State private var checkboxReaderAnchor: URL?
     @State private var checkboxSavedURL: URL?
+    @State private var markQueue: [CampusTextMarkupEdit] = []
+    @State private var markSaving = false
     private var checkboxEditing: Bool { checkboxSession != nil }
     @State private var hideMaterialSidebar = false
     private let compactSidebarWidth: CGFloat = 300
@@ -2332,6 +2334,37 @@ struct MacMoodleWorkspace: View {
             endCheckboxEditing()
         } catch { checkboxError = error.localizedDescription }
     }
+    /// Saves highlights into the annotated version in the background while
+    /// the reader stays where it is. Marks made during a save are batched.
+    private func saveTextMarkup(_ edits: [CampusTextMarkupEdit]) {
+        markQueue.append(contentsOf: edits)
+        flushTextMarkup()
+    }
+    private func flushTextMarkup() {
+        guard !markSaving, !markQueue.isEmpty, checkboxSession == nil, let source = model.preview else { return }
+        let edits = markQueue
+        markQueue = []
+        markSaving = true
+        Task { @MainActor in
+            defer { markSaving = false; flushTextMarkup() }
+            do {
+                let session = try CampusMarkupSession.begin(source)
+                defer { session.cleanUp() }
+                let input = session.url
+                let output = input.deletingLastPathComponent().appendingPathComponent("Highlighted.pdf")
+                try await Task.detached(priority: .userInitiated) {
+                    try CampusTextMarkupEdit.apply(edits, source: input, target: output)
+                }.value
+                let saved = try session.save(output)
+                // Keep the same reader so the page and zoom stay where they are.
+                checkboxReaderAnchor = checkboxSavedURL == source.id ? checkboxReaderAnchor ?? source.id : source.id
+                checkboxSavedURL = saved.id
+                if model.preview?.id == source.id { model.preview = saved }
+            } catch {
+                checkboxError = "The highlight could not be saved: " + error.localizedDescription
+            }
+        }
+    }
     private var reader: some View {
         VStack(spacing: 0) {
             if let file = model.preview {
@@ -2382,7 +2415,8 @@ struct MacMoodleWorkspace: View {
                 Divider()
                 if file.url.pathExtension.lowercased() == "pdf" {
                     MoodlePDFReader(url: file.url, editingDocument: checkboxDocument,
-                                    markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize))
+                                    markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize),
+                                    onTextMarkup: checkboxEditing ? nil : { saveTextMarkup($0) })
                         .id(checkboxSavedURL == file.id ? checkboxReaderAnchor ?? file.id : file.id)
                 } else if CampusTextFile.isText(file.url) {
                     CampusTextDocumentView(url: file.url).id(file.id)
@@ -2510,6 +2544,8 @@ private struct MoodlePDFReader: View {
     let editingDocument: PDFDocument?
     let markMode: Bool
     let markSize: CGFloat
+    var onTextMarkup: (([CampusTextMarkupEdit]) -> Void)? = nil
+    @StateObject private var marker = CampusSelectionMarker()
     @State private var document: PDFDocument?
     @State private var page = 1
     @State private var count = 0
@@ -2545,7 +2581,8 @@ private struct MoodlePDFReader: View {
                     }.padding(12).background(.regularMaterial)
                 }
                 MoodlePDFSurface(document: document, page: $page, selection: target, revision: targetRevision,
-                                 markMode: markMode, markSize: markSize)
+                                 markMode: markMode, markSize: markSize,
+                                 marker: marker, onTextMarkup: editingDocument == nil ? onTextMarkup : nil)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 HStack(spacing: 16) {
                     if showSearch {
@@ -2559,6 +2596,15 @@ private struct MoodlePDFReader: View {
                         Spacer()
                         Button { jump(selectedMatch + 1) } label: { Image(systemName: "chevron.down") }
                             .disabled(matches.isEmpty).accessibilityLabel("Next match")
+                    } else if marker.hasSelection {
+                        // Text is selected: mark it without leaving reading mode.
+                        ForEach(CampusTextMarkupKind.allCases, id: \.self) { kind in
+                            Button { marker.mark(kind) } label: { Label(kind.title, systemImage: kind.symbol) }
+                        }
+                        Spacer()
+                        Picker("Colour", selection: $marker.colorName) {
+                            ForEach(CampusMarkerColor.all) { value in Text(value.name).tag(value.name) }
+                        }.frame(maxWidth: 160)
                     } else {
                         Text("Page \(page) of \(count)").font(.subheadline.monospacedDigit()).foregroundStyle(.secondary)
                         Spacer()
@@ -2620,6 +2666,53 @@ private struct MoodlePDFReader: View {
     }
 }
 
+/// Runs a closure from an AppKit menu item.
+private final class CampusMenuAction: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func perform(_ sender: Any?) { run() }
+    static func item(_ title: String, symbol: String? = nil, _ run: @escaping () -> Void) -> NSMenuItem {
+        let action = CampusMenuAction(run)
+        let item = NSMenuItem(title: title, action: #selector(perform(_:)), keyEquivalent: "")
+        item.target = action
+        item.representedObject = action   // keeps the target alive
+        if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+        return item
+    }
+}
+
+/// Adds Highlight, Underline, Strike through and Remove to the right-click menu.
+private final class CampusReadingPDFView: PDFView {
+    weak var marker: CampusSelectionMarker?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        guard let marker, marker.enabled else { return menu }
+        var items: [NSMenuItem] = []
+        let point = convert(event.locationInWindow, from: nil)
+        if let text = currentSelection?.string, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            for kind in CampusTextMarkupKind.allCases {
+                items.append(CampusMenuAction.item(kind.title, symbol: kind.symbol) { [weak marker] in marker?.mark(kind) })
+            }
+            let colors = NSMenu()
+            for value in CampusMarkerColor.all {
+                let item = CampusMenuAction.item(value.name) { [weak marker] in marker?.colorName = value.name }
+                item.state = value.name == marker.colorName ? .on : .off
+                colors.addItem(item)
+            }
+            let colorItem = NSMenuItem(title: "Marker colour", action: nil, keyEquivalent: "")
+            colorItem.submenu = colors
+            items.append(colorItem)
+        } else if let hit = marker.mark(at: point), let kind = CampusTextMarkupKind.of(hit.0) {
+            let mark = hit.0, page = hit.1
+            items.append(CampusMenuAction.item(kind.removeTitle, symbol: "eraser") { [weak marker] in marker?.remove(mark, on: page) })
+        }
+        guard !items.isEmpty else { return menu }
+        items.append(.separator())
+        for (offset, item) in items.enumerated() { menu.insertItem(item, at: offset) }
+        return menu
+    }
+}
+
 private struct MoodlePDFSurface: NSViewRepresentable {
     let document: PDFDocument
     @Binding var page: Int
@@ -2627,9 +2720,19 @@ private struct MoodlePDFSurface: NSViewRepresentable {
     let revision: Int
     let markMode: Bool
     let markSize: CGFloat
+    let marker: CampusSelectionMarker
+    let onTextMarkup: (([CampusTextMarkupEdit]) -> Void)?
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
     func makeNSView(context: Context) -> PDFView {
-        let view = PDFView()
+        let view = CampusReadingPDFView()
+        view.marker = marker
+        marker.view = view
+        marker.onEdits = markMode ? nil : onTextMarkup
+        context.coordinator.selectionObserver = NotificationCenter.default.addObserver(
+            forName: .PDFViewSelectionChanged, object: view, queue: .main
+        ) { [weak marker] _ in
+            MainActor.assumeIsolated { marker?.selectionChanged() }
+        }
         view.backgroundColor = .windowBackgroundColor
         view.document = document
         view.displayMode = .singlePageContinuous
@@ -2652,6 +2755,9 @@ private struct MoodlePDFSurface: NSViewRepresentable {
     }
     func updateNSView(_ view: PDFView, context: Context) {
         context.coordinator.parent = self
+        marker.view = view
+        marker.onEdits = markMode ? nil : onTextMarkup
+        (view as? CampusReadingPDFView)?.marker = marker
         context.coordinator.tickGesture?.isEnabled = markMode
         if view.document !== document {
             let oldIndex = view.currentPage.flatMap { view.document?.index(for: $0) } ?? max(0, page - 1)
@@ -2682,10 +2788,13 @@ private struct MoodlePDFSurface: NSViewRepresentable {
     static func dismantleNSView(_ view: PDFView, coordinator: Coordinator) {
         if let observer = coordinator.observer { NotificationCenter.default.removeObserver(observer) }
         coordinator.observer = nil
+        if let observer = coordinator.selectionObserver { NotificationCenter.default.removeObserver(observer) }
+        coordinator.selectionObserver = nil
     }
     @MainActor final class Coordinator: NSObject {
         var parent: MoodlePDFSurface
         var observer: NSObjectProtocol?
+        var selectionObserver: NSObjectProtocol?
         var appliedRevision = -1
         weak var pdfView: PDFView?
         weak var tickGesture: NSClickGestureRecognizer?

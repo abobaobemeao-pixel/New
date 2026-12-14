@@ -141,3 +141,10 @@ Plain-text files now open in a built-in viewer on iPhone, iPad and Mac. This cov
 - Encoding is detected (UTF-8, UTF-16 with byte-order mark, or Windows Latin-1), and saving keeps the encoding.
 - Files of external courses can be edited (pencil button). Changes save when you tap Save or Done, or when you close the file. A saved change counts as a change to the file, so it syncs if the course syncs. Files up to 5 MB can be edited; files up to 20 MB open read-only, and longer files show their first 20 MB.
 - Moodle downloads and files imported into Moodle courses open read-only.
+
+## Highlighting text in PDFs (`wifi-sync` branch)
+Select text in any PDF while reading, then choose Highlight, Underline or Strike through. The actions are in the text menu (iPhone/iPad), the right-click menu (Mac), and the bar at the bottom of the reader while text is selected. A colour menu offers yellow, green, blue, pink and orange, and remembers your choice.
+- You stay in reading mode. The mark appears at once and is saved in the background into the annotated version of the PDF, which is created if you were reading the original. Several marks made in quick succession are saved together.
+- Marks are standard PDF annotations, so GoodNotes, Preview and other PDF apps show them, and they sync like other annotated PDFs.
+- Tap a mark (iPhone/iPad) or right-click it (Mac) to remove it.
+- While drawing with the Pencil or filling in a form, the usual tools apply instead.

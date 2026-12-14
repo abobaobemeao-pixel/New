@@ -1,0 +1,165 @@
+// Highlight, underline and strike-through on selected PDF text, for the
+// iOS and macOS readers (this file is identical in both targets).
+//
+// Marks are standard PDF markup annotations, so GoodNotes, Preview and other
+// readers show them too. They appear on the page at once and are then saved
+// into the annotated version in the background; the reader stays in reading mode.
+
+import Foundation
+import PDFKit
+#if os(iOS)
+import UIKit
+typealias CampusPlatformColor = UIColor
+#else
+import AppKit
+typealias CampusPlatformColor = NSColor
+#endif
+
+enum CampusTextMarkupKind: String, Sendable, CaseIterable {
+    case highlight, underline, strikeOut
+    var subtype: PDFAnnotationSubtype {
+        switch self {
+        case .highlight: return .highlight
+        case .underline: return .underline
+        case .strikeOut: return .strikeOut
+        }
+    }
+    var title: String {
+        switch self {
+        case .highlight: return "Highlight"
+        case .underline: return "Underline"
+        case .strikeOut: return "Strike through"
+        }
+    }
+    var removeTitle: String {
+        switch self {
+        case .highlight: return "Remove highlight"
+        case .underline: return "Remove underline"
+        case .strikeOut: return "Remove strike-through"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .highlight: return "highlighter"
+        case .underline: return "underline"
+        case .strikeOut: return "strikethrough"
+        }
+    }
+    private static func clean(_ value: String) -> String {
+        value.trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased()
+    }
+    static func of(_ annotation: PDFAnnotation) -> CampusTextMarkupKind? {
+        let type = clean(annotation.type ?? "")
+        return allCases.first { clean($0.subtype.rawValue) == type }
+    }
+}
+
+struct CampusMarkerColor: Sendable, Identifiable {
+    let name: String
+    let red: CGFloat, green: CGFloat, blue: CGFloat
+    var id: String { name }
+    static let all = [
+        CampusMarkerColor(name: "Yellow", red: 1.00, green: 0.86, blue: 0.20),
+        CampusMarkerColor(name: "Green", red: 0.45, green: 0.86, blue: 0.40),
+        CampusMarkerColor(name: "Blue", red: 0.40, green: 0.70, blue: 1.00),
+        CampusMarkerColor(name: "Pink", red: 1.00, green: 0.50, blue: 0.72),
+        CampusMarkerColor(name: "Orange", red: 1.00, green: 0.62, blue: 0.22)
+    ]
+    func platformColor(for kind: CampusTextMarkupKind) -> CampusPlatformColor {
+        CampusPlatformColor(red: red, green: green, blue: blue, alpha: kind == .highlight ? 0.5 : 1)
+    }
+}
+
+/// One change to save into the annotated PDF.
+struct CampusTextMarkupEdit: Sendable {
+    enum Action: Sendable {
+        case add(CampusTextMarkupKind, CGRect, CampusMarkerColor)
+        case remove(CampusTextMarkupKind, CGRect)
+    }
+    let page: Int
+    let action: Action
+
+    static func annotation(_ kind: CampusTextMarkupKind, _ rect: CGRect, _ color: CampusMarkerColor) -> PDFAnnotation {
+        let annotation = PDFAnnotation(bounds: rect, forType: kind.subtype, withProperties: nil)
+        annotation.color = color.platformColor(for: kind)
+        return annotation
+    }
+    static func matches(_ annotation: PDFAnnotation, _ kind: CampusTextMarkupKind, _ rect: CGRect) -> Bool {
+        guard CampusTextMarkupKind.of(annotation) == kind else { return false }
+        let b = annotation.bounds
+        return abs(b.minX - rect.minX) < 1 && abs(b.minY - rect.minY) < 1 && abs(b.width - rect.width) < 1 && abs(b.height - rect.height) < 1
+    }
+    /// Applies the edits to a copy of the PDF. Runs off the main thread on a
+    /// document that nothing else uses.
+    static func apply(_ edits: [CampusTextMarkupEdit], source: URL, target: URL) throws {
+        guard let document = PDFDocument(url: source), !document.isLocked, document.pageCount > 0 else {
+            throw NSError(domain: "CampusStream.Highlight", code: 1, userInfo: [NSLocalizedDescriptionKey: "This PDF could not be opened for highlighting."])
+        }
+        for edit in edits {
+            guard let page = document.page(at: edit.page) else { continue }
+            switch edit.action {
+            case .add(let kind, let rect, let color):
+                page.addAnnotation(annotation(kind, rect, color))
+            case .remove(let kind, let rect):
+                if let existing = page.annotations.first(where: { matches($0, kind, rect) }) { page.removeAnnotation(existing) }
+            }
+        }
+        guard document.write(to: target) else {
+            throw NSError(domain: "CampusStream.Highlight", code: 2, userInfo: [NSLocalizedDescriptionKey: "Could not save the highlighted PDF."])
+        }
+    }
+}
+
+/// Connects the reader's buttons and the text menu to the PDF view.
+@MainActor final class CampusSelectionMarker: ObservableObject {
+    @Published private(set) var hasSelection = false
+    @Published var colorName = UserDefaults.standard.string(forKey: "CampusMarker.color") ?? "Yellow" {
+        didSet { UserDefaults.standard.set(colorName, forKey: "CampusMarker.color") }
+    }
+    weak var view: PDFView?
+    var onEdits: (([CampusTextMarkupEdit]) -> Void)? {
+        // Set during view updates, so publish the change afterwards.
+        didSet { if (oldValue == nil) != (onEdits == nil) { DispatchQueue.main.async { [weak self] in self?.selectionChanged() } } }
+    }
+    var enabled: Bool { onEdits != nil }
+    var color: CampusMarkerColor { CampusMarkerColor.all.first { $0.name == colorName } ?? CampusMarkerColor.all[0] }
+
+    func selectionChanged() {
+        let text = view?.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let value = enabled && !text.isEmpty
+        if value != hasSelection { hasSelection = value }
+    }
+    /// Marks the selected text line by line, shows it at once and hands the
+    /// change over for saving.
+    func mark(_ kind: CampusTextMarkupKind) {
+        guard let onEdits, let view, let document = view.document, let selection = view.currentSelection else { return }
+        let color = color
+        var edits: [CampusTextMarkupEdit] = []
+        for line in selection.selectionsByLine() {
+            for page in line.pages where page.document === document {
+                let rect = line.bounds(for: page)
+                guard rect.width > 0.5, rect.height > 0.5, rect.width.isFinite, rect.height.isFinite else { continue }
+                page.addAnnotation(CampusTextMarkupEdit.annotation(kind, rect, color))
+                edits.append(CampusTextMarkupEdit(page: document.index(for: page), action: .add(kind, rect, color)))
+            }
+        }
+        view.clearSelection()
+        selectionChanged()
+        if !edits.isEmpty { onEdits(edits) }
+    }
+    /// The topmost mark at a point in view coordinates.
+    func mark(at point: CGPoint) -> (PDFAnnotation, PDFPage)? {
+        guard let view, let page = view.page(for: point, nearest: false) else { return nil }
+        let pagePoint = view.convert(point, to: page)
+        guard let mark = page.annotations.reversed().first(where: {
+            CampusTextMarkupKind.of($0) != nil && $0.bounds.insetBy(dx: -2, dy: -2).contains(pagePoint)
+        }) else { return nil }
+        return (mark, page)
+    }
+    func remove(_ annotation: PDFAnnotation, on page: PDFPage) {
+        guard let onEdits, let kind = CampusTextMarkupKind.of(annotation), let document = page.document else { return }
+        let rect = annotation.bounds
+        page.removeAnnotation(annotation)
+        onEdits([CampusTextMarkupEdit(page: document.index(for: page), action: .remove(kind, rect))])
+    }
+}

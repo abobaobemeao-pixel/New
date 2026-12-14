@@ -61,7 +61,7 @@ enum CampusSyncName {
         guard let bits = UInt64(stamp, radix: 16) else { return nil }
         let date = Double(bitPattern: bits)
         guard date.isFinite else { return nil }
-        return (doc + "-" + kind + "-" + ext, CampusSyncRevision(date: date, digest: String(digest)))
+        return (String(doc) + "-" + kind + "-" + ext, CampusSyncRevision(date: date, digest: String(digest)))
     }
 
     /// Newest envelope per slot. Outbox wins ties, as in the USB helper.
@@ -80,7 +80,7 @@ enum CampusSyncName {
 
     /// Names the peer has that are newer than (or missing from) the local spool.
     static func wanted(local: [String: CampusSyncEntry], peer: [String]) -> [String] {
-        newest(peer.map { (folder: "outbox", name: $0) }).values.compactMap { remote in
+        newest(peer.map { (folder: "outbox", name: $0) }).values.compactMap { (remote: CampusSyncEntry) -> String? in
             if let mine = local[remote.slot], !(mine.revision < remote.revision) { return nil }
             return remote.name
         }.sorted()
@@ -386,7 +386,7 @@ final class CampusWiFiSession: @unchecked Sendable {
         try await ready()
         var outcome = Outcome()
         let local = CampusSyncSpool.inventory()
-        let hello = try JSONSerialization.data(withJSONObject: ["v": 1, "d": deviceID, "n": deviceName])
+        let hello = try JSONSerialization.data(withJSONObject: ["v": 1, "d": deviceID, "n": deviceName] as [String: Any])
         try await send(.hello, hello)
         try await send(.inventory, try JSONSerialization.data(withJSONObject: local.values.map(\.name).sorted()))
 
@@ -760,14 +760,12 @@ final class CampusWiFiSession: @unchecked Sendable {
         let background = CampusBackgroundTask()
         background.begin { session.cancel() }
         #endif
-        Task.detached { [weak self] in
+        Task.detached { [self] in
             let result = await session.run()
-            await MainActor.run {
-                self?.finished(key, session: session, result: result)
-                #if os(iOS)
-                background.end()
-                #endif
-            }
+            await self.finished(key, session: session, result: result)
+            #if os(iOS)
+            await background.end()
+            #endif
         }
     }
 
@@ -862,7 +860,7 @@ final class CampusBackgroundTask: @unchecked Sendable {
                     ForEach(sync.peers) { peer in
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
-                                Image(systemName: peer.nearby ? "wifi" : "wifi.slash").foregroundStyle(peer.nearby ? .green : .secondary)
+                                Image(systemName: peer.nearby ? "wifi" : "wifi.slash").foregroundStyle(peer.nearby ? Color.green : Color.secondary)
                                 Text(peer.name + " · " + String(peer.id.prefix(4)))
                             }
                             Text(peer.detail + (peer.lastSync.map { " · " + $0.formatted(date: .omitted, time: .shortened) } ?? ""))

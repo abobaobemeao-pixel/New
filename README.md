@@ -100,7 +100,7 @@ Moodle Page resources expand inline like folders. The authenticated worker extra
 ## Wi-Fi sync (experimental, `wifi-sync` branch)
 Your iPhone, iPad and Mac can now sync directly over Wi-Fi as well as over USB. Wi-Fi sync moves the same things as USB sync: study notes, annotated PDFs, personal files and folders, reading progress, lecture notes and bookmarks.
 
-Setup: open GoodNotes & study notes, then go to Wi-Fi synchronization. Tap Create a pairing code on one device, and enter that code on each of your other devices. Allow Local Network access when asked. After that, paired devices find each other automatically and sync every 15–30 seconds while CampusStream is open, or straight away when you tap Sync now.
+Setup: open GoodNotes & study notes, then go to Wi-Fi synchronization. Tap Create a pairing code on one device, and enter that code on each of your other devices. Allow Local Network access when asked. After that, paired devices find each other automatically and sync about every 30 seconds while CampusStream is open, or straight away when you tap Sync now.
 
 How it works:
 - Devices find each other with Bonjour (`_campusstream._tcp`) on the same network. Apple's direct device-to-device Wi-Fi is also allowed, so sync can work where the network blocks devices from reaching each other (eduroam, hotel Wi-Fi).

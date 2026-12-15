@@ -2888,6 +2888,11 @@ private struct MoodlePDFSurface: UIViewRepresentable {
             let position = view.currentDestination?.point
             let zoom = view.scaleFactor
             let wasAuto = view.autoScales
+            // The same pages in a new copy (Markup's working copy, a saved
+            // version): keep the exact scroll position, not just the page.
+            let scroll = Self.scrollView(of: view)
+            let samePages = view.document.map { $0.pageCount == document.pageCount } ?? false
+            let kept = samePages ? scroll.map { ($0.contentOffset, $0.zoomScale) } : nil
             view.document = document
             view.autoScales = wasAuto
             if !wasAuto && zoom.isFinite { view.scaleFactor = min(view.maxScaleFactor, max(view.minScaleFactor, zoom)) }
@@ -2896,6 +2901,7 @@ private struct MoodlePDFSurface: UIViewRepresentable {
                     view.go(to: PDFDestination(page: destination, at: position))
                 } else { view.go(to: destination) }
             }
+            if let kept { context.coordinator.holdScroll(view, offset: kept.0, zoom: kept.1) }
             context.coordinator.appliedRevision = -1
             marker.refreshBookmarks()
         }
@@ -2928,7 +2934,34 @@ private struct MoodlePDFSurface: UIViewRepresentable {
         coordinator.selectionObserver = nil
         coordinator.uninstallMenu(from: view)
     }
+    static func scrollView(of view: UIView) -> UIScrollView? {
+        for sub in view.subviews {
+            if let scroll = sub as? UIScrollView { return scroll }
+            if let scroll = scrollView(of: sub) { return scroll }
+        }
+        return nil
+    }
     @MainActor final class Coordinator: NSObject, UIEditMenuInteractionDelegate, UIGestureRecognizerDelegate {
+        private var holdToken: UUID?
+        /// Puts the page back where it was while PDFKit and the Pencil
+        /// toolbar settle their layout. Stops as soon as you touch the page.
+        func holdScroll(_ view: PDFView, offset: CGPoint, zoom: CGFloat) {
+            let token = UUID()
+            holdToken = token
+            view.layoutIfNeeded()
+            for delay in [0.0, 0.05, 0.15, 0.35, 0.7] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self, weak view] in
+                    guard let self, self.holdToken == token, let view,
+                          let scroll = MoodlePDFSurface.scrollView(of: view) else { return }
+                    if scroll.isTracking || scroll.isDragging || scroll.isDecelerating || scroll.isZooming {
+                        self.holdToken = nil
+                        return
+                    }
+                    guard abs(scroll.zoomScale - zoom) < 0.0001, scroll.contentOffset != offset else { return }
+                    scroll.setContentOffset(offset, animated: false)
+                }
+            }
+        }
         var parent: MoodlePDFSurface
         var observer: NSObjectProtocol?
         var selectionObserver: NSObjectProtocol?

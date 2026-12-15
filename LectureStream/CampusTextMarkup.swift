@@ -255,8 +255,22 @@ struct CampusTextMarkupEdit: Sendable {
     func applyPendingPage() {
         guard let index = pendingPage, let view, let document = view.document, let page = document.page(at: min(index, max(0, document.pageCount - 1))) else { return }
         pendingPage = nil
-        // Wait for the first layout, or PDFKit snaps back to the first page.
-        DispatchQueue.main.async { [weak view] in view?.go(to: page) }
+        // A reader that is still sliding onto the screen has no size yet and
+        // PDFKit ignores go(to:), then lays out at page 1. Try again until
+        // the page is shown, for up to about a second.
+        jump(view, to: page, attempt: 0)
+    }
+    private func jump(_ view: PDFView, to page: PDFPage, attempt: Int) {
+        let delays = [0.0, 0.1, 0.25, 0.45, 0.7, 1.0]
+        guard attempt < delays.count else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + delays[attempt]) { [weak self, weak view] in
+            guard let self, let view, page.document === view.document else { return }
+            if view.bounds.width > 1, view.bounds.height > 1 {
+                if view.currentPage === page && attempt > 1 { return }
+                view.go(to: page)
+            }
+            self.jump(view, to: page, attempt: attempt + 1)
+        }
     }
 
     func remove(_ annotation: PDFAnnotation, on page: PDFPage) {

@@ -2729,12 +2729,20 @@ private struct MoodlePDFReader: View {
                             .disabled(matches.isEmpty).accessibilityLabel("Next match")
                     } else if marker.hasSelection {
                         // Text is selected: mark it without leaving reading mode.
+                        // ⌃A highlight, ⌃S underline, ⌃D strike through, ⌃F remove:
+                        // the same keys on English and German keyboards.
                         ForEach(CampusTextMarkupKind.allCases, id: \.self) { kind in
+                            let key: KeyEquivalent = kind == .highlight ? "a" : kind == .underline ? "s" : "d"
                             Button { marker.mark(kind) } label: { Label(kind.title, systemImage: kind.symbol) }
+                                .keyboardShortcut(key, modifiers: .control)
+                                .help(kind.title + " (⌃" + String(key.character).uppercased() + ")")
                         }
-                        if marker.selectionHasMarks {
-                            Button(role: .destructive) { marker.removeMarksInSelection() } label: { Label("Remove marks", systemImage: "eraser") }
-                        }
+                        Button(role: .destructive) { marker.removeMarksInSelection() } label: { Label("Remove marks", systemImage: "eraser") }
+                            .keyboardShortcut("f", modifiers: .control)
+                            .help("Remove marks (⌃F)")
+                            .opacity(marker.selectionHasMarks ? 1 : 0)
+                            .disabled(!marker.selectionHasMarks)
+                            .accessibilityHidden(!marker.selectionHasMarks)
                         Spacer()
                         Picker("Colour", selection: $marker.colorName) {
                             ForEach(CampusMarkerColor.all) { value in Text(value.name).tag(value.name) }

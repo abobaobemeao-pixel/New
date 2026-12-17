@@ -2903,7 +2903,7 @@ private struct MoodlePDFReader: View {
             count = loaded?.pageCount ?? 0
             matches = []; target = nil; query = ""; targetRevision += 1
         }
-        .modifier(CampusReaderStudySheets(url: url, page: page, marker: marker, groups: markGroups, showingMarks: $showingMarks))
+        .modifier(CampusReaderStudySheets(url: url, page: page, marker: marker, groups: $markGroups, showingMarks: $showingMarks))
         .onChange(of: markup.editing) { _, editing in
             if editing {
                 searchFocused = false; showSearch = false
@@ -3941,7 +3941,7 @@ private struct CampusReaderStudySheets: ViewModifier {
     let url: URL
     let page: Int
     @ObservedObject var marker: CampusSelectionMarker
-    let groups: [CampusMarkGroup]?
+    @Binding var groups: [CampusMarkGroup]?
     @Binding var showingMarks: Bool
     private var namingBookmark: Binding<Bool> {
         Binding(get: { marker.bookmarkNamePage != nil }, set: { if !$0 { marker.bookmarkNamePage = nil } })
@@ -3952,10 +3952,12 @@ private struct CampusReaderStudySheets: ViewModifier {
     func body(content: Content) -> some View {
         content
             .sheet(isPresented: $showingMarks) {
-                CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: groups, renameBookmark: { entry in
-                    showingMarks = false
-                    // Ask for the name once the list has closed.
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { marker.beginBookmarkName(page: entry.page) }
+                CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: groups, renameBookmark: { entry, name in
+                    marker.renameBookmark(page: entry.page, title: name)
+                    // Show the new name in the open list.
+                    if let document = marker.view?.document, let current = groups {
+                        groups = current.map { CampusMarkGroup(title: $0.title, url: $0.url, entries: CampusStudyScan.entries(in: document)) }
+                    }
                 }) { _, entry in
                     showingMarks = false
                     marker.go(toPage: entry.page)

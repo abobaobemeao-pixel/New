@@ -197,11 +197,18 @@ enum CampusStudyScan {
     /// nil while scanning.
     let groups: [CampusMarkGroup]?
     /// Offered on bookmarks when the PDF is open (the reader's own list).
-    var renameBookmark: ((CampusMarkEntry) -> Void)? = nil
+    /// Receives the bookmark and its new name; the list stays open.
+    var renameBookmark: ((CampusMarkEntry, String) -> Void)? = nil
     let select: (CampusMarkGroup, CampusMarkEntry) -> Void
     let close: () -> Void
     @State private var export: URL?
     @State private var filter = 0
+    @State private var renaming: CampusMarkEntry?
+    @State private var newName = ""
+    private func beginRename(_ entry: CampusMarkEntry) {
+        newName = entry.text.isEmpty ? "Page \(entry.page + 1)" : entry.text
+        renaming = entry
+    }
 
     private func visible(_ entries: [CampusMarkEntry]) -> [CampusMarkEntry] {
         entries.filter { entry in
@@ -244,13 +251,13 @@ enum CampusStudyScan {
                                         }.contentShape(Rectangle())
                                     }.buttonStyle(.plain)
                                     .contextMenu {
-                                        if case .bookmark = entry.kind, let renameBookmark {
-                                            Button { renameBookmark(entry) } label: { Label("Rename bookmark…", systemImage: "pencil") }
+                                        if case .bookmark = entry.kind, renameBookmark != nil {
+                                            Button { beginRename(entry) } label: { Label("Rename bookmark…", systemImage: "pencil") }
                                         }
                                     }
                                     .swipeActions(edge: .trailing) {
-                                        if case .bookmark = entry.kind, let renameBookmark {
-                                            Button { renameBookmark(entry) } label: { Label("Rename", systemImage: "pencil") }.tint(.orange)
+                                        if case .bookmark = entry.kind, renameBookmark != nil {
+                                            Button { beginRename(entry) } label: { Label("Rename", systemImage: "pencil") }.tint(.orange)
                                         }
                                     }
                                 }
@@ -265,6 +272,14 @@ enum CampusStudyScan {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
+            .alert("Bookmark name", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+                TextField("Name", text: $newName)
+                Button("Save") {
+                    if let entry = renaming { renameBookmark?(entry, newName) }
+                    renaming = nil
+                }
+                Button("Cancel", role: .cancel) { renaming = nil }
+            } message: { Text("The name is saved in the PDF.") }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Done", action: close) }
                 ToolbarItem(placement: .primaryAction) {

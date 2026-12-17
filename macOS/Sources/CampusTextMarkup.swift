@@ -255,6 +255,12 @@ struct CampusTextMarkupEdit: Sendable {
         bookmarkName = CampusBookmarks.list(document).first { $0.page == index }?.title ?? "Page \(index + 1)"
         bookmarkNamePage = index
     }
+    /// Names (or renames) the bookmark of a page directly.
+    func renameBookmark(page index: Int, title: String) {
+        bookmarkNamePage = index
+        bookmarkName = title
+        saveBookmarkName()
+    }
     /// Adds the bookmark, or renames it, with the name typed.
     func saveBookmarkName() {
         guard let index = bookmarkNamePage, let onEdits, let document = view?.document else { bookmarkNamePage = nil; return }

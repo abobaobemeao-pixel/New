@@ -35,6 +35,9 @@ private enum Destination: String, CaseIterable, Identifiable {
 }
 struct DesktopRoot: View {
     @EnvironmentObject private var store: Store
+    @AppStorage("CampusMacReaderFocus") private var readerFocus = false
+    /// "Hide bars" while a lecture plays: only the lecture page is shown.
+    private var lectureFocus: Bool { readerFocus && store.player != nil }
     @EnvironmentObject private var downloads: DownloadStore
     @StateObject private var playback = NativePlayback()
     @ObservedObject private var workspace = LectureWorkspace.shared
@@ -103,6 +106,7 @@ struct DesktopRoot: View {
     }
     private var lectureDetail: some View {
         VStack(spacing: 0) {
+            if !lectureFocus {
             HStack {
                 Button { showLectureSidebar.toggle() } label: {
                     Label(showLectureSidebar ? "Hide lecture list" : "Show lecture list", systemImage: "sidebar.left")
@@ -110,8 +114,9 @@ struct DesktopRoot: View {
                 Spacer()
             }.padding(.horizontal, 12).padding(.vertical, 6)
             Divider()
+            }
             HStack(spacing: 0) {
-                if showLectureSidebar || store.player == nil {
+                if !lectureFocus && (showLectureSidebar || store.player == nil) {
                     browser.frame(width: 310)
                     Divider()
                 }
@@ -339,6 +344,7 @@ private struct LectureTile: View {
 }
 private struct DesktopPlayer: View {
     @EnvironmentObject private var store: Store
+    @AppStorage("CampusMacReaderFocus") private var readerFocus = false
     @EnvironmentObject private var downloads: DownloadStore
     let video: Video
     @ObservedObject var playback: NativePlayback
@@ -365,7 +371,7 @@ private struct DesktopPlayer: View {
             let automatic = min(geometry.size.width * 9 / 16, geometry.size.height * 0.75)
             let height = max(200, min(storedVideoHeight > 0 ? CGFloat(storedVideoHeight) : automatic, limit))
             VStack(spacing: 0) {
-                playerHeader
+                if !readerFocus { playerHeader }
                 ScrollView {
                     VStack(spacing: 0) {
                         videoArea.frame(height: height)
@@ -625,11 +631,30 @@ private struct MacCampusRoot: View {
     @State private var openedLive = false
     @State private var openedMoodle = false
     @StateObject private var moodle = MoodleBrowserModel()
-    /// Set from the PDF reader's "Hide bars" button (Moodle area only).
+    /// "Hide bars" in the window toolbar: while reading a PDF in Moodle or
+    /// watching a lecture, everything above the content is hidden.
     @AppStorage("CampusMacReaderFocus") private var readerFocus = false
-    private var barHidden: Bool { readerFocus && area == .moodle && moodle.preview != nil }
+    @EnvironmentObject private var store: Store
+    private var focusAvailable: Bool { (area == .moodle && moodle.preview != nil) || (area == .live && store.player != nil) }
+    private var barHidden: Bool { readerFocus && focusAvailable }
 
     var body: some View {
+        rootContent
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { readerFocus.toggle() }
+                    } label: {
+                        Label(readerFocus ? "Show bars" : "Hide bars",
+                              systemImage: readerFocus ? "rectangle.topthird.inset.filled" : "rectangle.expand.vertical")
+                    }
+                    .keyboardShortcut("b", modifiers: [.command, .shift])
+                    .disabled(!focusAvailable)
+                    .help(readerFocus ? "Show the bars again (⇧⌘B)" : "Hide the bars above the PDF or lecture (⇧⌘B)")
+                }
+            }
+    }
+    private var rootContent: some View {
         VStack(spacing: 0) {
             if !barHidden {
             HStack {

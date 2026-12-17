@@ -1405,7 +1405,8 @@ struct MacMoodleWorkspace: View {
     @State private var offlineMode = false
     @State private var showExternal = false
     @State private var externalStart: UUID?
-    /// Hides the CampusStream and Moodle bars while a PDF is open.
+    /// Set by the window toolbar's "Hide bars" button: while a PDF is open,
+    /// the CampusStream bar, the Moodle toolbar and the PDF header are hidden.
     @AppStorage("CampusMacReaderFocus") private var readerFocus = false
     @State private var materialQuery = ""
     @State private var materialEverywhere = false
@@ -2661,6 +2662,7 @@ struct MacMoodleWorkspace: View {
     private var reader: some View {
         VStack(spacing: 0) {
             if let file = model.preview {
+                if !readerFocus {
                 HStack {
                     Button {
                         if hideMaterialSidebar {
@@ -2671,12 +2673,6 @@ struct MacMoodleWorkspace: View {
                     } label: {
                         Image(systemName: "sidebar.left")
                     }.help(hideMaterialSidebar ? "Show course sidebar" : "Hide course sidebar").disabled(checkboxEditing)
-                    Button {
-                        withAnimation(.easeOut(duration: 0.18)) { readerFocus.toggle() }
-                    } label: {
-                        Image(systemName: readerFocus ? "rectangle.topthird.inset.filled" : "rectangle.expand.vertical")
-                    }.help(readerFocus ? "Show the CampusStream and Moodle bars (⇧⌘B)" : "Hide the CampusStream and Moodle bars (⇧⌘B)")
-                        .keyboardShortcut("b", modifiers: [.command, .shift])
                     Image(systemName: "doc.richtext").foregroundStyle(.secondary)
                     Text(file.readerTitle).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()
@@ -2712,6 +2708,7 @@ struct MacMoodleWorkspace: View {
                     }
                 }.padding(12)
                 Divider()
+                }
                 if file.url.pathExtension.lowercased() == "pdf" {
                     MoodlePDFReader(url: file.url, editingDocument: checkboxDocument,
                                     markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize),

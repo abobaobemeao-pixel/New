@@ -983,6 +983,8 @@ private enum ExternalSync {
 @MainActor struct ExternalCoursesView: View {
     var onOpen: (MoodleFile) -> Void
     var onClose: () -> Void
+    /// A course to show straight away (from the Featured section).
+    var initialCourse: UUID? = nil
     @StateObject private var library = ExternalCourseLibrary.shared
     @ObservedObject private var readingProgress = CampusProgress.shared
     @State private var selection: UUID?
@@ -1008,6 +1010,7 @@ private enum ExternalSync {
     @State private var showingMarks = false
     @State private var markGroups: [CampusMarkGroup]?
     @State private var markFiles: [String: MoodleFile] = [:]
+    @ObservedObject private var courseFlags = CampusCourseFlags.shared
 
     /// What the file picker is open for.
     private enum Picking: Identifiable, Equatable {
@@ -1048,6 +1051,38 @@ private enum ExternalSync {
             (uncategorized ? course.category == nil : category == nil || course.category == category) &&
             (search.isEmpty || course.title.localizedCaseInsensitiveContains(search))
         }.sorted { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+    }
+    @ViewBuilder private func courseRow(_ course: ExternalCourse) -> some View {
+        Button {
+            selection = course.id; search = ""; expanded = []; exported = nil
+        } label: {
+            HStack {
+                Image(systemName: "folder.fill").foregroundStyle(Color.orange)
+                VStack(alignment: .leading) {
+                    Text(course.title).font(.headline).foregroundStyle(.primary)
+                    Text((library.index.categories.first { $0.id == course.category }?.name ?? "Uncategorized") + (course.syncs ? " · Synced" : ""))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain)
+        .contextMenu {
+            let featured = courseFlags.isFeatured(CampusCourseFlags.key(external: course.id))
+            Button(featured ? "Remove from Featured" : "Feature course") {
+                courseFlags.setFeatured(CampusCourseFlags.key(external: course.id), !featured)
+            }
+            Button("Rename") { newTitle = course.title; renameCourse = course }
+            Menu("Move to category") {
+                Button("Uncategorized") { library.move(course, category: nil) }
+                ForEach(library.index.categories) { value in Button(value.name) { library.move(course, category: value.id) } }
+            }
+            Button("Delete course", role: .destructive) { removing = course }
+        }
+    }
+    /// Featured courses in the order they were featured.
+    private var featuredCourses: [ExternalCourse] {
+        courseFlags.featured.compactMap { key in courses.first { CampusCourseFlags.key(external: $0.id) == key } }
     }
     private struct Row: Identifiable {
         let item: ExternalItem
@@ -1123,6 +1158,9 @@ private enum ExternalSync {
                         Toggle("Include files larger than 20 MB", isOn: Binding(get: { course.includesLarge }, set: { library.setLarge(course, $0) }))
                             .disabled(!course.syncs)
                         Divider()
+                        Button(courseFlags.isFeatured(CampusCourseFlags.key(external: course.id)) ? "Remove from Featured" : "Feature course") {
+                            courseFlags.setFeatured(CampusCourseFlags.key(external: course.id), !courseFlags.isFeatured(CampusCourseFlags.key(external: course.id)))
+                        }
                         Button("Rename course") { newTitle = course.title; renameCourse = course }
                         Menu("Move to category") {
                             Button("Uncategorized") { library.move(course, category: nil) }
@@ -1167,36 +1205,20 @@ private enum ExternalSync {
                     ForEach(list) { row in itemRow(row, course: course) }
                 }
             } else {
-                Section("\(courses.count) courses") {
-                    ForEach(courses) { course in
-                        Button {
-                            selection = course.id; search = ""; expanded = []; exported = nil
-                        } label: {
-                            HStack {
-                                Image(systemName: "folder.fill").foregroundStyle(Color.orange)
-                                VStack(alignment: .leading) {
-                                    Text(course.title).font(.headline).foregroundStyle(.primary)
-                                    Text((library.index.categories.first { $0.id == course.category }?.name ?? "Uncategorized") + (course.syncs ? " · Synced" : ""))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                            }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        .contextMenu {
-                            Button("Rename") { newTitle = course.title; renameCourse = course }
-                            Menu("Move to category") {
-                                Button("Uncategorized") { library.move(course, category: nil) }
-                                ForEach(library.index.categories) { value in Button(value.name) { library.move(course, category: value.id) } }
-                            }
-                            Button("Delete course", role: .destructive) { removing = course }
-                        }
+                let featured = featuredCourses
+                if !featured.isEmpty {
+                    Section(CampusCourseFlags.featuredSection) {
+                        ForEach(featured) { course in courseRow(course) }
                     }
+                }
+                Section("\(courses.count - featured.count) courses") {
+                    ForEach(courses.filter { !courseFlags.isFeatured(CampusCourseFlags.key(external: $0.id)) }) { course in courseRow(course) }
                     if courses.isEmpty { Text("Create an empty course or import a ZIP archive.").foregroundStyle(.secondary) }
                 }
             }
         }
         .task { await library.prepareProgress() }
+        .onAppear { if let initialCourse, library.course(initialCourse) != nil { selection = initialCourse } }
         #if os(iOS)
         // A UIKit picker avoids competing with the Moodle view's own fileImporter.
         .sheet(item: $picking) { request in

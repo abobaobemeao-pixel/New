@@ -196,6 +196,8 @@ enum CampusStudyScan {
     let title: String
     /// nil while scanning.
     let groups: [CampusMarkGroup]?
+    /// Offered on bookmarks when the PDF is open (the reader's own list).
+    var renameBookmark: ((CampusMarkEntry) -> Void)? = nil
     let select: (CampusMarkGroup, CampusMarkEntry) -> Void
     let close: () -> Void
     @State private var export: URL?
@@ -241,6 +243,16 @@ enum CampusStudyScan {
                                             }
                                         }.contentShape(Rectangle())
                                     }.buttonStyle(.plain)
+                                    .contextMenu {
+                                        if case .bookmark = entry.kind, let renameBookmark {
+                                            Button { renameBookmark(entry) } label: { Label("Rename bookmark…", systemImage: "pencil") }
+                                        }
+                                    }
+                                    .swipeActions(edge: .trailing) {
+                                        if case .bookmark = entry.kind, let renameBookmark {
+                                            Button { renameBookmark(entry) } label: { Label("Rename", systemImage: "pencil") }.tint(.orange)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -671,4 +683,203 @@ struct CampusUndoBanner: ViewModifier {
 
 extension View {
     func campusUndoBanner() -> some View { modifier(CampusUndoBanner()) }
+}
+
+// MARK: - Featured and hidden courses
+
+/// Featured courses (shown first, in their own section) and courses hidden in
+/// CampusStream, for Moodle and external courses. Kept on this device.
+@MainActor final class CampusCourseFlags: ObservableObject {
+    static let shared = CampusCourseFlags()
+    static let featuredSection = "Featured"
+    @Published private(set) var featured: [String]
+    @Published private(set) var hidden: Set<String>
+    private let featuredKey = "CampusCourseFlags.featured"
+    private let hiddenKey = "CampusCourseFlags.hidden"
+
+    private init() {
+        featured = UserDefaults.standard.stringArray(forKey: featuredKey) ?? []
+        hidden = Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
+    }
+    /// The external course a Featured row stands for.
+    static func externalCourse(_ url: URL) -> UUID? {
+        url.scheme == "campus-external" ? UUID(uuidString: url.lastPathComponent) : nil
+    }
+    /// "moodle:<course id>" for a Moodle course link, nil for anything else.
+    static func key(moodle url: URL) -> String? {
+        guard url.path == "/course/view.php",
+              let id = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "id" })?.value,
+              let number = Int(id), number > 0 else { return nil }
+        return "moodle:\(number)"
+    }
+    static func key(external id: UUID) -> String { "external:" + id.uuidString }
+
+    func isFeatured(_ key: String?) -> Bool { key.map(featured.contains) ?? false }
+    func isHidden(_ key: String?) -> Bool { key.map(hidden.contains) ?? false }
+    func setFeatured(_ key: String, _ on: Bool) {
+        featured.removeAll { $0 == key }
+        if on { featured.append(key) }
+        UserDefaults.standard.set(featured, forKey: featuredKey)
+    }
+    func setHidden(_ key: String, _ on: Bool) {
+        if on { hidden.insert(key) } else { hidden.remove(key) }
+        UserDefaults.standard.set(Array(hidden).sorted(), forKey: hiddenKey)
+    }
+
+    /// The Moodle course list with these flags applied. `known` is every
+    /// course the app knows (all semesters, downloaded ones), so a featured
+    /// course stays on top whichever semester is selected.
+    func arrange(_ list: [MoodleLink], known: [MoodleLink], showingHidden: Bool, includeExternal: Bool = true) -> [MoodleLink] {
+        func isCourse(_ item: MoodleLink) -> Bool { Self.key(moodle: item.url) != nil }
+        var seen = Set<String>()
+        func unique(_ items: [MoodleLink]) -> [MoodleLink] {
+            items.filter { item in seen.insert(Self.key(moodle: item.url) ?? item.url.absoluteString).inserted }
+        }
+        if showingHidden {
+            return unique(list + known.filter { isHidden(Self.key(moodle: $0.url)) })
+        }
+        let visible = list.filter { !isHidden(Self.key(moodle: $0.url)) }
+        let pool = visible + known.filter { !isHidden(Self.key(moodle: $0.url)) }
+        let externals = includeExternal ? ExternalCourseStudy.courses : []
+        let top = featured.compactMap { key -> MoodleLink? in
+            if let course = pool.first(where: { Self.key(moodle: $0.url) == key }) {
+                return MoodleLink(title: course.title, url: course.url, section: Self.featuredSection,
+                                  hidden: course.hidden, visibilityAction: course.visibilityAction)
+            }
+            // An external course opens the external course screen.
+            if let course = externals.first(where: { Self.key(external: $0.id) == key }),
+               let url = URL(string: "campus-external://course/" + course.id.uuidString) {
+                return MoodleLink(title: course.title, url: url, section: Self.featuredSection)
+            }
+            return nil
+        }
+        let topKeys = Set(top.compactMap { Self.key(moodle: $0.url) })
+        return unique(top + visible.filter { !topKeys.contains(Self.key(moodle: $0.url) ?? "") })
+    }
+}
+
+// MARK: - Material search inside a course screen
+
+/// Full-text results for the search bar of a course, shown in place of the
+/// course's material list while you type.
+@MainActor struct CampusMaterialSearchResults: View {
+    let query: String
+    /// Changes when the set of files changes (this course or everything).
+    let scope: String
+    let sources: () -> [(source: CampusSearchSource, file: MoodleFile)]
+    let open: (MoodleFile, Int?) -> Void
+    @State private var hits: [CampusSearchHit] = []
+    @State private var files: [String: MoodleFile] = [:]
+    @State private var searching = false
+    @State private var searched = 0
+
+    var body: some View {
+        Group {
+            Section {
+                if query.trimmingCharacters(in: .whitespaces).count < 2 {
+                    Text("Type at least two characters to search inside PDFs and text files.").foregroundStyle(.secondary)
+                } else if searching {
+                    HStack { ProgressView(); Text("Searching \(searched) files…").foregroundStyle(.secondary) }
+                } else if hits.isEmpty {
+                    Text("No matches in \(searched) files.").foregroundStyle(.secondary)
+                }
+                Text("Searches files on this device: downloaded Moodle materials, your own files and external courses.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(groupedPaths, id: \.self) { path in
+                let group = hits.filter { $0.source.url.path == path }
+                if let first = group.first {
+                    Section(first.source.title + (first.source.place.isEmpty ? "" : " · " + first.source.place)) {
+                        ForEach(group) { hit in
+                            Button { open(files[path] ?? MoodleFile(url: hit.source.url), hit.page) } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(hit.snippet).lineLimit(3).foregroundStyle(.primary)
+                                    if let page = hit.page { Text("Page \(page + 1)").font(.caption).foregroundStyle(.secondary) }
+                                }.contentShape(Rectangle())
+                            }.buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+        }
+        .task(id: query + "|" + scope) {
+            hits = []
+            let value = query
+            guard value.trimmingCharacters(in: .whitespaces).count >= 2 else { searching = false; return }
+            try? await Task.sleep(nanoseconds: 350_000_000)   // wait until typing pauses
+            guard !Task.isCancelled else { return }
+            let found = sources()
+            files = Dictionary(found.map { ($0.source.url.path, $0.file) }, uniquingKeysWith: { a, _ in a })
+            searched = found.count
+            searching = true
+            await CampusSearch.run(value, in: found.map(\.source)) { more in hits.append(contentsOf: more) }
+            if !Task.isCancelled { searching = false }
+        }
+    }
+    private var groupedPaths: [String] {
+        var seen = Set<String>()
+        return hits.map(\.source.url.path).filter { seen.insert($0).inserted }
+    }
+}
+
+// MARK: - Sample files
+
+enum CampusSampleKind: String, CaseIterable, Identifiable {
+    case blankPDF, checkeredPDF, thoughts
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .blankPDF: return "PDF with a blank page"
+        case .checkeredPDF: return "PDF with a checkered page"
+        case .thoughts: return "Empty text file “thoughts”"
+        }
+    }
+    var symbol: String {
+        switch self {
+        case .blankPDF: return "doc"
+        case .checkeredPDF: return "squareshape.split.3x3"
+        case .thoughts: return "doc.plaintext"
+        }
+    }
+    /// Writes the sample into a fresh temporary folder and returns the file.
+    func make() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("CampusSample-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        switch self {
+        case .thoughts:
+            let url = folder.appendingPathComponent("thoughts.txt")
+            try Data().write(to: url)
+            return url
+        case .blankPDF, .checkeredPDF:
+            let url = folder.appendingPathComponent(self == .blankPDF ? "Blank page.pdf" : "Checkered page.pdf")
+            try Self.page(checkered: self == .checkeredPDF).write(to: url)
+            return url
+        }
+    }
+    /// One A4 page. The creation time is in the PDF's info, so two samples
+    /// are separate files rather than duplicates of each other.
+    static func page(checkered: Bool) -> Data {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
+        let info: [CFString: Any] = [kCGPDFContextTitle: checkered ? "Checkered page" : "Blank page",
+                                     kCGPDFContextCreator: "CampusStream " + ISO8601DateFormatter().string(from: Date())]
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: &box, info as CFDictionary) else { return Data() }
+        context.beginPDFPage(nil)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(box)
+        if checkered {
+            let step: CGFloat = 5 * 72 / 25.4   // 5 mm
+            context.setStrokeColor(CGColor(red: 0.62, green: 0.74, blue: 0.86, alpha: 0.55))
+            context.setLineWidth(0.4)
+            var x: CGFloat = 0
+            while x <= box.width { context.move(to: CGPoint(x: x, y: 0)); context.addLine(to: CGPoint(x: x, y: box.height)); x += step }
+            var y: CGFloat = 0
+            while y <= box.height { context.move(to: CGPoint(x: 0, y: y)); context.addLine(to: CGPoint(x: box.width, y: y)); y += step }
+            context.strokePath()
+        }
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
 }

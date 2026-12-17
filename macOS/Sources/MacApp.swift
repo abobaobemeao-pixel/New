@@ -353,23 +353,66 @@ private struct DesktopPlayer: View {
     @State private var showDownload = false
     @State private var showCustomSpeed = false
     private let speeds: [Float] = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
+    /// Video height chosen with the handle under the video; 0 = fit the
+    /// window width (16:9).
+    @AppStorage("CampusMacVideoHeight") private var storedVideoHeight: Double = 0
+    @State private var dragStart: CGFloat?
     var body: some View {
-        VSplitView {
-            playerContent.frame(minHeight: 280)
-            if showLectureNotes {
-                LectureTextNotes(video: video, scope: downloads.scope, playback: playback)
-                    .frame(minHeight: 130, idealHeight: 210)
+        GeometryReader { geometry in
+            let limit = max(200, geometry.size.height - 150)
+            let automatic = min(geometry.size.width * 9 / 16, geometry.size.height * 0.7)
+            let height = max(200, min(storedVideoHeight > 0 ? CGFloat(storedVideoHeight) : automatic, limit))
+            VStack(spacing: 0) {
+                playerHeader
+                videoArea.frame(height: height)
+                resizeHandle(current: height, limit: limit)
+                if showLectureNotes {
+                    VSplitView {
+                        infoPanel.frame(minHeight: 80, idealHeight: 150)
+                        LectureTextNotes(video: video, scope: downloads.scope, playback: playback)
+                            .frame(minHeight: 110, idealHeight: 220)
+                    }
+                } else {
+                    infoPanel.frame(maxHeight: .infinity, alignment: .top)
+                }
             }
         }
+        .sheet(isPresented: $showDownload) { MacDownloadDialog(video: video).frame(width: 460, height: 330) }
+        .sheet(isPresented: $showCustomSpeed) { customSpeedSheet }
     }
-    private var playerContent: some View {
-        VStack(alignment: .leading, spacing: 0) {
+    /// Drag to make the video taller or shorter; double-click to fit the width again.
+    private func resizeHandle(current: CGFloat, limit: CGFloat) -> some View {
+        ZStack {
+            Rectangle().fill(Color.secondary.opacity(0.08))
+            Capsule().fill(Color.secondary.opacity(0.55)).frame(width: 44, height: 5)
+        }
+        .frame(height: 12)
+        .contentShape(Rectangle())
+        .onHover { inside in if inside { NSCursor.resizeUpDown.push() } else { NSCursor.pop() } }
+        .gesture(DragGesture(minimumDistance: 1)
+            .onChanged { value in
+                let start = dragStart ?? current
+                if dragStart == nil { dragStart = current }
+                storedVideoHeight = Double(max(200, min(limit, start + value.translation.height)))
+            }
+            .onEnded { _ in dragStart = nil })
+        .onTapGesture(count: 2) { storedVideoHeight = 0 }
+        .help("Drag to resize the video. Double-click to fit it to the window width.")
+        .accessibilityLabel("Video size")
+        .accessibilityAdjustableAction { direction in
+            let step: CGFloat = 40
+            storedVideoHeight = Double(max(200, min(limit, current + (direction == .increment ? step : -step))))
+        }
+    }
+    private var playerHeader: some View {
             HStack {
                 Label("Now watching", systemImage: "play.rectangle").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                 Spacer()
                 Button { showLectureNotes.toggle() } label: { Label(showLectureNotes ? "Hide notes" : "Show notes", systemImage: "note.text") }
                 Button { store.player = nil } label: { Image(systemName: "xmark.circle.fill").font(.title2) }.buttonStyle(.plain).help("Close lecture")
-            }.padding(14)
+            }.padding(.horizontal, 14).padding(.vertical, 8)
+    }
+    private var videoArea: some View {
             ZStack {
                 Color.black
                 MacVideoSurface(player: playback.player, active: active && !playback.isLive, skip: { playback.skip($0) },
@@ -407,7 +450,9 @@ private struct DesktopPlayer: View {
                         Button("Sign in to TUM") { store.showLogin = true }
                     }.padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(.black.opacity(0.94)).environment(\.colorScheme, .dark)
                 }
-            }.frame(minHeight: 250, idealHeight: 480, maxHeight: .infinity)
+            }
+    }
+    private var infoPanel: some View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(video.lecture.title).font(.title2.bold()).textSelection(.enabled)
@@ -483,9 +528,9 @@ private struct DesktopPlayer: View {
                         Label("Playing offline", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.caption)
                     } else { Label("Native Mac playback · TUM Live", systemImage: "play.circle").foregroundStyle(.secondary).font(.caption) }
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
-            }.frame(minHeight: 150, idealHeight: 210, maxHeight: 270)
-        }.sheet(isPresented: $showDownload) { MacDownloadDialog(video: video).frame(width: 460, height: 330) }
-        .sheet(isPresented: $showCustomSpeed) {
+            }
+    }
+    private var customSpeedSheet: some View {
             VStack(spacing: 16) {
                 Text("Custom playback speed").font(.title2.bold())
                 Text(speedLabel(playback.speed)).font(.system(size: 38, weight: .semibold)).monospacedDigit()
@@ -497,7 +542,6 @@ private struct DesktopPlayer: View {
                 Button("Reset to 1.00×") { playback.changeSpeed(1) }
                 Button("Done") { showCustomSpeed = false }.keyboardShortcut(.defaultAction)
             }.padding(24).frame(width: 390)
-        }
     }
     private func speedLabel(_ value: Float) -> String { "\(value.formatted(.number.precision(.fractionLength(0...2))))×" }
 }

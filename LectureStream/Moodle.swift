@@ -80,6 +80,7 @@ struct MoodleLink: Identifiable, Equatable {
     var icon: String {
         if note != nil { return "text.alignleft" }
         if isCourse { return "books.vertical" }
+        if url.scheme == "campus-external" { return "tray.full" }
         if url.path.contains("/mod/assign/") { return "checklist" }
         if url.path.contains("/mod/quiz/") { return "questionmark.circle" }
         if url.path.contains("/mod/forum/") { return "bubble.left.and.bubble.right" }
@@ -407,6 +408,7 @@ struct MoodleFile: Identifiable {
         // Use the existing official control URL, only after an explicit user action.
         // Confirm by reading the new server-rendered visibility state, not by guessing.
         pendingVisibility = (id, hidden)
+        visibilityReloaded = false
         visibilityBusy = true
         pageCache.removeAll()
         notice = nil
@@ -414,8 +416,29 @@ struct MoodleFile: Identifiable {
         webPreference = false
         browsingActivity = false
         pendingCache = nil
-        currentNavigation = webView.load(URLRequest(url: action, cachePolicy: .reloadIgnoringLocalCacheData))
+        // TUM's course overview handles the eye icon with its own script
+        // (it stores a user preference in the background). Clicking the real
+        // control runs that script; loading its link alone did not always
+        // take effect. Then load the dashboard fresh to read the result.
+        var dashboard = URLComponents(url: action, resolvingAgainstBaseURL: false)
+        dashboard?.query = nil
+        let fresh = dashboard?.url ?? action
+        let control = (hidden ? "coc-hidecourseicon-" : "coc-showcourseicon-") + id
+        let script = "(() => { const el = document.getElementById('\(control)'); if (!el) return false; el.click(); return true; })()"
+        webView.evaluateJavaScript(script) { [weak self] result, _ in
+            guard let self, self.pendingVisibility?.id == id else { return }
+            if (result as? Bool) != true {
+                self.currentNavigation = self.webView.load(URLRequest(url: action, cachePolicy: .reloadIgnoringLocalCacheData))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, self.pendingVisibility?.id == id else { return }
+                self.visibilityReloaded = true
+                self.currentNavigation = self.webView.load(URLRequest(url: fresh, cachePolicy: .reloadIgnoringLocalCacheData))
+            }
+        }
     }
+    /// Set once the dashboard was loaded again after a hide/show request.
+    private var visibilityReloaded = false
     func selectSemester(_ value: String?) {
         selectedSemester = value
         semesterInitialized = true
@@ -448,12 +471,16 @@ struct MoodleFile: Identifiable {
         }
         if let pending = pendingVisibility {
             if let result = catalog.first(where: { courseID($0.url) == pending.id }), result.hidden == pending.hidden {
-                notice = pending.hidden ? "Course hidden in Moodle." : "Course shown in Moodle."
-            } else {
-                notice = "Moodle did not confirm the change. Refresh or use Manage on website."
+                notice = pending.hidden ? "Course hidden here and on Moodle." : "Course shown here and on Moodle."
+                pendingVisibility = nil
+                visibilityBusy = false
+            } else if visibilityReloaded {
+                notice = pending.hidden ? "Course hidden in CampusStream. Moodle did not confirm, so the website may still show it."
+                    : "Course shown in CampusStream. Moodle did not confirm, so the website may still hide it."
+                pendingVisibility = nil
+                visibilityBusy = false
             }
-            pendingVisibility = nil
-            visibilityBusy = false
+            // Otherwise wait for the fresh dashboard load that follows.
         }
         if catalog != courseCatalog { courseCatalog = catalog }
         let choices = Set(catalog.compactMap(\.semester) + terms.flatMap { $0.options.compactMap { MoodleSemester.key($0.title) } })
@@ -973,7 +1000,7 @@ struct MoodleFile: Identifiable {
               !Task.isCancelled, webView.url == page else {
             if finalAttempt && !Task.isCancelled && webView.url == page {
                 indexReady = true
-                if visibilityBusy { pendingVisibility = nil; visibilityBusy = false; notice = "Moodle could not verify the visibility change." }
+                if visibilityBusy && visibilityReloaded { pendingVisibility = nil; visibilityBusy = false; notice = "Changed in CampusStream. Moodle could not verify the change." }
             }
             return finalAttempt
         }
@@ -1325,6 +1352,11 @@ struct MoodleScreen: View {
     @ObservedObject private var offline: MoodleOfflineLibrary
     @State private var showDownloaded = false
     @State private var showExternal = false
+    @State private var externalStart: UUID?
+    @State private var materialQuery = ""
+    @State private var materialEverywhere = false
+    @State private var showNameSearch = false
+    @FocusState private var nameSearchFocused: Bool
     @State private var syncChoice: MoodleLink?
     @State private var includeLarge = false
     @State private var removeCourse: OfflineMoodleCourse?
@@ -1348,6 +1380,7 @@ struct MoodleScreen: View {
     @State private var expandedFolders = Set<URL>()
     @ObservedObject private var readingProgress = CampusProgress.shared
     @ObservedObject private var importedPDFs = CampusImportedPDFs.shared
+    @ObservedObject private var courseFlags = CampusCourseFlags.shared
     @State private var newFolderName = ""
     @State private var newFolderParent: MoodleLink?
     @State private var newFolderCourse: URL?
@@ -1399,6 +1432,53 @@ struct MoodleScreen: View {
     @State private var studyFiles: [String: MoodleFile] = [:]
     @State private var showHidden = false
 
+    private var hiddenCourseCount: Int {
+        courseFlags.arrange(model.hiddenCourses, known: model.courseCatalog + offline.courses.map { MoodleLink(title: $0.title, url: $0.url, section: "My courses") }, showingHidden: true).count
+    }
+    /// ••• menu of a course: name search, folders, imports and samples.
+    @ViewBuilder private func courseActionsMenu(_ course: MoodleLink) -> some View {
+        Menu {
+            Button { showNameSearch = true; nameSearchFocused = true } label: { Label("Search names and folders", systemImage: "magnifyingglass") }
+            Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
+            Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
+            Menu {
+                ForEach(CampusSampleKind.allCases) { kind in
+                    Button { insertSample(kind, course: course) } label: { Label(kind.title, systemImage: kind.symbol) }
+                }
+            } label: { Label("Insert sample", systemImage: "doc.badge.plus") }
+        } label: { Image(systemName: "ellipsis.circle").font(.title3).accessibilityLabel("More course actions") }
+            .buttonStyle(.borderless)
+    }
+    private func insertSample(_ kind: CampusSampleKind, course: MoodleLink) {
+        do { try importedPDFs.insertSample(kind, course: course.url) }
+        catch { materialError = "Could not add the sample: " + error.localizedDescription }
+    }
+    private func materialSources(_ course: MoodleLink) -> [(source: CampusSearchSource, file: MoodleFile)] {
+        if materialEverywhere { return CampusStudyMaterials.all(offline: offline) }
+        return CampusStudyMaterials.moodle(course: course.url, offline: offline).map {
+            (CampusSearchSource(title: $0.title, place: $0.place, url: $0.file.url), $0.file)
+        }
+    }
+    /// Hidden in Moodle or in CampusStream.
+    private func courseHidden(_ item: MoodleLink) -> Bool {
+        item.hidden == true || courseFlags.isHidden(CampusCourseFlags.key(moodle: item.url))
+    }
+    /// Hides or shows a course in CampusStream at once, and on Moodle too
+    /// where its course overview offers the control.
+    private func setCourseHidden(_ item: MoodleLink, _ hide: Bool) {
+        guard let key = CampusCourseFlags.key(moodle: item.url) else { return }
+        courseFlags.setHidden(key, hide)
+        if hide { courseFlags.setFeatured(key, false) }
+        if item.visibilityAction != nil, let onMoodle = item.hidden, onMoodle != hide, offline.online {
+            model.setHidden(item, hidden: hide)
+        }
+    }
+    private func toggleFeatured(_ item: MoodleLink) {
+        guard let key = CampusCourseFlags.key(moodle: item.url) else { return }
+        let on = !courseFlags.isFeatured(key)
+        courseFlags.setFeatured(key, on)
+        if on { courseFlags.setHidden(key, false) }
+    }
     private var currentSaved: OfflineMoodleCourse? {
         model.currentCourse.flatMap { offline.course(for: $0.url) }
     }
@@ -1442,18 +1522,18 @@ struct MoodleScreen: View {
     }
     private var filtered: [MoodleLink] {
         let tokens = MoodleSearch.words(search)
-        let source: [MoodleLink]
+        let baseSource: [MoodleLink]
         if model.courseTitle == nil {
             if showDownloaded {
-                source = offline.courses.map { MoodleLink(title: $0.title, url: $0.url, section: "Downloaded courses") }
-            } else if showHidden { source = model.hiddenCourses }
-            else if offline.online && !model.courseCatalog.isEmpty { source = model.semesterCourses }
+                baseSource = offline.courses.map { MoodleLink(title: $0.title, url: $0.url, section: "Downloaded courses") }
+            } else if showHidden { baseSource = model.hiddenCourses }
+            else if offline.online && !model.courseCatalog.isEmpty { baseSource = model.semesterCourses }
             else {
                 var seen = Set<String>()
                 let cached = offline.courses.map { MoodleLink(title: $0.title, url: $0.url, section: "My courses") }
                     .filter { model.selectedSemester == nil || $0.semester == model.selectedSemester }
                 let hiddenIDs = Set(model.hiddenCourses.map { offline.id(for: $0.url) })
-                source = (model.semesterCourses + cached).filter {
+                baseSource = (model.semesterCourses + cached).filter {
                     !hiddenIDs.contains(offline.id(for: $0.url)) && seen.insert(offline.id(for: $0.url)).inserted
                 }
             }
@@ -1471,8 +1551,17 @@ struct MoodleScreen: View {
             }
             else { candidates = model.links }
             let personalRoots = tokens.isEmpty ? (model.currentCourse.map { importedPDFs.folders(course: $0.url) } ?? []) : []
-            source = (candidates + personalRoots).filter { seen.insert(offline.materialKey($0.url)).inserted }
+            // Your own files, including those at the course's top level;
+            // grouped drops the ones already shown inside their folder.
+            let personalFiles = tokens.isEmpty ? (model.currentCourse.map { importedPDFs.links(course: $0.url) } ?? []) : []
+            baseSource = (candidates + personalRoots + personalFiles).filter { seen.insert(offline.materialKey($0.url)).inserted }
         }
+        // Featured courses first; courses hidden in CampusStream are left out
+        // (or listed under Hidden courses).
+        let source = model.courseTitle == nil
+            ? courseFlags.arrange(baseSource, known: (showDownloaded ? [] : model.courseCatalog) + offline.courses.map { MoodleLink(title: $0.title, url: $0.url, section: "My courses") },
+                                  showingHidden: showHidden, includeExternal: !showDownloaded)
+            : baseSource
         guard !tokens.isEmpty else { return source }
         return source.filter { item in
             let alias = MoodleSearch.normalized(displayName(item))
@@ -1704,7 +1793,7 @@ struct MoodleScreen: View {
                     }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 if showExternal {
-                    ExternalCoursesView(onOpen: { model.preview = $0 }, onClose: { showExternal = false })
+                    ExternalCoursesView(onOpen: { model.preview = $0 }, onClose: { showExternal = false; externalStart = nil }, initialCourse: externalStart)
                         .background(Color(uiColor: .systemGroupedBackground))
                 } else if model.nativeMode { nativeContent }
             }
@@ -1974,8 +2063,8 @@ struct MoodleScreen: View {
                         HStack {
                             Label(showHidden ? "Back to visible courses" : "Hidden courses", systemImage: showHidden ? "eye" : "eye.slash")
                             Spacer()
-                            if !showHidden && model.hiddenCoursesSupported {
-                                Text("\(model.hiddenCourses.count)").foregroundStyle(.secondary)
+                            if !showHidden && (model.hiddenCoursesSupported || hiddenCourseCount > 0) {
+                                Text("\(hiddenCourseCount)").foregroundStyle(.secondary)
                             }
                             Image(systemName: "chevron.right").font(.caption)
                         }
@@ -1993,11 +2082,26 @@ struct MoodleScreen: View {
                 }
                 if let course = model.currentCourse {
                     courseTabBar
-                    Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
-                    
-                    Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
                     HStack(spacing: 16) {
                         Button { openStudySheet(.marks(course)) } label: { Label("Highlights", systemImage: "highlighter") }
+                            .buttonStyle(.borderless)
+                        Spacer()
+                        courseActionsMenu(course)
+                    }
+                    if !materialQuery.isEmpty {
+                        Picker("Search in", selection: $materialEverywhere) {
+                            Text("This course").tag(false)
+                            Text("All materials").tag(true)
+                        }.pickerStyle(.segmented)
+                    }
+                    if showNameSearch {
+                        HStack {
+                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                            TextField("Search names and folders", text: $search).focused($nameSearchFocused)
+                                .autocorrectionDisabled()
+                            Button { search = ""; showNameSearch = false } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
+                                .buttonStyle(.borderless).accessibilityLabel("Close name search")
+                        }
                     }
                     if let saved = currentSaved {
                         let materials = saved.entries.filter { !$0.link.isFolder }
@@ -2037,6 +2141,13 @@ struct MoodleScreen: View {
                     Text(notice).font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            if let course = model.currentCourse, !materialQuery.isEmpty {
+                CampusMaterialSearchResults(query: materialQuery, scope: (materialEverywhere ? "all" : course.url.absoluteString),
+                                            sources: { materialSources(course) }) { file, page in
+                    if let page { CampusPageRequest.request(file.url, page: page) }
+                    model.preview = file
+                }
+            } else {
             if filtered.isEmpty && model.indexReady && !model.loading && !model.indexing && !model.visibilityBusy {
                 Section {
                     ContentUnavailableView(
@@ -2129,12 +2240,15 @@ struct MoodleScreen: View {
                                         Button("Remove downloads", role: .destructive) { removeCourse = saved }.disabled(offline.busy)
                                     }
                                 }
-                                if item.isCourse && model.courseTitle == nil, let hidden = item.hidden, item.visibilityAction != nil {
-                                    Button {
-                                        model.setHidden(item, hidden: !hidden)
-                                    } label: {
+                                if item.isCourse && model.courseTitle == nil {
+                                    let featured = courseFlags.isFeatured(CampusCourseFlags.key(moodle: item.url))
+                                    let hidden = courseHidden(item)
+                                    Button { toggleFeatured(item) } label: {
+                                        Label(featured ? "Remove from Featured" : "Feature course", systemImage: featured ? "star.slash" : "star")
+                                    }
+                                    Button { setCourseHidden(item, !hidden) } label: {
                                         Label(hidden ? "Show course" : "Hide course", systemImage: hidden ? "eye" : "eye.slash")
-                                    }.disabled(model.visibilityBusy || model.loading)
+                                    }.disabled(model.visibilityBusy)
                                 }
                             }
                             .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -2148,10 +2262,15 @@ struct MoodleScreen: View {
                                     Button { requestMaterialDeletion(item, course: saved) } label: { Label("Remove download", systemImage: "trash") }
                                         .tint(.red).disabled(offline.busy)
                                 }
-                                if item.isCourse && model.courseTitle == nil, let hidden = item.hidden, item.visibilityAction != nil {
-                                    Button { model.setHidden(item, hidden: !hidden) } label: {
+                                if item.isCourse && model.courseTitle == nil {
+                                    let hidden = courseHidden(item)
+                                    Button { setCourseHidden(item, !hidden) } label: {
                                         Label(hidden ? "Show" : "Hide", systemImage: hidden ? "eye" : "eye.slash")
-                                    }.tint(hidden ? .green : .orange).disabled(model.visibilityBusy || model.loading)
+                                    }.tint(hidden ? .green : .orange).disabled(model.visibilityBusy)
+                                    let featured = courseFlags.isFeatured(CampusCourseFlags.key(moodle: item.url))
+                                    Button { toggleFeatured(item) } label: {
+                                        Label(featured ? "Unfeature" : "Feature", systemImage: featured ? "star.slash" : "star")
+                                    }.tint(.yellow)
                                 }
                             }
                         }
@@ -2183,9 +2302,14 @@ struct MoodleScreen: View {
                     }
                 }
             }
+            }
         }
         .listStyle(.insetGrouped)
-        .searchable(text: $search, prompt: model.courseTitle == nil ? "Search courses" : "Search materials")
+        // In a course the search bar looks inside the materials; names and
+        // folders are searched from the ••• menu.
+        .searchable(text: model.courseTitle == nil ? $search : $materialQuery,
+                    prompt: model.courseTitle == nil ? "Search courses" : (materialEverywhere ? "Search in all materials" : "Search in this course's materials"))
+        .onChange(of: model.courseTitle) { _, _ in materialQuery = ""; showNameSearch = false }
         .refreshable { refreshCourse() }
         .background(Color(uiColor: .systemGroupedBackground))
     }
@@ -2233,6 +2357,11 @@ struct MoodleScreen: View {
         materialDeletion = MaterialDeletion(item: item, course: course)
     }
     private func openItem(_ item: MoodleLink) {
+        if let course = CampusCourseFlags.externalCourse(item.url) {
+            externalStart = course
+            showExternal = true
+            return
+        }
         if item.url.scheme == "campus-local" {
             if let file = importedPDFs.file(item.url) { model.preview = file }
             else { materialError = "This imported file is not available on this device." }
@@ -3805,6 +3934,14 @@ private struct CampusReaderStudyButtons: View {
             Button { marker.toggleBookmark(page: page - 1) } label: {
                 Label(marked ? "Remove bookmark" : "Bookmark page", systemImage: marked ? "bookmark.fill" : "bookmark")
             }.labelStyle(.iconOnly).accessibilityLabel(marked ? "Remove bookmark" : "Bookmark this page")
+            .contextMenu {
+                Button { marker.beginBookmarkName(page: page - 1) } label: {
+                    Label(marked ? "Rename bookmark…" : "Bookmark with a name…", systemImage: "pencil")
+                }
+                if marked {
+                    Button(role: .destructive) { marker.toggleBookmark(page: page - 1) } label: { Label("Remove bookmark", systemImage: "bookmark.slash") }
+                }
+            }
             Button(action: showOverview) { Label("Highlights and bookmarks", systemImage: "list.bullet.rectangle") }
                 .labelStyle(.iconOnly).accessibilityLabel("Highlights and bookmarks")
         }
@@ -3818,17 +3955,29 @@ private struct CampusReaderStudySheets: ViewModifier {
     @ObservedObject var marker: CampusSelectionMarker
     let groups: [CampusMarkGroup]?
     @Binding var showingMarks: Bool
+    private var namingBookmark: Binding<Bool> {
+        Binding(get: { marker.bookmarkNamePage != nil }, set: { if !$0 { marker.bookmarkNamePage = nil } })
+    }
     private var editingNote: Binding<Bool> {
         Binding(get: { marker.noteTarget != nil }, set: { if !$0 { marker.noteTarget = nil } })
     }
     func body(content: Content) -> some View {
         content
             .sheet(isPresented: $showingMarks) {
-                CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: groups) { _, entry in
+                CampusMarksView(title: url.deletingPathExtension().lastPathComponent, groups: groups, renameBookmark: { entry in
+                    showingMarks = false
+                    // Ask for the name once the list has closed.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { marker.beginBookmarkName(page: entry.page) }
+                }) { _, entry in
                     showingMarks = false
                     marker.go(toPage: entry.page)
                 } close: { showingMarks = false }
             }
+            .alert("Bookmark name", isPresented: namingBookmark) {
+                TextField("Name", text: $marker.bookmarkName)
+                Button("Save") { marker.saveBookmarkName() }
+                Button("Cancel", role: .cancel) { marker.bookmarkNamePage = nil }
+            } message: { Text("The name is saved in the PDF and shown in the highlights list.") }
             .alert("Note", isPresented: editingNote) {
                 TextField("Note for this mark", text: $marker.noteText)
                 Button("Save") { marker.saveNote() }

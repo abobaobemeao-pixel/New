@@ -1021,6 +1021,42 @@ private enum CampusNotesError: LocalizedError {
     func add(_ files: [URL], course: URL, folder: MoodleLink) throws {
         try CampusNoteLibrary.shared.importIntoFolder(files, course: course, folder: folder)
     }
+    /// The course's top level for your own files: Moodle's section 0, which
+    /// older builds and the USB helper already accept as a folder.
+    func topLevel(course: URL) -> MoodleLink? {
+        guard CampusPDFPlacement.course(course) != nil,
+              var parts = URLComponents(url: course, resolvingAgainstBaseURL: false) else { return nil }
+        parts.queryItems = (parts.queryItems ?? []).filter { $0.name == "id" } + [URLQueryItem(name: "section", value: "0")]
+        guard let url = parts.url, CampusPDFPlacement.folder(url) != nil else { return nil }
+        return MoodleLink(title: "Your files", url: url, section: "Your files")
+    }
+    /// Files and folders dropped or picked for a place in a course: folders
+    /// are copied with their contents, files are added; `folder` nil means
+    /// the course's top level.
+    func importDropped(_ urls: [URL], course: URL, folder: MoodleLink?) throws {
+        var directories: [URL] = [], files: [URL] = []
+        for url in urls {
+            let access = url.startAccessingSecurityScopedResource()
+            defer { if access { url.stopAccessingSecurityScopedResource() } }
+            if (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true { directories.append(url) } else { files.append(url) }
+        }
+        if !directories.isEmpty { try importDirectories(directories, course: course, parent: folder?.url) }
+        guard !files.isEmpty else { return }
+        guard let target = folder ?? topLevel(course: course) else { throw CampusNotesError.invalid }
+        for file in files {
+            let access = file.startAccessingSecurityScopedResource()
+            defer { if access { file.stopAccessingSecurityScopedResource() } }
+            try add([file], course: course, folder: target)
+        }
+    }
+    /// Adds a sample (blank PDF, checkered PDF or "thoughts" text file) at
+    /// the course's top level.
+    func insertSample(_ kind: CampusSampleKind, course: URL) throws {
+        guard let target = topLevel(course: course) else { throw CampusNotesError.invalid }
+        let file = try kind.make()
+        defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        try add([file], course: course, folder: target)
+    }
     func importDirectories(_ directories: [URL], course: URL, parent: URL?) throws {
         try CampusNoteLibrary.shared.importDirectories(directories, course: course, parent: parent)
     }

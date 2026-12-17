@@ -247,6 +247,24 @@ struct CampusTextMarkupEdit: Sendable {
         }
         refreshBookmarks()
     }
+    /// Page whose bookmark is being named (shows the name field).
+    @Published var bookmarkNamePage: Int?
+    @Published var bookmarkName = ""
+    func beginBookmarkName(page index: Int) {
+        guard onEdits != nil, let document = view?.document, index >= 0, index < document.pageCount else { return }
+        bookmarkName = CampusBookmarks.list(document).first { $0.page == index }?.title ?? "Page \(index + 1)"
+        bookmarkNamePage = index
+    }
+    /// Adds the bookmark, or renames it, with the name typed.
+    func saveBookmarkName() {
+        guard let index = bookmarkNamePage, let onEdits, let document = view?.document else { bookmarkNamePage = nil; return }
+        let typed = String(bookmarkName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
+        let title = typed.isEmpty ? "Page \(index + 1)" : typed
+        CampusBookmarks.add(document, page: index, title: title)
+        onEdits([CampusTextMarkupEdit(page: index, action: .bookmark(title))])
+        bookmarkNamePage = nil
+        refreshBookmarks()
+    }
     func go(toPage index: Int) {
         guard let view, let page = view.document?.page(at: index) else { pendingPage = index; return }
         view.go(to: page)

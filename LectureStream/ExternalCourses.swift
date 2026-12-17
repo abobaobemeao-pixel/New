@@ -1099,7 +1099,7 @@ private enum ExternalSync {
         var seen = Set<String>()
         func visit(_ parent: String, _ depth: Int) {
             for item in (grouped[parent] ?? []).sorted(by: {
-                if $0.folder != $1.folder { return $0.folder }
+                if $0.folder != $1.folder { return !$0.folder }   // files first, then folders
                 return $0.name.localizedStandardCompare($1.name) == .orderedAscending
             }) where seen.insert(item.id).inserted {
                 result.append(Row(item: item, depth: depth))
@@ -1124,6 +1124,33 @@ private enum ExternalSync {
         Button { folderName = ""; newFolderParent = .some(parent) } label: { Label("New folder", systemImage: "folder.badge.plus") }
         Button { picking = .files(parent: parent) } label: { Label("Add files", systemImage: "doc.badge.plus") }
         Button { picking = .folder(parent: parent) } label: { Label("Import folder", systemImage: "folder.badge.gearshape") }
+        sampleMenu(parent: parent)
+    }
+    /// Blank PDF, checkered PDF or an empty "thoughts.txt", as in Moodle courses.
+    @ViewBuilder private func sampleMenu(parent: String?) -> some View {
+        Menu {
+            ForEach(CampusSampleKind.allCases) { kind in
+                Button { insertSample(kind, parent: parent) } label: { Label(kind.title, systemImage: kind.symbol) }
+            }
+        } label: { Label("Insert sample", systemImage: "doc.badge.plus") }
+    }
+    private func insertSample(_ kind: CampusSampleKind, parent: String?) {
+        guard let course = selected else { return }
+        do {
+            let file = try kind.make()
+            if let parent { expanded.insert(parent) }
+            Task {
+                await library.add([file], parent: parent, to: course)
+                try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+            }
+        } catch { library.error = "Could not add the sample: " + error.localizedDescription }
+    }
+    /// Files and folders dropped on the Mac: onto a folder, or the course's top level.
+    private func dropped(_ urls: [URL], parent: String?) -> Bool {
+        guard let course = selected, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+        if let parent { expanded.insert(parent) }
+        Task { await library.add(urls, parent: parent, to: course) }
+        return true
     }
 
     var body: some View {
@@ -1142,8 +1169,17 @@ private enum ExternalSync {
                 if let course = selected {
                     Text("\(library.viewedCount(course)) of \(library.fileCount(course)) viewed" + (course.syncs ? " · Syncs to your devices" : " · This device only"))
                         .font(.caption).foregroundStyle(.secondary)
-                    Menu { addMenu(parent: nil) } label: { Label("Add to course", systemImage: "plus.circle") }
-                        .disabled(library.busy)
+                    // The same buttons as on a Moodle course page.
+                    Group {
+                        Button { folderName = ""; newFolderParent = .some(nil) } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                        Button { picking = .files(parent: nil) } label: { Label("Add files", systemImage: "doc.badge.plus") }
+                        Button { picking = .folder(parent: nil) } label: { Label("Import folder", systemImage: "folder.badge.gearshape") }
+                        sampleMenu(parent: nil)
+                    }
+                    #if os(macOS)
+                    .buttonStyle(.borderless)
+                    #endif
+                    .disabled(library.busy)
                     Button {
                         markGroups = nil
                         showingMarks = true
@@ -1199,11 +1235,14 @@ private enum ExternalSync {
                 Section("Course materials") {
                     let list = rows(course)
                     if list.isEmpty {
-                        Text(search.isEmpty ? "This course is empty. Use Add to course to create folders or add files." : "No matching files or folders.")
+                        Text(search.isEmpty ? "This course is empty. Use New folder, Add files, Import folder or Insert sample above." : "No matching files or folders.")
                             .foregroundStyle(.secondary)
                     }
                     ForEach(list) { row in itemRow(row, course: course) }
                 }
+                #if os(macOS)
+                .dropDestination(for: URL.self) { urls, _ in dropped(urls, parent: nil) }
+                #endif
             } else {
                 let featured = featuredCourses
                 if !featured.isEmpty {
@@ -1378,6 +1417,9 @@ private enum ExternalSync {
             }
         }
         .padding(.leading, CGFloat(min(row.depth, 8)) * 16)
+        #if os(macOS)
+        .dropDestination(for: URL.self) { urls, _ in dropped(urls, parent: item.folder ? item.id : item.parent) }
+        #endif
         .contextMenu {
             if item.folder {
                 addMenu(parent: item.id)

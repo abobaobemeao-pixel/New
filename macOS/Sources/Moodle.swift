@@ -1405,6 +1405,8 @@ struct MacMoodleWorkspace: View {
     @State private var offlineMode = false
     @State private var showExternal = false
     @State private var externalStart: UUID?
+    /// Hides the CampusStream and Moodle bars while a PDF is open.
+    @AppStorage("CampusMacReaderFocus") private var readerFocus = false
     @State private var materialQuery = ""
     @State private var materialEverywhere = false
     @State private var offlineCourseID: String?
@@ -1769,6 +1771,8 @@ struct MacMoodleWorkspace: View {
     }
     var body: some View {
         VStack(spacing: 0) {
+            // Hidden while reading a PDF with "Hide bars" on.
+            if !(readerFocus && model.preview != nil) {
             HStack(spacing: 10) {
                 Button { showExternal = false; search = ""; offlineMode = false; offlineCourseID = nil; if offline.online { model.homePage() } else { model.showCachedHome() }; showHidden = false } label: { Label("My courses", systemImage: "books.vertical") }
                 Button { showExternal.toggle(); model.preview = nil } label: {
@@ -1834,6 +1838,7 @@ struct MacMoodleWorkspace: View {
                 } label: { Image(systemName: "ellipsis.circle") }
             }.padding(12).disabled(checkboxEditing)
             Divider()
+            }
             ZStack {
                 MoodleWebSurface(model: model)
                     .opacity(model.nativeMode || offlineMode || showExternal || model.automaticSignInPending ? 0 : 1)
@@ -2666,6 +2671,12 @@ struct MacMoodleWorkspace: View {
                     } label: {
                         Image(systemName: "sidebar.left")
                     }.help(hideMaterialSidebar ? "Show course sidebar" : "Hide course sidebar").disabled(checkboxEditing)
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) { readerFocus.toggle() }
+                    } label: {
+                        Image(systemName: readerFocus ? "rectangle.topthird.inset.filled" : "rectangle.expand.vertical")
+                    }.help(readerFocus ? "Show the CampusStream and Moodle bars (⇧⌘B)" : "Hide the CampusStream and Moodle bars (⇧⌘B)")
+                        .keyboardShortcut("b", modifiers: [.command, .shift])
                     Image(systemName: "doc.richtext").foregroundStyle(.secondary)
                     Text(file.readerTitle).font(.headline).lineLimit(1).textSelection(.enabled)
                     Spacer()

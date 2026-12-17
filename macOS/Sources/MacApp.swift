@@ -625,9 +625,13 @@ private struct MacCampusRoot: View {
     @State private var openedLive = false
     @State private var openedMoodle = false
     @StateObject private var moodle = MoodleBrowserModel()
+    /// Set from the PDF reader's "Hide bars" button (Moodle area only).
+    @AppStorage("CampusMacReaderFocus") private var readerFocus = false
+    private var barHidden: Bool { readerFocus && area == .moodle && moodle.preview != nil }
 
     var body: some View {
         VStack(spacing: 0) {
+            if !barHidden {
             HStack {
                 Label("CampusStream", systemImage: "graduationcap.fill").font(.headline)
                 Spacer()
@@ -640,6 +644,7 @@ private struct MacCampusRoot: View {
                 Text("TUM").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }.padding(12).background(.regularMaterial)
             Divider()
+            }
             ZStack {
                 if openedLive {
                     DesktopRoot(active: area == .live, onBrowseMoodle: {

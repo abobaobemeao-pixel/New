@@ -75,6 +75,7 @@ struct MoodleLink: Identifiable, Equatable {
     }
     var isCourse: Bool { url.path == "/course/view.php" && note == nil && !isCourseTab }
     var isPersonalFolder: Bool { url.scheme == "campus-local" && url.host == "folder" }
+    var isPersonalFile: Bool { url.scheme == "campus-local" && ["pdf", "file"].contains(url.host ?? "") }
     var isPageActivity: Bool { note == nil && url.path == "/mod/page/view.php" }
     var isFolder: Bool { note == nil && (isPersonalFolder || isPageActivity || isCourseTab || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
     var icon: String {
@@ -1433,18 +1434,13 @@ struct MoodleScreen: View {
     private var hiddenCourseCount: Int {
         courseFlags.arrange(model.hiddenCourses, known: model.courseCatalog + offline.courses.map { MoodleLink(title: $0.title, url: $0.url, section: "My courses") }, showingHidden: true).count
     }
-    /// ••• menu of a course: name search, folders, imports and samples.
-    @ViewBuilder private func courseActionsMenu(_ course: MoodleLink) -> some View {
+    /// Adds a blank PDF, a checkered PDF or "thoughts.txt" at the course's top level.
+    @ViewBuilder private func insertSampleMenu(_ course: MoodleLink) -> some View {
         Menu {
-            Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
-            Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
-            Menu {
-                ForEach(CampusSampleKind.allCases) { kind in
-                    Button { insertSample(kind, course: course) } label: { Label(kind.title, systemImage: kind.symbol) }
-                }
-            } label: { Label("Insert sample", systemImage: "doc.badge.plus") }
-        } label: { Image(systemName: "ellipsis.circle").font(.title3).accessibilityLabel("More course actions") }
-            .buttonStyle(.borderless)
+            ForEach(CampusSampleKind.allCases) { kind in
+                Button { insertSample(kind, course: course) } label: { Label(kind.title, systemImage: kind.symbol) }
+            }
+        } label: { Label("Insert sample", systemImage: "doc.badge.plus") }
     }
     private func insertSample(_ kind: CampusSampleKind, course: MoodleLink) {
         do { try importedPDFs.insertSample(kind, course: course.url) }
@@ -1623,10 +1619,10 @@ struct MoodleScreen: View {
         let personal = model.currentCourse.map { importedPDFs.folders(course: $0.url, parent: item.url) + importedPDFs.links(course: $0.url, folder: item.url) } ?? []
         guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
         var seen = Set<String>()
-        // Your own folders first, then your own files, then Moodle's
+        // Your own files first, then your own folders, then Moodle's
         // materials in Moodle's order.
         let moodle = (remote ?? local) + (remote == nil ? [] : local.filter { item in !(remote ?? []).contains(where: { presentationKey($0) == presentationKey(item) }) && item.note == nil })
-        let children = personal.filter(\.isPersonalFolder) + personal.filter { !$0.isPersonalFolder } + moodle
+        let children = personal.filter { !$0.isPersonalFolder } + personal.filter(\.isPersonalFolder) + moodle
         return children.filter { seen.insert(presentationKey($0)).inserted }
     }
     private func sectionKey(_ name: String) -> String {
@@ -1757,9 +1753,15 @@ struct MoodleScreen: View {
         let groups = Dictionary(grouping: values, by: \.section)
         let ordered = names.sorted { a, b in
             if model.courseTitle != nil {
-                let ap = groups[a]?.contains(where: { $0.isPersonalFolder }) == true
-                let bp = groups[b]?.contains(where: { $0.isPersonalFolder }) == true
-                if ap != bp { return ap }
+                // Your own files first, then your own folders, then Moodle's sections.
+                func rank(_ name: String) -> Int {
+                    let items = groups[name] ?? []
+                    if items.contains(where: { $0.isPersonalFile }) { return 0 }
+                    if items.contains(where: { $0.isPersonalFolder }) { return 1 }
+                    return 2
+                }
+                let ra = rank(a), rb = rank(b)
+                if ra != rb { return ra < rb }
             }
             let general = ["allgemeines", "general", "course information"]
             let ai = general.contains(a.lowercased()), bi = general.contains(b.lowercased())
@@ -1768,9 +1770,10 @@ struct MoodleScreen: View {
         }
         return ordered.map { name in
             let items = groups[name] ?? []
-            let personal = items.filter(\.isPersonalFolder)
-            let remaining = items.filter { !$0.isPersonalFolder }
-            return (name, personal + remaining)
+            let files = items.filter(\.isPersonalFile)
+            let folders = items.filter(\.isPersonalFolder)
+            let remaining = items.filter { !$0.isPersonalFolder && !$0.isPersonalFile }
+            return (name, files + folders + remaining)
         }
     }
     var body: some View {
@@ -2083,12 +2086,10 @@ struct MoodleScreen: View {
                 }
                 if let course = model.currentCourse {
                     courseTabBar
-                    HStack(spacing: 16) {
-                        Button { openStudySheet(.marks(course)) } label: { Label("Highlights", systemImage: "highlighter") }
-                            .buttonStyle(.borderless)
-                        Spacer()
-                        courseActionsMenu(course)
-                    }
+                    Button { openStudySheet(.marks(course)) } label: { Label("Highlights", systemImage: "highlighter") }
+                    Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                    Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
+                    insertSampleMenu(course)
                     if !materialQuery.isEmpty {
                         Picker("Search in", selection: $materialEverywhere) {
                             Text("This course").tag(false)

@@ -73,6 +73,7 @@ struct MoodleLink: Identifiable, Equatable {
     }
     var isCourse: Bool { url.path == "/course/view.php" && note == nil && !isCourseTab }
     var isPersonalFolder: Bool { url.scheme == "campus-local" && url.host == "folder" }
+    var isPersonalFile: Bool { url.scheme == "campus-local" && ["pdf", "file"].contains(url.host ?? "") }
     var isPageActivity: Bool { note == nil && url.path == "/mod/page/view.php" }
     var isFolder: Bool { note == nil && (isPersonalFolder || isPageActivity || isCourseTab || ["/mod/folder/view.php", "/course/section.php"].contains(url.path)) }
     var icon: String {
@@ -1609,10 +1610,10 @@ struct MacMoodleWorkspace: View {
         let personal = model.currentCourse.map { importedPDFs.folders(course: $0.url, parent: item.url) + importedPDFs.links(course: $0.url, folder: item.url) } ?? []
         guard !local.isEmpty || remote != nil || !personal.isEmpty else { return nil }
         var seen = Set<String>()
-        // Your own folders first, then your own files, then Moodle's
+        // Your own files first, then your own folders, then Moodle's
         // materials in Moodle's order.
         let moodle = (remote ?? local) + (remote == nil ? [] : local.filter { item in !(remote ?? []).contains(where: { presentationKey($0) == presentationKey(item) }) && item.note == nil })
-        let children = personal.filter(\.isPersonalFolder) + personal.filter { !$0.isPersonalFolder } + moodle
+        let children = personal.filter { !$0.isPersonalFolder } + personal.filter(\.isPersonalFolder) + moodle
         return children.filter { seen.insert(presentationKey($0)).inserted }
     }
     private func sectionKey(_ name: String) -> String {
@@ -1743,9 +1744,15 @@ struct MacMoodleWorkspace: View {
         let groups = Dictionary(grouping: values, by: \.section)
         let ordered = names.sorted { a, b in
             if model.courseTitle != nil {
-                let ap = groups[a]?.contains(where: { $0.isPersonalFolder }) == true
-                let bp = groups[b]?.contains(where: { $0.isPersonalFolder }) == true
-                if ap != bp { return ap }
+                // Your own files first, then your own folders, then Moodle's sections.
+                func rank(_ name: String) -> Int {
+                    let items = groups[name] ?? []
+                    if items.contains(where: { $0.isPersonalFile }) { return 0 }
+                    if items.contains(where: { $0.isPersonalFolder }) { return 1 }
+                    return 2
+                }
+                let ra = rank(a), rb = rank(b)
+                if ra != rb { return ra < rb }
             }
             let general = ["allgemeines", "general", "course information"]
             let ai = general.contains(a.lowercased()), bi = general.contains(b.lowercased())
@@ -1754,9 +1761,10 @@ struct MacMoodleWorkspace: View {
         }
         return ordered.map { name in
             let items = groups[name] ?? []
-            let personal = items.filter(\.isPersonalFolder)
-            let remaining = items.filter { !$0.isPersonalFolder }
-            return (name, personal + remaining)
+            let files = items.filter(\.isPersonalFile)
+            let folders = items.filter(\.isPersonalFolder)
+            let remaining = items.filter { !$0.isPersonalFolder && !$0.isPersonalFile }
+            return (name, files + folders + remaining)
         }
     }
     var body: some View {
@@ -2063,7 +2071,7 @@ struct MacMoodleWorkspace: View {
         } catch { materialError = error.localizedDescription }
         newFolderParent = nil; newFolderCourse = nil
     }
-    /// ••• menu of a course: name search, folders, imports and samples.
+    /// ••• menu of a course: downloading and updates.
     @ViewBuilder private func courseActionsMenu(_ course: MoodleLink) -> some View {
         Menu {
             Button { configureSync(course) } label: { Label(currentSaved == nil ? "Download course" : "Sync settings", systemImage: "arrow.down.circle") }
@@ -2072,17 +2080,9 @@ struct MacMoodleWorkspace: View {
                 Button { startSync(saved) } label: { Label("Check for updates", systemImage: "arrow.triangle.2.circlepath") }
                     .disabled(offline.busy || !offline.online)
             }
-            Divider()
-            Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
-            Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
-            Menu {
-                ForEach(CampusSampleKind.allCases) { kind in
-                    Button { insertSample(kind, course: course) } label: { Label(kind.title, systemImage: kind.symbol) }
-                }
-            } label: { Label("Insert sample", systemImage: "doc.badge.plus") }
         } label: { Label("More", systemImage: "ellipsis.circle") }
             .menuStyle(.borderlessButton).fixedSize()
-            .help("Sync settings, check for updates, new folder, import folder, insert sample")
+            .help("Download course, sync settings, check for updates")
     }
     private func insertSample(_ kind: CampusSampleKind, course: MoodleLink) {
         do { try importedPDFs.insertSample(kind, course: course.url) }
@@ -2390,6 +2390,16 @@ struct MacMoodleWorkspace: View {
                         Spacer()
                         courseActionsMenu(course)
                     }.buttonStyle(.borderless)
+                    Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
+                        .buttonStyle(.borderless)
+                    Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
+                        .buttonStyle(.borderless)
+                    Menu {
+                        ForEach(CampusSampleKind.allCases) { kind in
+                            Button { insertSample(kind, course: course) } label: { Label(kind.title, systemImage: kind.symbol) }
+                        }
+                    } label: { Label("Insert sample", systemImage: "doc.badge.plus") }
+                        .menuStyle(.borderlessButton).fixedSize()
                 }
                 // ⌘F focuses the search bar; the button itself stays out of sight.
                 Button("Focus search") { searchFocused = true }

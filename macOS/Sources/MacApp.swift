@@ -346,7 +346,7 @@ private struct DesktopPlayer: View {
     var onBrowseMoodle: () -> Void = {}
     var onRestoreLecture: () -> Void = {}
     @ObservedObject private var workspace = LectureWorkspace.shared
-    @State private var showLectureNotes = true
+    @AppStorage("CampusMacShowLectureNotes") private var showLectureNotes = true
     @State private var pipActive = false
     @State private var browseRequested = false
     @State private var pipNotice: String?
@@ -358,22 +358,35 @@ private struct DesktopPlayer: View {
     @AppStorage("CampusMacVideoHeight") private var storedVideoHeight: Double = 0
     @State private var dragStart: CGFloat?
     var body: some View {
+        // One scrolling page like YouTube (and the iPhone/iPad player):
+        // the video, then the notes, then the title and buttons.
         GeometryReader { geometry in
-            let limit = max(200, geometry.size.height - 150)
-            let automatic = min(geometry.size.width * 9 / 16, geometry.size.height * 0.7)
+            let limit = max(200, geometry.size.height - 60)
+            let automatic = min(geometry.size.width * 9 / 16, geometry.size.height * 0.75)
             let height = max(200, min(storedVideoHeight > 0 ? CGFloat(storedVideoHeight) : automatic, limit))
             VStack(spacing: 0) {
                 playerHeader
-                videoArea.frame(height: height)
-                resizeHandle(current: height, limit: limit)
-                if showLectureNotes {
-                    VSplitView {
-                        infoPanel.frame(minHeight: 80, idealHeight: 150)
-                        LectureTextNotes(video: video, scope: downloads.scope, playback: playback)
-                            .frame(minHeight: 110, idealHeight: 220)
+                ScrollView {
+                    VStack(spacing: 0) {
+                        videoArea.frame(height: height)
+                        resizeHandle(current: height, limit: limit)
+                        if showLectureNotes {
+                            LectureTextNotes(video: video, scope: downloads.scope, playback: playback,
+                                             onHide: { withAnimation(.easeOut(duration: 0.15)) { showLectureNotes = false } })
+                                .frame(height: 300)
+                        } else {
+                            Button { withAnimation(.easeOut(duration: 0.15)) { showLectureNotes = true } } label: {
+                                HStack {
+                                    Image(systemName: "chevron.right").font(.caption.bold())
+                                    Label("Lecture notes", systemImage: "note.text").font(.headline)
+                                    Spacer()
+                                    Text("Show").foregroundStyle(.secondary)
+                                }.padding(12).contentShape(Rectangle())
+                            }.buttonStyle(.plain).help("Show lecture notes")
+                        }
+                        Divider()
+                        infoPanel
                     }
-                } else {
-                    infoPanel.frame(maxHeight: .infinity, alignment: .top)
                 }
             }
         }
@@ -408,7 +421,6 @@ private struct DesktopPlayer: View {
             HStack {
                 Label("Now watching", systemImage: "play.rectangle").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                 Spacer()
-                Button { showLectureNotes.toggle() } label: { Label(showLectureNotes ? "Hide notes" : "Show notes", systemImage: "note.text") }
                 Button { store.player = nil } label: { Image(systemName: "xmark.circle.fill").font(.title2) }.buttonStyle(.plain).help("Close lecture")
             }.padding(.horizontal, 14).padding(.vertical, 8)
     }
@@ -453,7 +465,7 @@ private struct DesktopPlayer: View {
             }
     }
     private var infoPanel: some View {
-            ScrollView {
+            Group {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(video.lecture.title).font(.title2.bold()).textSelection(.enabled)
                     Text(video.courseName).font(.subheadline).foregroundStyle(.secondary)

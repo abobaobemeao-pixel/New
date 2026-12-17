@@ -1355,8 +1355,6 @@ struct MoodleScreen: View {
     @State private var externalStart: UUID?
     @State private var materialQuery = ""
     @State private var materialEverywhere = false
-    @State private var showNameSearch = false
-    @FocusState private var nameSearchFocused: Bool
     @State private var syncChoice: MoodleLink?
     @State private var includeLarge = false
     @State private var removeCourse: OfflineMoodleCourse?
@@ -1438,7 +1436,6 @@ struct MoodleScreen: View {
     /// ••• menu of a course: name search, folders, imports and samples.
     @ViewBuilder private func courseActionsMenu(_ course: MoodleLink) -> some View {
         Menu {
-            Button { showNameSearch = true; nameSearchFocused = true } label: { Label("Search names and folders", systemImage: "magnifyingglass") }
             Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
             Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
             Menu {
@@ -1829,6 +1826,10 @@ struct MoodleScreen: View {
                         if let course = model.currentCourse {
                             Button { configureSync(course) } label: { Label(currentSaved == nil ? "Download course" : "Sync settings", systemImage: "arrow.down.circle") }
                                 .disabled(offline.busy || !offline.online)
+                            if let saved = currentSaved {
+                                Button { startSync(saved) } label: { Label("Check for updates", systemImage: "arrow.triangle.2.circlepath") }
+                                    .disabled(offline.busy || !offline.online)
+                            }
                         }
                         if model.courseTitle == nil {
                             Button { search = ""; showDownloaded = false; showHidden.toggle() } label: {
@@ -2094,24 +2095,11 @@ struct MoodleScreen: View {
                             Text("All materials").tag(true)
                         }.pickerStyle(.segmented)
                     }
-                    if showNameSearch {
-                        HStack {
-                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                            TextField("Search names and folders", text: $search).focused($nameSearchFocused)
-                                .autocorrectionDisabled()
-                            Button { search = ""; showNameSearch = false } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                                .buttonStyle(.borderless).accessibilityLabel("Close name search")
-                        }
-                    }
                     if let saved = currentSaved {
                         let materials = saved.entries.filter { !$0.link.isFolder }
                         Text("Version \(saved.version) · \(materials.filter { offline.isViewed($0.url, course: saved.url) }.count)/\(materials.count) viewed")
                             .font(.caption).foregroundStyle(.secondary)
-                        Button { startSync(saved) } label: { Label("Check for updates", systemImage: "arrow.triangle.2.circlepath") }.disabled(!offline.online || offline.busy)
                     }
-                    Button { configureSync(course) } label: {
-                        Label(currentSaved == nil ? "Download course" : "Sync settings", systemImage: "arrow.down.circle")
-                    }.disabled(!offline.online || offline.busy)
                 }
                 if offline.busy {
                     ProgressView(value: offline.progress)
@@ -2309,7 +2297,7 @@ struct MoodleScreen: View {
         // folders are searched from the ••• menu.
         .searchable(text: model.courseTitle == nil ? $search : $materialQuery,
                     prompt: model.courseTitle == nil ? "Search courses" : (materialEverywhere ? "Search in all materials" : "Search in this course's materials"))
-        .onChange(of: model.courseTitle) { _, _ in materialQuery = ""; showNameSearch = false }
+        .onChange(of: model.courseTitle) { _, _ in materialQuery = "" }
         .refreshable { refreshCourse() }
         .background(Color(uiColor: .systemGroupedBackground))
     }

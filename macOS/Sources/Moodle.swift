@@ -1406,8 +1406,6 @@ struct MacMoodleWorkspace: View {
     @State private var externalStart: UUID?
     @State private var materialQuery = ""
     @State private var materialEverywhere = false
-    @State private var showNameSearch = false
-    @FocusState private var nameSearchFocused: Bool
     @State private var offlineCourseID: String?
     @State private var syncChoice: MoodleLink?
     @State private var includeLarge = false
@@ -2068,7 +2066,13 @@ struct MacMoodleWorkspace: View {
     /// ••• menu of a course: name search, folders, imports and samples.
     @ViewBuilder private func courseActionsMenu(_ course: MoodleLink) -> some View {
         Menu {
-            Button { showNameSearch = true; nameSearchFocused = true } label: { Label("Search names and folders", systemImage: "magnifyingglass") }
+            Button { configureSync(course) } label: { Label(currentSaved == nil ? "Download course" : "Sync settings", systemImage: "arrow.down.circle") }
+                .disabled(offline.busy || !offline.online)
+            if let saved = currentSaved {
+                Button { startSync(saved) } label: { Label("Check for updates", systemImage: "arrow.triangle.2.circlepath") }
+                    .disabled(offline.busy || !offline.online)
+            }
+            Divider()
             Button { requestFolder() } label: { Label("New folder", systemImage: "folder.badge.plus") }
             Button { importDirectory(into: nil) } label: { Label("Import folder", systemImage: "folder.badge.plus") }
             Menu {
@@ -2078,7 +2082,7 @@ struct MacMoodleWorkspace: View {
             } label: { Label("Insert sample", systemImage: "doc.badge.plus") }
         } label: { Label("More", systemImage: "ellipsis.circle") }
             .menuStyle(.borderlessButton).fixedSize()
-            .help("Search names, new folder, import folder, insert sample")
+            .help("Sync settings, check for updates, new folder, import folder, insert sample")
     }
     private func insertSample(_ kind: CampusSampleKind, course: MoodleLink) {
         do { try importedPDFs.insertSample(kind, course: course.url) }
@@ -2378,14 +2382,6 @@ struct MacMoodleWorkspace: View {
                             Text("All materials").tag(true)
                         }.pickerStyle(.segmented).labelsHidden()
                     }
-                    if showNameSearch {
-                        HStack {
-                            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                            TextField("Search names and folders", text: $search).textFieldStyle(.plain).focused($nameSearchFocused)
-                            Button { search = ""; showNameSearch = false } label: { Image(systemName: "xmark.circle.fill") }.buttonStyle(.plain)
-                                .help("Close name search")
-                        }.padding(9).background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-                    }
                 }
                 if let course = model.currentCourse {
                     courseTabBar
@@ -2404,7 +2400,6 @@ struct MacMoodleWorkspace: View {
                         Label("Version \(saved.version) · \(saved.entries.filter { !$0.link.isFolder && offline.isViewed($0.url, course: saved.url) }.count)/\(saved.entries.filter { !$0.link.isFolder }.count) viewed", systemImage: "arrow.down.circle.fill")
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Check for updates") { startSync(saved) }.disabled(!offline.online || offline.busy)
                     }.font(.caption)
                 }
                 if offline.busy {
@@ -2581,7 +2576,7 @@ struct MacMoodleWorkspace: View {
                 }
             }
         }.frame(maxHeight: .infinity)
-        .onChange(of: model.courseTitle) { _, _ in materialQuery = ""; showNameSearch = false }
+        .onChange(of: model.courseTitle) { _, _ in materialQuery = "" }
     }
     private func beginCheckboxEditing(_ file: MoodleFile) {
         do {

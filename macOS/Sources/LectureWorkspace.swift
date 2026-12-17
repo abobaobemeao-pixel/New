@@ -48,12 +48,23 @@ import AVFoundation
     let scope: String
     var playback: NativePlayback?
     var floating = false
+    /// Shows a hide button next to the title (the player's notes).
+    var onHide: (() -> Void)? = nil
     @ObservedObject private var notes = CampusLectureTextStore.shared
     @ObservedObject private var panels = LectureNotesPanelController.shared
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label("Lecture notes", systemImage: "note.text").font(.headline)
+                if let onHide {
+                    Button(action: onHide) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.down").font(.caption.bold())
+                            Label("Lecture notes", systemImage: "note.text").font(.headline)
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain).help("Hide lecture notes")
+                } else {
+                    Label("Lecture notes", systemImage: "note.text").font(.headline)
+                }
                 Spacer()
                 if let playback {
                     Button {

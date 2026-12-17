@@ -8,6 +8,7 @@
 import Foundation
 import PDFKit
 import SwiftUI
+import Combine
 
 // MARK: - Opening a PDF at a page
 
@@ -703,18 +704,46 @@ extension View {
 // MARK: - Featured and hidden courses
 
 /// Featured courses (shown first, in their own section) and courses hidden in
-/// CampusStream, for Moodle and external courses. Kept on this device.
+/// CampusStream, for Moodle and external courses.
+///
+/// Featured syncs for Moodle courses, and for external courses whose "Sync
+/// this course" is on: it travels as a reading-progress record (an on/off
+/// value, newest wins) under its own key, so the sync helper and older
+/// builds pass it on unchanged. The order of the Featured section and hidden
+/// courses stay on each device.
 @MainActor final class CampusCourseFlags: ObservableObject {
     static let shared = CampusCourseFlags()
     static let featuredSection = "Featured"
-    @Published private(set) var featured: [String]
+    /// The order courses were featured in on this device.
+    @Published private(set) var order: [String]
     @Published private(set) var hidden: Set<String>
     private let featuredKey = "CampusCourseFlags.featured"
     private let hiddenKey = "CampusCourseFlags.hidden"
+    private var progressWatch: AnyCancellable?
 
     private init() {
-        featured = UserDefaults.standard.stringArray(forKey: featuredKey) ?? []
+        order = UserDefaults.standard.stringArray(forKey: featuredKey) ?? []
         hidden = Set(UserDefaults.standard.stringArray(forKey: hiddenKey) ?? [])
+        // A featured mark received from another device redraws the lists.
+        progressWatch = CampusProgress.shared.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.objectWillChange.send() }
+        }
+    }
+    /// The synced record for a course, nil when it does not sync.
+    private func synced(_ key: String) -> (id: String, scope: String)? {
+        if key.hasPrefix("moodle:") { return (CampusProgress.key("moodle", "featured|" + key), "moodle") }
+        if key.hasPrefix("external:"), let id = UUID(uuidString: String(key.dropFirst("external:".count))),
+           ExternalCourseStudy.courses.first(where: { $0.id == id })?.syncs == true {
+            return (CampusProgress.key("external", "featured|" + key), "external")
+        }
+        return nil
+    }
+    /// Featured courses among `candidates` (and any featured here before),
+    /// in the order they were featured; ones featured on another device last.
+    func featuredKeys(among candidates: [String]) -> [String] {
+        var result = order.filter { isFeatured($0) }
+        for key in candidates where !result.contains(key) && isFeatured(key) { result.append(key) }
+        return result
     }
     /// The external course a Featured row stands for.
     static func externalCourse(_ url: URL) -> UUID? {
@@ -729,12 +758,17 @@ extension View {
     }
     static func key(external id: UUID) -> String { "external:" + id.uuidString }
 
-    func isFeatured(_ key: String?) -> Bool { key.map(featured.contains) ?? false }
+    func isFeatured(_ key: String?) -> Bool {
+        guard let key else { return false }
+        if let record = synced(key), let value = CampusProgress.shared.value(record.id) { return value }
+        return order.contains(key)
+    }
     func isHidden(_ key: String?) -> Bool { key.map(hidden.contains) ?? false }
     func setFeatured(_ key: String, _ on: Bool) {
-        featured.removeAll { $0 == key }
-        if on { featured.append(key) }
-        UserDefaults.standard.set(featured, forKey: featuredKey)
+        order.removeAll { $0 == key }
+        if on { order.append(key) }
+        UserDefaults.standard.set(order, forKey: featuredKey)
+        if let record = synced(key) { CampusProgress.shared.set(record.id, scope: record.scope, viewed: on) }
     }
     func setHidden(_ key: String, _ on: Bool) {
         if on { hidden.insert(key) } else { hidden.remove(key) }
@@ -756,7 +790,8 @@ extension View {
         let visible = list.filter { !isHidden(Self.key(moodle: $0.url)) }
         let pool = visible + known.filter { !isHidden(Self.key(moodle: $0.url)) }
         let externals = includeExternal ? ExternalCourseStudy.courses : []
-        let top = featured.compactMap { key -> MoodleLink? in
+        let candidates = pool.compactMap { Self.key(moodle: $0.url) } + externals.map { Self.key(external: $0.id) }
+        let top = featuredKeys(among: candidates).compactMap { key -> MoodleLink? in
             if let course = pool.first(where: { Self.key(moodle: $0.url) == key }) {
                 return MoodleLink(title: course.title, url: course.url, section: Self.featuredSection,
                                   hidden: course.hidden, visibilityAction: course.visibilityAction)

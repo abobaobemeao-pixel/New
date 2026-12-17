@@ -924,12 +924,13 @@ private enum ExternalSync {
 
 /// Study tools (search, highlights, storage) reach external courses here.
 @MainActor enum ExternalCourseStudy {
-    struct Course { let id: UUID; let title: String; let folder: URL }
+    struct Course { let id: UUID; let title: String; let folder: URL; let syncs: Bool }
     struct File { let course: String; let title: String; let url: URL }
     static var courses: [Course] {
         let library = ExternalCourseLibrary.shared
         return library.courses.map { Course(id: $0.id, title: $0.title,
-                                            folder: library.root.appendingPathComponent($0.id.uuidString, isDirectory: true)) }
+                                            folder: library.root.appendingPathComponent($0.id.uuidString, isDirectory: true),
+                                            syncs: $0.syncs) }
     }
     static func files(course id: UUID? = nil) -> [File] {
         let library = ExternalCourseLibrary.shared
@@ -1082,7 +1083,8 @@ private enum ExternalSync {
     }
     /// Featured courses in the order they were featured.
     private var featuredCourses: [ExternalCourse] {
-        courseFlags.featured.compactMap { key in courses.first { CampusCourseFlags.key(external: $0.id) == key } }
+        courseFlags.featuredKeys(among: courses.map { CampusCourseFlags.key(external: $0.id) })
+            .compactMap { key in courses.first { CampusCourseFlags.key(external: $0.id) == key } }
     }
     private struct Row: Identifiable {
         let item: ExternalItem

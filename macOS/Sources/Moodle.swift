@@ -2331,7 +2331,8 @@ struct MacMoodleWorkspace: View {
             } else {
                 List {
                     let matching = offline.courses.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }
-                    let featured = courseFlags.featured.compactMap { key in matching.first { CampusCourseFlags.key(moodle: $0.url) == key } }
+                    let featured = courseFlags.featuredKeys(among: matching.compactMap { CampusCourseFlags.key(moodle: $0.url) })
+                        .compactMap { key in matching.first { CampusCourseFlags.key(moodle: $0.url) == key } }
                     if !featured.isEmpty {
                         Section(CampusCourseFlags.featuredSection) {
                             ForEach(featured) { saved in offlineCourseRow(saved) }

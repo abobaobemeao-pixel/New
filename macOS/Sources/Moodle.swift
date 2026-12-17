@@ -1408,6 +1408,8 @@ struct MacMoodleWorkspace: View {
     /// Set by the window toolbar's "Hide bars" button: while a PDF is open,
     /// the CampusStream bar, the Moodle toolbar and the PDF header are hidden.
     @AppStorage("CampusMacReaderFocus") private var readerFocus = false
+    /// "Hide all" in the title bar also hides the course sidebar while a PDF is open.
+    @AppStorage("CampusMacSidesHidden") private var sidesHidden = false
     @State private var materialQuery = ""
     @State private var materialEverywhere = false
     @State private var offlineCourseID: String?
@@ -1854,7 +1856,7 @@ struct MacMoodleWorkspace: View {
                 }
                 if model.nativeMode || offlineMode || showExternal {
                     GeometryReader { geometry in
-                        let showSidebar = !hideMaterialSidebar || model.preview == nil
+                        let showSidebar = !(hideMaterialSidebar || sidesHidden) || model.preview == nil
                         let maxSidebarWidth = max(220, min(520, geometry.size.width - 420))
                         HStack(spacing: 0) {
                             if showSidebar {
@@ -2665,6 +2667,7 @@ struct MacMoodleWorkspace: View {
                 if !readerFocus {
                 HStack {
                     Button {
+                        if sidesHidden { sidesHidden = false; hideMaterialSidebar = false; return }
                         if hideMaterialSidebar {
                             materialSidebarWidth = compactSidebarWidth
                             sidebarDragStart = nil

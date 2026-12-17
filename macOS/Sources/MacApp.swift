@@ -38,6 +38,10 @@ struct DesktopRoot: View {
     @AppStorage("CampusMacReaderFocus") private var readerFocus = false
     /// "Hide bars" while a lecture plays: only the lecture page is shown.
     private var lectureFocus: Bool { readerFocus && store.player != nil }
+    @AppStorage("CampusMacSidesHidden") private var sidesHidden = false
+    @State private var columns: NavigationSplitViewVisibility = .all
+    /// "Hide all" while a lecture plays: the navigation column and the lecture list too.
+    private var lectureSidesHidden: Bool { sidesHidden && store.player != nil }
     @EnvironmentObject private var downloads: DownloadStore
     @StateObject private var playback = NativePlayback()
     @ObservedObject private var workspace = LectureWorkspace.shared
@@ -116,7 +120,7 @@ struct DesktopRoot: View {
             Divider()
             }
             HStack(spacing: 0) {
-                if !lectureFocus && (showLectureSidebar || store.player == nil) {
+                if !lectureFocus && !lectureSidesHidden && (showLectureSidebar || store.player == nil) {
                     browser.frame(width: 310)
                     Divider()
                 }
@@ -137,7 +141,9 @@ struct DesktopRoot: View {
         }
     }
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: Binding(
+            get: { lectureSidesHidden ? .detailOnly : columns },
+            set: { if !lectureSidesHidden { columns = $0 } })) {
             navigationSidebar
         } detail: {
             lectureDetail
@@ -634,6 +640,7 @@ private struct MacCampusRoot: View {
     /// "Hide bars" in the window toolbar: while reading a PDF in Moodle or
     /// watching a lecture, everything above the content is hidden.
     @AppStorage("CampusMacReaderFocus") private var readerFocus = false
+    @AppStorage("CampusMacSidesHidden") private var sidesHidden = false
     @EnvironmentObject private var store: Store
     private var focusAvailable: Bool { (area == .moodle && moodle.preview != nil) || (area == .live && store.player != nil) }
     private var barHidden: Bool { readerFocus && focusAvailable }
@@ -651,6 +658,22 @@ private struct MacCampusRoot: View {
                     .keyboardShortcut("b", modifiers: [.command, .shift])
                     .disabled(!focusAvailable)
                     .help(readerFocus ? "Show the bars again (⇧⌘B)" : "Hide the bars above the PDF or lecture (⇧⌘B)")
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    // Hides (or brings back) the top bars and the side panels together.
+                    let allHidden = readerFocus && sidesHidden
+                    Button {
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            readerFocus = !allHidden
+                            sidesHidden = !allHidden
+                        }
+                    } label: {
+                        Label(allHidden ? "Show all panels" : "Hide all panels",
+                              systemImage: allHidden ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right")
+                    }
+                    .keyboardShortcut("b", modifiers: [.command, .option])
+                    .disabled(!focusAvailable)
+                    .help(allHidden ? "Show the bars and side panels again (⌥⌘B)" : "Hide the bars and side panels: only the PDF or lecture stays (⌥⌘B)")
                 }
             }
     }

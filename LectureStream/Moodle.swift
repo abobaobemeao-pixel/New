@@ -3919,6 +3919,12 @@ private struct CampusReaderStudyButtons: View {
     let showOverview: () -> Void
     var body: some View {
         if marker.enabled {
+            // ⌘Z / ⇧⌘Z undo and redo marks, notes and bookmarks. Disabled
+            // when there is nothing to undo, so text fields keep their own undo.
+            Button("Undo mark") { marker.undo() }.keyboardShortcut("z", modifiers: .command)
+                .disabled(!marker.canUndo).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+            Button("Redo mark") { marker.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!marker.canRedo).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
             let marked = marker.bookmarkedPages.contains(page - 1)
             Button { marker.toggleBookmark(page: page - 1) } label: {
                 Label(marked ? "Remove bookmark" : "Bookmark page", systemImage: marked ? "bookmark.fill" : "bookmark")

@@ -68,6 +68,16 @@ struct CampusMarkerColor: Sendable, Identifiable {
     func platformColor(for kind: CampusTextMarkupKind) -> CampusPlatformColor {
         CampusPlatformColor(red: red, green: green, blue: blue, alpha: kind == .highlight ? 0.5 : 1)
     }
+    /// The colour of an existing mark (to put it back on undo).
+    static func of(_ annotation: PDFAnnotation) -> CampusMarkerColor {
+        var r: CGFloat = 1, g: CGFloat = 0.86, b: CGFloat = 0.2, a: CGFloat = 1
+        #if os(macOS)
+        if let rgb = annotation.color.usingColorSpace(.deviceRGB) { rgb.getRed(&r, green: &g, blue: &b, alpha: &a) }
+        #else
+        _ = annotation.color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        #endif
+        return CampusMarkerColor(name: "Restored", red: r, green: g, blue: b)
+    }
 }
 
 /// One change to save into the annotated PDF.
@@ -136,6 +146,74 @@ struct CampusTextMarkupEdit: Sendable {
     var enabled: Bool { onEdits != nil }
     var color: CampusMarkerColor { CampusMarkerColor.all.first { $0.name == colorName } ?? CampusMarkerColor.all[0] }
 
+    // MARK: Undo (⌘Z) and redo (⇧⌘Z)
+
+    private struct Step { let undo: [CampusTextMarkupEdit]; let redo: [CampusTextMarkupEdit] }
+    private var undoSteps: [Step] = []
+    private var redoSteps: [Step] = []
+    private weak var undoDocument: PDFDocument?
+    @Published private(set) var canUndo = false
+    @Published private(set) var canRedo = false
+    private func record(_ done: [CampusTextMarkupEdit], inverse: [CampusTextMarkupEdit]) {
+        guard !done.isEmpty else { return }
+        if undoDocument !== view?.document { undoSteps = []; redoSteps = []; undoDocument = view?.document }
+        undoSteps.append(Step(undo: inverse, redo: done))
+        if undoSteps.count > 200 { undoSteps.removeFirst() }
+        redoSteps.removeAll()
+        updateUndoState()
+    }
+    private func updateUndoState() {
+        let same = undoDocument != nil && undoDocument === view?.document
+        let u = same && !undoSteps.isEmpty, r = same && !redoSteps.isEmpty
+        if u != canUndo { canUndo = u }
+        if r != canRedo { canRedo = r }
+    }
+    func undo() {
+        updateUndoState()
+        guard canUndo, let onEdits, let step = undoSteps.popLast() else { return }
+        applyLocally(step.undo)
+        onEdits(step.undo)
+        redoSteps.append(step)
+        updateUndoState()
+    }
+    func redo() {
+        updateUndoState()
+        guard canRedo, let onEdits, let step = redoSteps.popLast() else { return }
+        applyLocally(step.redo)
+        onEdits(step.redo)
+        undoSteps.append(step)
+        updateUndoState()
+    }
+    /// Shows edits on the open document, the same way they are saved.
+    private func applyLocally(_ edits: [CampusTextMarkupEdit]) {
+        guard let document = view?.document else { return }
+        for edit in edits {
+            guard let page = document.page(at: edit.page) else { continue }
+            switch edit.action {
+            case .add(let kind, let rect, let color):
+                page.addAnnotation(CampusTextMarkupEdit.annotation(kind, rect, color))
+            case .remove(let kind, let rect):
+                if let existing = page.annotations.first(where: { CampusTextMarkupEdit.matches($0, kind, rect) }) { page.removeAnnotation(existing) }
+            case .note(let kind, let rect, let text):
+                if let existing = page.annotations.first(where: { CampusTextMarkupEdit.matches($0, kind, rect) }) { existing.contents = text.isEmpty ? nil : text }
+            case .bookmark(let title):
+                CampusBookmarks.add(document, page: edit.page, title: title)
+            case .unbookmark:
+                CampusBookmarks.remove(document, page: edit.page)
+            }
+        }
+        refreshBookmarks()
+        selectionChanged()
+    }
+    /// Edits that put removed marks back, with their colour and note.
+    private static func restoring(_ annotation: PDFAnnotation, kind: CampusTextMarkupKind, page: Int) -> [CampusTextMarkupEdit] {
+        var edits = [CampusTextMarkupEdit(page: page, action: .add(kind, annotation.bounds, CampusMarkerColor.of(annotation)))]
+        if let note = annotation.contents, !note.isEmpty {
+            edits.append(CampusTextMarkupEdit(page: page, action: .note(kind, annotation.bounds, note)))
+        }
+        return edits
+    }
+
     func selectionChanged() {
         let text = view?.currentSelection?.string?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let value = enabled && !text.isEmpty
@@ -168,14 +246,17 @@ struct CampusTextMarkupEdit: Sendable {
     func removeMarksInSelection() {
         guard let onEdits, let view, let document = view.document else { return }
         var edits: [CampusTextMarkupEdit] = []
+        var inverse: [CampusTextMarkupEdit] = []
         for (annotation, page) in marksInSelection() {
             guard let kind = CampusTextMarkupKind.of(annotation) else { continue }
-            edits.append(CampusTextMarkupEdit(page: document.index(for: page), action: .remove(kind, annotation.bounds)))
+            let index = document.index(for: page)
+            edits.append(CampusTextMarkupEdit(page: index, action: .remove(kind, annotation.bounds)))
+            inverse += Self.restoring(annotation, kind: kind, page: index)
             page.removeAnnotation(annotation)
         }
         view.clearSelection()
         selectionChanged()
-        if !edits.isEmpty { onEdits(edits) }
+        if !edits.isEmpty { record(edits, inverse: inverse); onEdits(edits) }
     }
     /// Marks the selected text line by line, shows it at once and hands the
     /// change over for saving.
@@ -193,7 +274,13 @@ struct CampusTextMarkupEdit: Sendable {
         }
         view.clearSelection()
         selectionChanged()
-        if !edits.isEmpty { onEdits(edits) }
+        if !edits.isEmpty {
+            record(edits, inverse: edits.reversed().compactMap { edit in
+                if case .add(let kind, let rect, _) = edit.action { return CampusTextMarkupEdit(page: edit.page, action: .remove(kind, rect)) }
+                return nil
+            })
+            onEdits(edits)
+        }
     }
     /// The topmost mark at a point in view coordinates.
     func mark(at point: CGPoint) -> (PDFAnnotation, PDFPage)? {
@@ -227,8 +314,12 @@ struct CampusTextMarkupEdit: Sendable {
         guard let target = noteTarget, let onEdits, let kind = CampusTextMarkupKind.of(target.annotation),
               let document = target.page.document else { noteTarget = nil; return }
         let text = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let old = target.annotation.contents ?? ""
         target.annotation.contents = text.isEmpty ? nil : text
-        onEdits([CampusTextMarkupEdit(page: document.index(for: target.page), action: .note(kind, target.annotation.bounds, text))])
+        let index = document.index(for: target.page)
+        let edit = CampusTextMarkupEdit(page: index, action: .note(kind, target.annotation.bounds, text))
+        record([edit], inverse: [CampusTextMarkupEdit(page: index, action: .note(kind, target.annotation.bounds, old))])
+        onEdits([edit])
         noteTarget = nil
     }
     func refreshBookmarks() {
@@ -237,13 +328,17 @@ struct CampusTextMarkupEdit: Sendable {
     }
     func toggleBookmark(page index: Int) {
         guard let onEdits, let document = view?.document, index >= 0, index < document.pageCount else { return }
-        if CampusBookmarks.contains(document, page: index) {
+        if let old = CampusBookmarks.list(document).first(where: { $0.page == index }) {
             CampusBookmarks.remove(document, page: index)
-            onEdits([CampusTextMarkupEdit(page: index, action: .unbookmark)])
+            let edit = CampusTextMarkupEdit(page: index, action: .unbookmark)
+            record([edit], inverse: [CampusTextMarkupEdit(page: index, action: .bookmark(old.title))])
+            onEdits([edit])
         } else {
             let title = "Page \(index + 1)"
             CampusBookmarks.add(document, page: index, title: title)
-            onEdits([CampusTextMarkupEdit(page: index, action: .bookmark(title))])
+            let edit = CampusTextMarkupEdit(page: index, action: .bookmark(title))
+            record([edit], inverse: [CampusTextMarkupEdit(page: index, action: .unbookmark)])
+            onEdits([edit])
         }
         refreshBookmarks()
     }
@@ -266,8 +361,11 @@ struct CampusTextMarkupEdit: Sendable {
         guard let index = bookmarkNamePage, let onEdits, let document = view?.document else { bookmarkNamePage = nil; return }
         let typed = String(bookmarkName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(200))
         let title = typed.isEmpty ? "Page \(index + 1)" : typed
+        let old = CampusBookmarks.list(document).first { $0.page == index }?.title
         CampusBookmarks.add(document, page: index, title: title)
-        onEdits([CampusTextMarkupEdit(page: index, action: .bookmark(title))])
+        let edit = CampusTextMarkupEdit(page: index, action: .bookmark(title))
+        record([edit], inverse: [CampusTextMarkupEdit(page: index, action: old.map { CampusTextMarkupEdit.Action.bookmark($0) } ?? CampusTextMarkupEdit.Action.unbookmark)])
+        onEdits([edit])
         bookmarkNamePage = nil
         refreshBookmarks()
     }
@@ -300,7 +398,11 @@ struct CampusTextMarkupEdit: Sendable {
     func remove(_ annotation: PDFAnnotation, on page: PDFPage) {
         guard let onEdits, let kind = CampusTextMarkupKind.of(annotation), let document = page.document else { return }
         let rect = annotation.bounds
+        let index = document.index(for: page)
+        let inverse = Self.restoring(annotation, kind: kind, page: index)
         page.removeAnnotation(annotation)
-        onEdits([CampusTextMarkupEdit(page: document.index(for: page), action: .remove(kind, rect))])
+        let edit = CampusTextMarkupEdit(page: index, action: .remove(kind, rect))
+        record([edit], inverse: inverse)
+        onEdits([edit])
     }
 }

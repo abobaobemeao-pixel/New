@@ -2900,7 +2900,7 @@ private struct MoodlePDFReader: View {
                             .disabled(matches.isEmpty).accessibilityLabel("Next match")
                     } else if marker.hasSelection {
                         // Text is selected: mark it without leaving reading mode.
-                        // ⌃A highlight, ⌃S underline, ⌃D strike through, ⌃F remove:
+                        // ⌃A highlight, ⌃S underline, ⌃D strike through, ⌃Q remove:
                         // the same keys on English and German keyboards.
                         ForEach(CampusTextMarkupKind.allCases, id: \.self) { kind in
                             let key: KeyEquivalent = kind == .highlight ? "a" : kind == .underline ? "s" : "d"
@@ -2909,8 +2909,8 @@ private struct MoodlePDFReader: View {
                                 .help(kind.title + " (⌃" + String(key.character).uppercased() + ")")
                         }
                         Button(role: .destructive) { marker.removeMarksInSelection() } label: { Label("Remove marks", systemImage: "eraser") }
-                            .keyboardShortcut("f", modifiers: .control)
-                            .help("Remove marks (⌃F)")
+                            .keyboardShortcut("q", modifiers: .control)
+                            .help("Remove marks (⌃Q)")
                             .opacity(marker.selectionHasMarks ? 1 : 0)
                             .disabled(!marker.selectionHasMarks)
                             .accessibilityHidden(!marker.selectionHasMarks)
@@ -3228,6 +3228,12 @@ private struct CampusReaderStudyButtons: View {
     let showOverview: () -> Void
     var body: some View {
         if marker.enabled {
+            // ⌘Z / ⇧⌘Z undo and redo marks, notes and bookmarks. Disabled
+            // when there is nothing to undo, so text fields keep their own undo.
+            Button("Undo mark") { marker.undo() }.keyboardShortcut("z", modifiers: .command)
+                .disabled(!marker.canUndo).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
+            Button("Redo mark") { marker.redo() }.keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!marker.canRedo).frame(width: 0, height: 0).opacity(0).accessibilityHidden(true)
             let marked = marker.bookmarkedPages.contains(page - 1)
             Button { marker.toggleBookmark(page: page - 1) } label: {
                 Label(marked ? "Remove bookmark" : "Bookmark page", systemImage: marked ? "bookmark.fill" : "bookmark")

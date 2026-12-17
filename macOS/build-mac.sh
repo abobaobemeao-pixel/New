@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bash build-remux.sh
 mkdir -p build/icon/AppIcon.iconset
-swift ../scripts/create-icon.swift build/icon/source.png
+swift ../scripts/create-icon.swift build/icon/source.png mac
 for size in 16 32 128 256 512; do
   sips -z "$size" "$size" build/icon/source.png --out "build/icon/AppIcon.iconset/icon_$size"x"$size.png" >/dev/null
   double=$((size*2))

@@ -729,6 +729,17 @@ extension View {
         progressWatch = CampusProgress.shared.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async { self?.objectWillChange.send() }
         }
+        // Courses featured before the mark synced (or before their sync was
+        // switched on) send their mark now.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in self?.shareLocalMarks() }
+    }
+    /// Sends the featured mark of every course featured on this device that
+    /// syncs but has no synced record yet.
+    func shareLocalMarks() {
+        for key in order {
+            guard let record = synced(key), CampusProgress.shared.value(record.id) == nil else { continue }
+            CampusProgress.shared.set(record.id, scope: record.scope, viewed: true)
+        }
     }
     /// The synced record for a course, nil when it does not sync.
     private func synced(_ key: String) -> (id: String, scope: String)? {

@@ -620,7 +620,11 @@ private enum ExternalSync {
             value.items?[i].date = Date()
         }
     }
-    func setSync(_ course: ExternalCourse, _ value: Bool) { update(course.id) { $0.sync = value; $0.date = Date() } }
+    func setSync(_ course: ExternalCourse, _ value: Bool) {
+        update(course.id) { $0.sync = value; $0.date = Date() }
+        // A course featured here before its sync was on shares that mark now.
+        if value { CampusCourseFlags.shared.shareLocalMarks() }
+    }
     func setLarge(_ course: ExternalCourse, _ value: Bool) { update(course.id) { $0.large = value; $0.date = Date() } }
 
     // MARK: Courses

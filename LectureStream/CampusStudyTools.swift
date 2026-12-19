@@ -876,13 +876,14 @@ extension View {
 // MARK: - Sample files
 
 enum CampusSampleKind: String, CaseIterable, Identifiable {
-    case blankPDF, checkeredPDF, thoughts
+    case blankPDF, checkeredPDF, thoughts, note
     var id: String { rawValue }
     var title: String {
         switch self {
         case .blankPDF: return "PDF with a blank page"
         case .checkeredPDF: return "PDF with a checkered page"
         case .thoughts: return "Empty text file “thoughts”"
+        case .note: return "Note with checklists and pictures"
         }
     }
     var symbol: String {
@@ -890,6 +891,7 @@ enum CampusSampleKind: String, CaseIterable, Identifiable {
         case .blankPDF: return "doc"
         case .checkeredPDF: return "squareshape.split.3x3"
         case .thoughts: return "doc.plaintext"
+        case .note: return "note.text"
         }
     }
     /// Writes the sample into a fresh temporary folder and returns the file.
@@ -900,6 +902,10 @@ enum CampusSampleKind: String, CaseIterable, Identifiable {
         case .thoughts:
             let url = folder.appendingPathComponent("thoughts.txt")
             try Data().write(to: url)
+            return url
+        case .note:
+            let url = folder.appendingPathComponent("Note.md")
+            try Data("# Note\n\n- [ ] \n".utf8).write(to: url)
             return url
         case .blankPDF, .checkeredPDF:
             let url = folder.appendingPathComponent(self == .blankPDF ? "Blank page.pdf" : "Checkered page.pdf")

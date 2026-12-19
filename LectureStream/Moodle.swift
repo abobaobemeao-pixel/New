@@ -2553,6 +2553,8 @@ private struct MoodleFileSheet: View {
                                     markMode: checkboxEditing && checkboxMarkMode, markSize: CGFloat(checkboxSize),
                                     onTextMarkup: markup.editing || checkboxEditing ? nil : { saveTextMarkup($0) },
                                     adoptedURL: adoptedURL)
+                } else if CampusNoteFormat.isNote(current.url) {
+                    CampusNoteDocumentView(url: current.url)
                 } else if CampusTextFile.isText(current.url) {
                     CampusTextDocumentView(url: current.url)
                 } else if QLPreviewController.canPreview(current.url as NSURL) {

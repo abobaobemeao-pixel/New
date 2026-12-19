@@ -2718,6 +2718,8 @@ struct MacMoodleWorkspace: View {
                                     onTextMarkup: checkboxEditing ? nil : { saveTextMarkup($0) },
                                     adoptedURL: adoptedURL)
                         .id(checkboxSavedURL == file.id ? checkboxReaderAnchor ?? file.id : file.id)
+                } else if CampusNoteFormat.isNote(file.url) {
+                    CampusNoteDocumentView(url: file.url).id(file.id)
                 } else if CampusTextFile.isText(file.url) {
                     CampusTextDocumentView(url: file.url).id(file.id)
                 } else {

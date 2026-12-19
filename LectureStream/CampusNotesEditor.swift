@@ -892,7 +892,7 @@ private struct CampusNoteTextView: UIViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+    @MainActor final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         weak var controller: CampusNoteController?
         init(controller: CampusNoteController) { self.controller = controller }
 
@@ -1008,7 +1008,7 @@ private struct CampusNoteCanvas: UIViewRepresentable {
         coordinator.picker.removeObserver(canvas)
     }
 
-    final class Coordinator: NSObject, PKCanvasViewDelegate {
+    @MainActor final class Coordinator: NSObject, PKCanvasViewDelegate {
         let drawing: Binding<PKDrawing>
         let picker = PKToolPicker()
         init(drawing: Binding<PKDrawing>) { self.drawing = drawing }
@@ -1115,7 +1115,7 @@ private struct CampusNoteTextView: NSViewRepresentable {
         }
     }
 
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate {
         weak var controller: CampusNoteController?
         init(controller: CampusNoteController) { self.controller = controller }
         func textDidChange(_ notification: Notification) {

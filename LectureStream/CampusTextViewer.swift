@@ -450,7 +450,7 @@ private struct CampusNativeTextView: UIViewRepresentable {
         if !wrap { view.textContainer.size = CGSize(width: 100_000, height: CGFloat.greatestFiniteMagnitude) }
         controller.view = view
     }
-    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
+    @MainActor final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var text: Binding<String>
         var font = UIFont.systemFont(ofSize: 15)
         weak var controller: CampusTextController?
@@ -544,7 +544,7 @@ private struct CampusNativeTextView: NSViewRepresentable {
         scroll.hasHorizontalScroller = !wrap
         controller.view = view
     }
-    final class Coordinator: NSObject, NSTextViewDelegate, NSGestureRecognizerDelegate {
+    @MainActor final class Coordinator: NSObject, NSTextViewDelegate, NSGestureRecognizerDelegate {
         var text: Binding<String>
         var font = NSFont.systemFont(ofSize: 15)
         weak var controller: CampusTextController?

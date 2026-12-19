@@ -1872,13 +1872,16 @@ struct MoodleScreen: View {
             .onChange(of: model.indexReady) { _, ready in
                 if ready && offline.online && !search.isEmpty { model.searchCourse() }
             }
-            .confirmationDialog("Clear shared university sign-in, Moodle downloads and viewed marks?", isPresented: $confirmReset) {
+            // Centred alerts: on iPad a confirmation dialog attached to the
+            // whole screen shows as an empty popover.
+            .alert("Clear Moodle session?", isPresented: $confirmReset) {
                 Button("Clear Moodle session", role: .destructive) {
                     offline.clear()
                     showDownloaded = false
                     Task { await model.resetSession() }
                 }
-            }
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("This signs you out of Moodle and removes Moodle downloads and viewed marks from this device. Your own files and annotations stay.") }
             .sheet(item: $syncChoice) { course in
                 NavigationStack {
                     Form {
@@ -1897,12 +1900,13 @@ struct MoodleScreen: View {
                         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { syncChoice = nil } } }
                 }.presentationDetents([.medium, .large])
             }
-            .confirmationDialog("Remove downloaded course?", isPresented: Binding(get: { removeCourse != nil }, set: { if !$0 { removeCourse = nil } })) {
+            .alert("Remove downloaded course?", isPresented: Binding(get: { removeCourse != nil }, set: { if !$0 { removeCourse = nil } })) {
                 Button("Remove local downloads", role: .destructive) {
                     if let saved = removeCourse { offline.remove(saved) }
                     removeCourse = nil
                 }
-            }
+                Button("Cancel", role: .cancel) { removeCourse = nil }
+            } message: { Text("Your own files and annotations stay.") }
             .alert("New personal folder", isPresented: $creatingFolder) {
             TextField("Folder name", text: $newFolderName)
             Button("Create") { createFolder() }.disabled(newFolderName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

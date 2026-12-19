@@ -501,12 +501,13 @@ struct CampusStorageEntry: Identifiable {
             #endif
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Done", action: close) } }
             .task { await reload() }
-            .confirmationDialog(pending?.confirm ?? "Free this space?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }), titleVisibility: .visible) {
+            .alert(pending?.confirm ?? "Free this space?", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } })) {
                 Button(pending?.actionTitle ?? "Remove", role: .destructive) {
                     pending?.action?()
                     pending = nil
                     Task { await reload() }
                 }
+                Button("Cancel", role: .cancel) { pending = nil }
             }
         }
         #if os(macOS)

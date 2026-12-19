@@ -1345,8 +1345,10 @@ private enum ExternalSync {
             }
             Button("Cancel", role: .cancel) { renamingItem = nil }
         }
-        .confirmationDialog(deletingItem?.folder == true ? "Delete this folder and everything in it?" : "Delete this file?",
-                            isPresented: Binding(get: { deletingItem != nil }, set: { if !$0 { deletingItem = nil } }), titleVisibility: .visible) {
+        // Alerts, not confirmation dialogs: on iPad a dialog attached to the
+        // whole screen shows as an empty popover under the title.
+        .alert(deletingItem?.folder == true ? "Delete this folder and everything in it?" : "Delete this file?",
+               isPresented: Binding(get: { deletingItem != nil }, set: { if !$0 { deletingItem = nil } })) {
             Button("Delete", role: .destructive) {
                 if let item = deletingItem, let course = selected {
                     let result = library.deleteItem(item, in: course)
@@ -1354,23 +1356,27 @@ private enum ExternalSync {
                 }
                 deletingItem = nil
             }
+            Button("Cancel", role: .cancel) { deletingItem = nil }
         } message: {
-            Text(selected?.syncs == true ? "It is also deleted on your other devices." : "It is deleted on this device.")
+            Text(selected?.syncs == true ? "It is also deleted on your other devices. You can undo for a few seconds." : "You can undo for a few seconds.")
         }
-        .confirmationDialog("Delete this course and its files?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible) {
+        .alert("Delete \u{201C}\(removing?.title ?? "this course")\u{201D} and its files?",
+               isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button("Delete", role: .destructive) {
                 if let course = removing { library.remove(course); if selection == course.id { selection = nil } }
                 removing = nil
             }
+            Button("Cancel", role: .cancel) { removing = nil }
         } message: {
             Text(removing?.syncs == true ? "The course is synced, so it is also deleted on your other devices." : "It is deleted on this device only.")
         }
-        .confirmationDialog("Remove category? Its courses will become uncategorized.", isPresented: Binding(get: { deleteCategory != nil }, set: { if !$0 { deleteCategory = nil } })) {
+        .alert("Remove category?", isPresented: Binding(get: { deleteCategory != nil }, set: { if !$0 { deleteCategory = nil } })) {
             Button("Remove category", role: .destructive) {
                 if let id = deleteCategory { library.removeCategory(id); if category == id { category = nil } }
                 deleteCategory = nil
             }
-        }
+            Button("Cancel", role: .cancel) { deleteCategory = nil }
+        } message: { Text("Its courses become uncategorized; nothing is deleted.") }
         .alert("External courses", isPresented: Binding(get: { library.error != nil }, set: { if !$0 { library.error = nil } })) {
             Button("OK") { library.error = nil }
         } message: { Text(library.error ?? "") }

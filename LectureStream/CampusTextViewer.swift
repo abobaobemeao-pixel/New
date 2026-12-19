@@ -73,7 +73,197 @@ enum CampusTextFile {
 }
 
 /// Lets the toolbar reach the native text view (find bar).
+#if os(iOS)
+typealias CampusPlatformFont = UIFont
+enum CampusTextColors {
+    static var primary: UIColor { .label }
+    static var secondary: UIColor { .secondaryLabel }
+    static var accent: UIColor { .tintColor }
+}
+#else
+typealias CampusPlatformFont = NSFont
+enum CampusTextColors {
+    static var primary: NSColor { .textColor }
+    static var secondary: NSColor { .secondaryLabelColor }
+    static var accent: NSColor { .controlAccentColor }
+}
+#endif
+
+// MARK: - Checklists
+
+/// To-do lines in text files. The file keeps Markdown task syntax
+/// ("- [ ] item", "- [x] item"), so it stays plain text that any editor,
+/// Obsidian or GitHub understands. In the viewer those lines show as ☐ / ☑
+/// that you can tap.
+enum CampusChecklist {
+    static let open: Character = "\u{2610}"     // ☐
+    static let done: Character = "\u{2611}"     // ☑
+    private static let storedTask = try! NSRegularExpression(pattern: #"^([ \t]*)[-*+] \[([ xX])\]( |$)"#, options: [.anchorsMatchLines])
+    private static let shownTask = try! NSRegularExpression(pattern: "^([ \\t]*)([\u{2610}\u{2611}])( |$)", options: [.anchorsMatchLines])
+
+    /// File text → what the viewer shows.
+    static func display(_ text: String) -> String {
+        guard text.contains("[") else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        var result = text
+        for match in storedTask.matches(in: text, range: range).reversed() {
+            guard let whole = Range(match.range, in: result), let indent = Range(match.range(at: 1), in: text),
+                  let mark = Range(match.range(at: 2), in: text) else { continue }
+            let box = text[mark] == " " ? open : done
+            result.replaceSubrange(whole, with: String(text[indent]) + String(box) + " ")
+        }
+        return result
+    }
+    /// What the viewer shows → file text.
+    static func storage(_ text: String) -> String {
+        guard text.contains(open) || text.contains(done) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        var result = text
+        for match in shownTask.matches(in: text, range: range).reversed() {
+            guard let whole = Range(match.range, in: result), let indent = Range(match.range(at: 1), in: text),
+                  let mark = Range(match.range(at: 2), in: text) else { continue }
+            let checked = text[mark].first == done
+            result.replaceSubrange(whole, with: String(text[indent]) + (checked ? "- [x] " : "- [ ] "))
+        }
+        return result
+    }
+    /// The line around a character offset (UTF-16), without its line break.
+    static func lineRange(in text: NSString, at location: Int) -> NSRange {
+        let line = text.lineRange(for: NSRange(location: min(location, text.length), length: 0))
+        var length = line.length
+        while length > 0, let scalar = UnicodeScalar(text.character(at: line.location + length - 1)),
+              CharacterSet.newlines.contains(scalar) { length -= 1 }
+        return NSRange(location: line.location, length: length)
+    }
+    /// Where the box of a line is (UTF-16 offset), if the line is a to-do.
+    static func boxLocation(in text: NSString, line: NSRange) -> Int? {
+        var index = line.location
+        while index < line.location + line.length {
+            let unit = text.character(at: index)
+            if unit == 0x20 || unit == 0x09 { index += 1; continue }
+            return (unit == 0x2610 || unit == 0x2611) ? index : nil
+        }
+        return nil
+    }
+    /// The edit that turns the given lines into to-dos, or back into plain
+    /// lines if they all are to-dos already. Returns the replaced range and
+    /// the new text for it.
+    static func toggleLines(in text: NSString, selection: NSRange) -> (NSRange, String) {
+        let first = lineRange(in: text, at: selection.location)
+        let last = lineRange(in: text, at: max(selection.location, selection.location + selection.length - (selection.length > 0 ? 1 : 0)))
+        let span = NSRange(location: first.location, length: last.location + last.length - first.location)
+        let lines = text.substring(with: span).components(separatedBy: "\n")
+        let allTasks = lines.allSatisfy { line in
+            let trimmed = line.drop { $0 == " " || $0 == "\t" }
+            return trimmed.first == open || trimmed.first == done || line.trimmingCharacters(in: .whitespaces).isEmpty
+        } && lines.contains { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let changed = lines.map { line -> String in
+            let indent = String(line.prefix { $0 == " " || $0 == "\t" })
+            var rest = line.dropFirst(indent.count)
+            if allTasks {
+                if rest.first == open || rest.first == done { rest = rest.dropFirst(); if rest.first == " " { rest = rest.dropFirst() } }
+                return indent + rest
+            }
+            if rest.first == open || rest.first == done { return line }
+            if lines.count > 1 && rest.isEmpty { return line }
+            return indent + String(open) + " " + rest
+        }
+        return (span, changed.joined(separator: "\n"))
+    }
+}
+
 @MainActor final class CampusTextController: ObservableObject {
+    /// Called after the text was changed from code (checklist), so the
+    /// view's text binding is updated.
+    var changed: (() -> Void)?
+    /// Whether boxes may be ticked (the file can be saved).
+    var canToggle = false
+
+    /// Turns the selected lines into to-dos, or back into plain lines.
+    func toggleChecklist() {
+        guard let storage = storage, let text = currentText else { return }
+        let selection = selectedRange
+        let (range, replacement) = CampusChecklist.toggleLines(in: text, selection: selection)
+        storage.replaceCharacters(in: range, with: replacement)
+        select(NSRange(location: range.location + (replacement as NSString).length, length: 0))
+        changed?()
+    }
+    /// Ticks or unticks the box at a character offset. Returns whether it did.
+    @discardableResult
+    func toggleBox(near location: Int) -> Bool {
+        guard canToggle, let storage = storage, let text = currentText, text.length > 0 else { return false }
+        let line = CampusChecklist.lineRange(in: text, at: min(location, text.length))
+        guard let box = CampusChecklist.boxLocation(in: text, line: line) else { return false }
+        let ticked = text.character(at: box) == 0x2611
+        storage.replaceCharacters(in: NSRange(location: box, length: 1), with: String(ticked ? CampusChecklist.open : CampusChecklist.done))
+        changed?()
+        return true
+    }
+    /// Return on a to-do line starts the next to-do; on an empty to-do it
+    /// ends the list. Returns false when it handled the key itself.
+    func handleReturn(at range: NSRange) -> Bool {
+        guard let storage = storage, let text = currentText else { return true }
+        let line = CampusChecklist.lineRange(in: text, at: range.location)
+        guard let box = CampusChecklist.boxLocation(in: text, line: line) else { return true }
+        let indent = text.substring(with: NSRange(location: line.location, length: box - line.location))
+        var contentStart = box + 1
+        if contentStart < line.location + line.length, text.character(at: contentStart) == 0x20 { contentStart += 1 }
+        let content = text.substring(with: NSRange(location: contentStart, length: line.location + line.length - contentStart))
+        if content.trimmingCharacters(in: .whitespaces).isEmpty {
+            storage.replaceCharacters(in: line, with: indent)
+            select(NSRange(location: line.location + (indent as NSString).length, length: 0))
+        } else {
+            let insert = "\n" + indent + String(CampusChecklist.open) + " "
+            storage.replaceCharacters(in: range, with: insert)
+            select(NSRange(location: range.location + (insert as NSString).length, length: 0))
+        }
+        changed?()
+        return false
+    }
+    private var styled = false
+    /// Strikes through ticked to-dos and tints the boxes (display only).
+    /// Skipped while typing in text without to-dos, so long files stay fast.
+    func restyle(font: CampusPlatformFont, force: Bool = false) {
+        guard let storage = storage else { return }
+        let text = storage.string as NSString
+        guard text.length < 2_000_000 else { return }
+        let hasBoxes = storage.string.contains(CampusChecklist.open) || storage.string.contains(CampusChecklist.done)
+        if !force && !hasBoxes && !styled { return }
+        styled = hasBoxes
+        let all = NSRange(location: 0, length: text.length)
+        storage.beginEditing()
+        storage.setAttributes([.font: font, .foregroundColor: CampusTextColors.primary], range: all)
+        if hasBoxes {
+            var location = 0
+            while location < text.length {
+                let line = CampusChecklist.lineRange(in: text, at: location)
+                if let box = CampusChecklist.boxLocation(in: text, line: line) {
+                    storage.addAttribute(.foregroundColor, value: CampusTextColors.accent, range: NSRange(location: box, length: 1))
+                    if text.character(at: box) == 0x2611 {
+                        let rest = NSRange(location: box + 1, length: line.location + line.length - box - 1)
+                        if rest.length > 0 {
+                            storage.addAttributes([.strikethroughStyle: NSUnderlineStyle.single.rawValue,
+                                                   .foregroundColor: CampusTextColors.secondary], range: rest)
+                        }
+                    }
+                }
+                let next = text.lineRange(for: NSRange(location: line.location, length: 0))
+                location = max(next.location + next.length, location + 1)
+            }
+        }
+        storage.endEditing()
+    }
+    #if os(iOS)
+    private var storage: NSTextStorage? { view?.textStorage }
+    private var currentText: NSString? { view.map { $0.text as NSString } }
+    private var selectedRange: NSRange { view?.selectedRange ?? NSRange(location: 0, length: 0) }
+    private func select(_ range: NSRange) { view?.selectedRange = range }
+    #else
+    private var storage: NSTextStorage? { view?.textStorage }
+    private var currentText: NSString? { view.map { $0.string as NSString } }
+    private var selectedRange: NSRange { view?.selectedRange() ?? NSRange(location: 0, length: 0) }
+    private func select(_ range: NSRange) { view?.setSelectedRange(range) }
+    #endif
     #if os(iOS)
     weak var view: UITextView?
     func find() {
@@ -126,11 +316,13 @@ enum CampusTextFile {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 CampusNativeTextView(text: $text, editable: editing, monospaced: monospaced, fontSize: fontSize,
-                                     wrap: wrap, controller: controller)
+                                     wrap: wrap, canToggle: canEdit, controller: controller)
             }
         }
         .task(id: url) { await load() }
         .onDisappear { saveIfNeeded() }
+        // A box ticked while reading is saved straight away.
+        .onChange(of: text) { _, _ in if !editing { saveIfNeeded() } }
     }
 
     private var controls: some View {
@@ -147,6 +339,12 @@ enum CampusTextFile {
                 Text(status).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             if canEdit {
+                Button {
+                    editing = true
+                    controller.toggleChecklist()
+                } label: { Label("Checklist", systemImage: "checklist") }
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                    .help("Turn the selected lines into to-dos (⇧⌘L)")
                 if editing {
                     Button(dirty ? "Save" : "Done") { saveIfNeeded(); editing = false }.fontWeight(.semibold)
                 } else {
@@ -175,8 +373,9 @@ enum CampusTextFile {
         do {
             let loaded = try await Task.detached(priority: .userInitiated) { try CampusTextFile.load(url) }.value
             info = loaded
-            text = loaded.text
-            saved = loaded.text
+            let shown = CampusChecklist.display(loaded.text)
+            text = shown
+            saved = shown
             saver = ExternalCourseText.saver(for: url) ?? CampusImportedPDFs.shared.textSaver(for: url)
             failure = nil
             status = describe()
@@ -188,7 +387,7 @@ enum CampusTextFile {
     private func saveIfNeeded() {
         guard dirty, let saver, let info else { return }
         do {
-            try saver(CampusTextFile.encode(text, encoding: info.encoding))
+            try saver(CampusTextFile.encode(CampusChecklist.storage(text), encoding: info.encoding))
             saved = text
             status = "Saved · " + (describe() ?? "")
         } catch {
@@ -206,12 +405,23 @@ private struct CampusNativeTextView: UIViewRepresentable {
     let monospaced: Bool
     let fontSize: Double
     let wrap: Bool
+    let canToggle: Bool
     let controller: CampusTextController
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text, controller: controller) }
     func makeUIView(context: Context) -> UITextView {
         let view = UITextView()
         view.delegate = context.coordinator
+        // Tapping a ☐ / ☑ ticks it, while reading or editing.
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped(_:)))
+        tap.delegate = context.coordinator
+        view.addGestureRecognizer(tap)
+        let coordinator = context.coordinator
+        controller.changed = { [weak view, weak coordinator] in
+            guard let view, let coordinator else { return }
+            coordinator.text.wrappedValue = view.text
+            coordinator.restyle(view)
+        }
         view.isFindInteractionEnabled = true
         view.alwaysBounceVertical = true
         view.autocorrectionType = .no
@@ -226,21 +436,55 @@ private struct CampusNativeTextView: UIViewRepresentable {
     }
     func updateUIView(_ view: UITextView, context: Context) {
         context.coordinator.text = $text
-        if view.text != text { view.text = text }
+        controller.canToggle = canToggle
+        var restyle = false
+        if view.text != text { view.text = text; restyle = true }
         view.isEditable = editable
         view.isSelectable = true
         let size = CGFloat(fontSize)
         let font = monospaced ? UIFont.monospacedSystemFont(ofSize: size, weight: .regular) : UIFont.systemFont(ofSize: size)
-        if view.font != font { view.font = font }
+        if context.coordinator.font != font { context.coordinator.font = font; restyle = true }
+        if restyle { context.coordinator.restyle(view, force: true) }
         // UITextView always wraps; without wrapping, long lines scroll horizontally.
         view.textContainer.widthTracksTextView = wrap
         if !wrap { view.textContainer.size = CGSize(width: 100_000, height: CGFloat.greatestFiniteMagnitude) }
         controller.view = view
     }
-    final class Coordinator: NSObject, UITextViewDelegate {
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var text: Binding<String>
-        init(text: Binding<String>) { self.text = text }
-        func textViewDidChange(_ textView: UITextView) { text.wrappedValue = textView.text }
+        var font = UIFont.systemFont(ofSize: 15)
+        weak var controller: CampusTextController?
+        init(text: Binding<String>, controller: CampusTextController) { self.text = text; self.controller = controller }
+        func restyle(_ view: UITextView, force: Bool = false) {
+            let selection = view.selectedRange
+            controller?.restyle(font: font, force: force)
+            view.selectedRange = selection
+            view.typingAttributes = [.font: font, .foregroundColor: UIColor.label]
+        }
+        func textViewDidChange(_ textView: UITextView) {
+            text.wrappedValue = textView.text
+            restyle(textView)
+        }
+        func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText string: String) -> Bool {
+            guard string == "\n", let controller else { return true }
+            return controller.handleReturn(at: range)
+        }
+        @objc func tapped(_ gesture: UITapGestureRecognizer) {
+            guard let view = gesture.view as? UITextView, let controller, controller.canToggle else { return }
+            let point = gesture.location(in: view)
+            guard let position = view.closestPosition(to: point) else { return }
+            let text = view.text as NSString
+            let offset = view.offset(from: view.beginningOfDocument, to: position)
+            let line = CampusChecklist.lineRange(in: text, at: min(offset, text.length))
+            guard let box = CampusChecklist.boxLocation(in: text, line: line),
+                  let start = view.position(from: view.beginningOfDocument, offset: box),
+                  let end = view.position(from: start, offset: 1),
+                  let range = view.textRange(from: start, to: end) else { return }
+            // Only a tap on (or right next to) the box itself.
+            guard view.firstRect(for: range).insetBy(dx: -12, dy: -8).contains(point) else { return }
+            controller.toggleBox(near: box)
+        }
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
     }
 }
 #else
@@ -250,13 +494,24 @@ private struct CampusNativeTextView: NSViewRepresentable {
     let monospaced: Bool
     let fontSize: Double
     let wrap: Bool
+    let canToggle: Bool
     let controller: CampusTextController
 
-    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text, controller: controller) }
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSTextView.scrollableTextView()
         guard let view = scroll.documentView as? NSTextView else { return scroll }
         view.delegate = context.coordinator
+        // Clicking a ☐ / ☑ ticks it, while reading or editing.
+        let click = NSClickGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.clicked(_:)))
+        click.delegate = context.coordinator
+        view.addGestureRecognizer(click)
+        let coordinator = context.coordinator
+        controller.changed = { [weak view, weak coordinator] in
+            guard let view, let coordinator else { return }
+            coordinator.text.wrappedValue = view.string
+            coordinator.restyle(view)
+        }
         view.usesFindBar = true
         view.isIncrementalSearchingEnabled = true
         view.isRichText = false
@@ -272,12 +527,15 @@ private struct CampusNativeTextView: NSViewRepresentable {
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let view = scroll.documentView as? NSTextView else { return }
         context.coordinator.text = $text
-        if view.string != text { view.string = text }
+        controller.canToggle = canToggle
+        var restyle = false
+        if view.string != text { view.string = text; restyle = true }
         view.isEditable = editable
         view.isSelectable = true
         let size = CGFloat(fontSize)
         let font = monospaced ? NSFont.monospacedSystemFont(ofSize: size, weight: .regular) : NSFont.systemFont(ofSize: size)
-        if view.font != font { view.font = font }
+        if context.coordinator.font != font { context.coordinator.font = font; restyle = true }
+        if restyle { context.coordinator.restyle(view, force: true) }
         if let container = view.textContainer {
             container.widthTracksTextView = wrap
             if !wrap { container.size = NSSize(width: 100_000, height: CGFloat.greatestFiniteMagnitude) }
@@ -286,13 +544,43 @@ private struct CampusNativeTextView: NSViewRepresentable {
         scroll.hasHorizontalScroller = !wrap
         controller.view = view
     }
-    final class Coordinator: NSObject, NSTextViewDelegate {
+    final class Coordinator: NSObject, NSTextViewDelegate, NSGestureRecognizerDelegate {
         var text: Binding<String>
-        init(text: Binding<String>) { self.text = text }
+        var font = NSFont.systemFont(ofSize: 15)
+        weak var controller: CampusTextController?
+        init(text: Binding<String>, controller: CampusTextController) { self.text = text; self.controller = controller }
+        func restyle(_ view: NSTextView, force: Bool = false) {
+            let selection = view.selectedRanges
+            controller?.restyle(font: font, force: force)
+            view.selectedRanges = selection
+            view.typingAttributes = [.font: font, .foregroundColor: NSColor.textColor]
+        }
         func textDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSTextView else { return }
             text.wrappedValue = view.string
+            restyle(view)
         }
+        func textView(_ textView: NSTextView, shouldChangeTextIn range: NSRange, replacementString string: String?) -> Bool {
+            guard string == "\n", let controller else { return true }
+            return controller.handleReturn(at: range)
+        }
+        @objc func clicked(_ gesture: NSClickGestureRecognizer) {
+            guard let view = gesture.view as? NSTextView, let controller, controller.canToggle,
+                  let layout = view.layoutManager, let container = view.textContainer else { return }
+            let point = gesture.location(in: view)
+            let text = view.string as NSString
+            let index = view.characterIndexForInsertion(at: point)
+            let line = CampusChecklist.lineRange(in: text, at: min(index, text.length))
+            guard let box = CampusChecklist.boxLocation(in: text, line: line) else { return }
+            let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: box, length: 1), actualCharacterRange: nil)
+            var rect = layout.boundingRect(forGlyphRange: glyphs, in: container)
+            rect.origin.x += view.textContainerOrigin.x
+            rect.origin.y += view.textContainerOrigin.y
+            // Only a click on (or right next to) the box itself.
+            guard rect.insetBy(dx: -10, dy: -6).contains(point) else { return }
+            controller.toggleBox(near: box)
+        }
+        func gestureRecognizer(_ gestureRecognizer: NSGestureRecognizer, shouldRecognizeSimultaneouslyWith other: NSGestureRecognizer) -> Bool { true }
     }
 }
 #endif

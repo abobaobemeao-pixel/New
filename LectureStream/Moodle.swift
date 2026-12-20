@@ -2195,6 +2195,8 @@ struct MoodleScreen: View {
                                 Spacer(minLength: 4)
                                 if !item.isFolder { Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary) }
                             }.padding(.leading, CGFloat(min(row.depth, 6)) * 18).padding(.vertical, 5)
+                            // The whole row opens it, also the empty space after a short title.
+                            .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         if !item.isCourse, !item.isFolder, let course = model.currentCourse {
                             viewedButton(item, course: course)

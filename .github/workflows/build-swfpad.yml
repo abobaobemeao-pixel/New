@@ -1,0 +1,33 @@
+name: Build SwfPad
+on:
+  push:
+    branches: [swfpad]
+    paths: ['SwfPad/**', '.github/workflows/build-swfpad.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: swfpad-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mac:
+    # Apple silicon, because the app bundles Java for the machine it is built on.
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/cache@v4
+        with:
+          path: SwfPad/build/downloads
+          key: swfpad-downloads-${{ hashFiles('SwfPad/build.sh') }}
+      - name: Build, test and package
+        run: bash SwfPad/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SwfPad
+          path: SwfPad/build/SwfPad.dmg
+          if-no-files-found: error

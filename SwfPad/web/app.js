@@ -4,7 +4,7 @@ const MAC = /Mac/.test(navigator.platform);
 const key = k => k.replace(/Mod/g, MAC ? 'Cmd' : 'Ctrl');
 const token = location.hash.slice(1);
 let st = {}, scripts = [], units = [], byId = new Map(), byName = new Map(), tabs = [], cur = null;
-let edAs, edPc, view = localStorage.view || 'split', loadingPc = 0;
+let edAs, edPc, view = localStorage.view || 'split';
 const problems = new Map();
 
 // ------------------------------------------------------------ helpers
@@ -255,10 +255,15 @@ async function loadPc(t = cur) {
   if (!t || view === 'as' || !t.methods.length || pcDirty(t)) { if (t === cur) locks(); return; }
   const name = t.want || methodAtCursor(t) || t.pc?.name || (t.methods.find(m => m.line) || t.methods[0]).name;
   if (t.pc && t.pc.name === name && t.pc.rev === st.rev) { t.want = null; if (t === cur) drawMethods(t); return; }
-  const n = ++loadingPc;
+  if (t.load?.name === name && t.load.rev === st.rev) return t.load.done;
+  const load = t.load = { name, rev: st.rev };
+  load.done = fetchPc(t, load).finally(() => { if (t.load === load) t.load = null; });
+  return load.done;
+}
+async function fetchPc(t, load) {
   if (t.rev !== st.rev) { const r = await api('source', { id: t.id }); t.methods = r.methods; t.rev = r.rev; }
-  const m = t.methods.find(x => x.name === name) || t.methods[0], r = await api('pcode', { id: t.id, method: m.index });
-  if (n !== loadingPc || t.as.isDisposed() || pcDirty(t)) return;
+  const m = t.methods.find(x => x.name === load.name) || t.methods[0], r = await api('pcode', { id: t.id, method: m.index });
+  if (t.load !== load || t.as.isDisposed() || pcDirty(t)) return; // a newer request took over
   if (!t.pc) { t.pc = { model: model('', 'pcode') }; t.pc.model.onDidChangeContent(refreshDirty); }
   Object.assign(t.pc, { name: m.name, index: m.index, rev: r.rev }); t.want = null;
   t.pc.saved = -1; t.pc.model.setValue(r.text); t.pc.saved = t.pc.model.getAlternativeVersionId();
@@ -276,7 +281,6 @@ function setView(v) {
 }
 
 // ------------------------------------------------------------ save, build, run
-let busy = false;
 async function saveTab(t) {
   if (!dirty(t)) return true;
   const pc = pcDirty(t); say('Compiling ' + simple(t) + '...');
@@ -315,7 +319,10 @@ function drawProblems() {
   $('#problems').replaceChildren(...(all.length ? all.map(p => el('div', { class: 'problem ' + p.severity, onclick: () => openTab(p.id, { line: p.line, pcode: p.pcode, method: 0, methodName: p.method }) }, icon(p.severity === 'error' ? 'error' : 'warning'), el('span', {}, p.message), el('small', {}, `${p.path}:${p.line}${p.pcode ? ' (P-code of ' + p.method + ')' : ''}`)))
     : [el('p', { class: 'note' }, 'No problems found.')]));
 }
-const once = f => guard(async (...a) => { if (busy) return; busy = true; try { return await f(...a); } finally { busy = false; } });
+/** Runs compile, build and undo strictly one after another, in the order they were asked for. */
+let queue = Promise.resolve();
+const inTurn = f => (...a) => { const p = queue.then(() => f(...a)); queue = p.catch(() => { }); return p; };
+const once = f => guard(inTurn(f));
 async function saveAll() { for (const t of tabs.filter(dirty)) if (!await saveTab(t)) { activate(t); return false; } return true; }
 const doBuild = async path => {
   if (!st.name || !await saveAll()) return false;
@@ -377,15 +384,15 @@ const commands = {
   quick: { label: 'Go to class...', key: 'Mod+P', run: () => st.name ? quick() : openDialog() },
   save: { label: 'Save: compile this script into the SWF', key: 'Mod+S', run: once(async () => { if (cur) { if (dirty(cur)) await saveTab(cur); else say('Nothing to save here'); } }) },
   build: { label: 'Build SWF', key: 'Mod+Shift+B', run: once(() => doBuild()) },
-  buildAs: { label: 'Build SWF as...', run: guard(async () => { if (!st.name) return; const p = await ask({ msg: 'Save the new SWF as', input: st.output, ok: 'Build' }); if (p) await once(() => doBuild(p))(); }) },
+  buildAs: { label: 'Build SWF as...', run: guard(async () => { if (!st.name) return; const p = await ask({ msg: 'Save the new SWF as', input: st.output, ok: 'Build' }); if (p) await inTurn(() => doBuild(p))(); }) },
   run: { label: 'Build and run with the AIR SDK', key: 'F5', run: once(doRun) },
   stop: { label: 'Stop the running app', run: guard(() => api('stop')) },
   reveal: { label: 'Show the built SWF in Finder', run: guard(() => api('reveal')) },
   search: { label: 'Search all scripts', key: 'Mod+Shift+F', run: () => side('search') },
   explorer: { label: 'Show explorer', key: 'Mod+Shift+E', run: () => side('explorer') },
   symbol: { label: 'Go to method in this class', key: 'Mod+Shift+O', run: () => { edAs.focus(); edAs.trigger('', 'editor.action.quickOutline'); } },
-  newClass: { label: 'New class...', run: guard(async () => { const n = await ask({ msg: 'Full name of the new class', input: 'game.DebugPanel', ok: 'Create' }); if (!n) return; if (!await saveAll()) return; const r = await api('addClass', { name: n }); setState(r); await loadTree(); await openTab(r.id); say(n + ' added', 'ok'); }) },
-  undoCompile: { label: 'Undo the last compile', run: guard(async () => { if (!st.undo) { say('Nothing to undo'); return; } if (!await ask({ msg: `Undo this compile: ${st.undo}?` + (tabs.some(dirty) ? '\nUnsaved edits in open tabs are discarded too.' : ''), ok: 'Undo it' })) return; const r = await api('undo'); setState(r); await reloadTabs(); say('Undone: ' + r.undone, 'ok'); }) },
+  newClass: { label: 'New class...', run: guard(async () => { const n = await ask({ msg: 'Full name of the new class', input: 'game.DebugPanel', ok: 'Create' }); if (!n) return; await inTurn(async () => { if (!await saveAll()) return; const r = await api('addClass', { name: n }); setState(r); await loadTree(); await openTab(r.id); say(n + ' added', 'ok'); })(); }) },
+  undoCompile: { label: 'Undo the last compile', run: guard(async () => { if (!st.undo) { say('Nothing to undo'); return; } if (!await ask({ msg: `Undo this compile: ${st.undo}?` + (tabs.some(dirty) ? '\nUnsaved edits in open tabs are discarded too.' : ''), ok: 'Undo it' })) return; await inTurn(async () => { const r = await api('undo'); setState(r); await reloadTabs(); say('Undone: ' + r.undone, 'ok'); })(); }) },
   split: { label: 'Toggle split view', key: 'Mod+\\', run: () => setView(view === 'split' ? 'as' : 'split') },
   sidebar: { label: 'Toggle sidebar', key: 'Mod+B', run: () => { $('#side').hidden = $('#g1').hidden = !$('#side').hidden; } },
   panel: { label: 'Toggle bottom panel', key: 'Mod+J', run: () => showPanel($('#panel').hidden ? undefined : false) },

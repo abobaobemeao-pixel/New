@@ -100,7 +100,10 @@ try:
     r = api("assemble", id=cls, method=run, rev=p["rev"], text=p["text"].replace('"patched"', '"from P-code"'))
     check(r["ok"] and '"from P-code"' in r["text"], "assembles P-code")
     r = api("addClass", name="game.DebugPanel")
-    check(r["id"] == "0|game.DebugPanel", "adds a class")
+    check(r["id"] == "0|game.DebugPanel" and r["undo"] == "new class game.DebugPanel" and r["unbuilt"], "adds a class")
+    r = api("undo")
+    check("0|game.DebugPanel" not in r["changed"] and r["count"] == 195, "undoes it")
+    api("addClass", name="game.DebugPanel")
     r = api("build")
     built = folder / "game_mod.swf"
     check(built.is_file() and Path(r["output"]).name == built.name, "builds a new SWF")

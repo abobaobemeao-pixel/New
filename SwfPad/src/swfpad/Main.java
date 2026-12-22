@@ -285,10 +285,14 @@ public class Main {
                 return result(eng().compile(id, in.getString("text", "")), id);
             case "assemble":
                 return result(eng().assemble(id, in.getInt("method", -1), in.getString("text", ""), in.getInt("rev", -1)), id);
-            case "addClass":
-                return state().add("id", eng().addClass(in.getString("name", "").trim()));
-            case "undo":
-                return state().add("undone", eng().undoLast());
+            case "addClass": { // the change first, then the state that includes it
+                String added = eng().addClass(in.getString("name", "").trim());
+                return state().add("id", added);
+            }
+            case "undo": {
+                String undone = eng().undoLast();
+                return state().add("undone", undone);
+            }
             case "build":
                 return build(in.getString("path", ""));
             case "search":

@@ -1,0 +1,53 @@
+#!/bin/bash
+# Finds Java (normally the copy inside the app), starts SwfPad in the background and lets it open its window.
+RES="$(cd "$(dirname "$0")/../Resources" && pwd)"
+LOGDIR="$HOME/Library/Logs"; [ -d "$LOGDIR" ] || LOGDIR="${TMPDIR:-/tmp}"
+LOG="$LOGDIR/SwfPad.log"
+
+dialog() { # text, button that opens the link, link
+  if command -v osascript >/dev/null; then
+    answer=$(osascript -e 'on run a' -e 'display dialog (item 1 of a) with title "SwfPad" buttons {"Close", item 2 of a} default button 2' -e 'end run' "$1" "$2" 2>/dev/null)
+    case "$answer" in *"$2"*) open "$3" ;; esac
+  else
+    echo "$1" >&2
+  fi
+}
+
+find_java() {
+  for j in "$RES/runtime/bin/java" "$JAVA_HOME/bin/java" \
+      "$(/usr/libexec/java_home 2>/dev/null)/bin/java" \
+      /opt/homebrew/opt/openjdk*/bin/java /usr/local/opt/openjdk*/bin/java \
+      /Library/Java/JavaVirtualMachines/*/Contents/Home/bin/java \
+      "$HOME"/Library/Java/JavaVirtualMachines/*/Contents/Home/bin/java \
+      "$HOME"/.sdkman/candidates/java/current/bin/java \
+      "$HOME"/miniconda3/bin/java "$HOME"/anaconda3/bin/java "$HOME"/miniforge3/bin/java /opt/homebrew/bin/java \
+      /Applications/FFDec.app/Contents/*/bin/java /Applications/FFDec.app/Contents/*/*/bin/java \
+      /Applications/FFDec.app/Contents/*/*/Contents/Home/bin/java \
+      "$(command -v java)"; do
+    if [ -x "$j" ] && "$j" -version >/dev/null 2>&1; then echo "$j"; return; fi
+  done
+}
+
+JAVA="$(find_java)"
+if [ -z "$JAVA" ]; then
+  dialog "SwfPad needs Java. Download the macOS aarch64 JRE (.pkg), install it, then open SwfPad again." "Get Java" "https://adoptium.net/temurin/releases/?os=mac&arch=aarch64&package=jre"
+  exit 1
+fi
+
+# Apps started from Finder get no language settings, which breaks file names like "dröp.swf"
+case "$LC_ALL$LC_CTYPE$LANG" in
+  *UTF-8*|*utf8*) ;;
+  *) if [ "$(uname)" = Darwin ]; then export LC_ALL=en_US.UTF-8; else export LC_ALL=C.UTF-8; fi ;;
+esac
+
+[ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 2000000 ] && : > "$LOG"
+echo "--- $(date) $JAVA" >> "$LOG"
+nohup "$JAVA" -Xmx4g -Xss4m -Dfile.encoding=UTF-8 -Djava.awt.headless=true -jar "$RES/swfpad.jar" "$@" >> "$LOG" 2>&1 < /dev/null &
+PID=$!
+for i in 1 2 3 4 5 6 7 8; do
+  sleep 0.5
+  if ! kill -0 $PID 2>/dev/null; then
+    wait $PID || { dialog "SwfPad could not start. The log file says why." "Show log" "$LOG"; exit 1; }
+    exit 0
+  fi
+done

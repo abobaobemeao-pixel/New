@@ -1,0 +1,14 @@
+SwfPad is built on these open source projects:
+
+- FFDec library 26.6.0 (ffdec_lib.jar, LGPL 3): reads, decompiles, compiles and writes SWF files.
+  Source: https://github.com/jindrapetrik/jpexs-decompiler/tree/version26.6.0
+  The jar is unmodified. You can replace lib/ffdec_lib.jar with your own build.
+- Monaco Editor 0.52.2 (MIT): the text editor component of VS Code.
+  Source: https://github.com/microsoft/monaco-editor
+  Its icon font, Codicons, is licensed under CC BY 4.0: https://github.com/microsoft/vscode-codicons
+- The other jars in lib/ come unmodified from the FFDec 26.6.0 download. Their licences are in this folder.
+
+flashlib/ holds Adobe's and HARMAN's API description files, as shipped with FFDec.
+SwfPad is not affiliated with FFDec, Microsoft or Adobe.
+
+runtime/ is an OpenJDK runtime (GPL 2 with Classpath Exception). Its licences are in runtime/legal.

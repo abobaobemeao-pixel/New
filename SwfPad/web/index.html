@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SwfPad</title>
+<link rel="icon" type="image/png" href="icon.png">
+<link rel="stylesheet" href="vs/editor/editor.main.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <button data-cmd="open" title="Open SWF"><i class="codicon codicon-folder-opened"></i>Open</button>
+  <button data-cmd="save" title="Compile this script into the SWF"><i class="codicon codicon-save"></i>Save</button>
+  <button data-cmd="build" class="primary" title="Write the new SWF"><i class="codicon codicon-package"></i>Build SWF</button>
+  <button data-cmd="run" title="Build and start with the AIR SDK"><i class="codicon codicon-play"></i>Run</button>
+  <button data-cmd="quick" id="title" title="Go to a class"></button>
+  <div class="seg" id="view" role="group" aria-label="View">
+    <button data-view="as">ActionScript</button><button data-view="split">Split</button><button data-view="pcode">P-code</button>
+  </div>
+</header>
+<main>
+  <nav id="activity">
+    <button data-side="explorer" title="Explorer"><i class="codicon codicon-files"></i></button>
+    <button data-side="search" title="Search"><i class="codicon codicon-search"></i></button>
+    <span class="grow"></span>
+    <button data-cmd="commands" title="All commands"><i class="codicon codicon-settings-gear"></i></button>
+  </nav>
+  <aside id="side">
+    <section id="explorer">
+      <h2>Explorer <button data-cmd="newClass" title="New class"><i class="codicon codicon-new-file"></i></button><button data-cmd="collapse" title="Collapse all"><i class="codicon codicon-collapse-all"></i></button></h2>
+      <input id="filter" placeholder="Filter by name" aria-label="Filter by name" spellcheck="false">
+      <div id="tree" role="tree"></div>
+    </section>
+    <section id="search" hidden>
+      <h2>Search</h2>
+      <div class="searchbox"><input id="q" placeholder="Search all scripts" aria-label="Search all scripts" spellcheck="false">
+        <button data-opt="matchCase" title="Match case">Aa</button><button data-opt="word" title="Whole word"><i class="codicon codicon-whole-word"></i></button><button data-opt="regex" title="Regular expression"><i class="codicon codicon-regex"></i></button></div>
+      <div class="seg" id="where"><button data-pcode="0" class="on">ActionScript</button><button data-pcode="1">P-code</button></div>
+      <p id="sinfo" aria-live="polite"></p>
+      <div id="hits"></div>
+    </section>
+  </aside>
+  <div class="gutter" id="g1"></div>
+  <div id="work">
+    <div id="tabs" role="tablist"></div>
+    <div id="welcome"></div>
+    <div id="editors" hidden>
+      <div class="pane" id="paneAs"><div class="bar"><span id="asInfo"></span></div><div class="ed" id="edAs"></div></div>
+      <div class="gutter" id="g2"></div>
+      <div class="pane" id="panePc"><div class="bar"><select id="method" aria-label="Method"></select><span id="pcInfo"></span></div><div class="ed" id="edPc"></div></div>
+    </div>
+    <div class="gutter h" id="g3"></div>
+    <div id="panel">
+      <div class="ptabs"><button data-panel="problems" class="on">Problems <b id="pcount"></b></button><button data-panel="output">Output</button><span class="grow"></span><button data-cmd="stop" id="stop" hidden>Stop</button><button data-cmd="panel" title="Close panel"><i class="codicon codicon-close"></i></button></div>
+      <div id="problems"></div><pre id="output" hidden></pre>
+    </div>
+  </div>
+</main>
+<footer id="status"><span id="sFile"></span><span id="sMsg" aria-live="polite"></span><span class="grow"></span><span id="sIndex"></span><span id="sPos"></span><span id="sKind"></span></footer>
+<div id="overlay" hidden></div>
+<script src="vs/loader.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

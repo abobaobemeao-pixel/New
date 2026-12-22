@@ -101,3 +101,29 @@ workflows:
       - macOS/build/CampusStream-macOS.dmg
       - macOS/build/CampusStream-macOS.zip
       - build-mac.log
+
+  # SwfPad is a separate app: an ActionScript and P-code editor for SWF files.
+  # It lives in SwfPad/ on the swfpad branch and shares nothing with CampusStream.
+  # The build tests the finished app and stops if a test fails.
+  swfpad:
+    name: SwfPad (SWF editor for Mac)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      xcode: 16.4
+      java: 21
+    cache:
+      cache_paths:
+        - $CM_BUILD_DIR/SwfPad/build/downloads
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: swfpad
+          include: true
+      cancel_previous_builds: true
+    scripts:
+      - name: Build, test and package
+        script: bash SwfPad/build.sh
+    artifacts:
+      - SwfPad/build/SwfPad.dmg

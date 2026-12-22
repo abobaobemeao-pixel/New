@@ -42,7 +42,7 @@ tar -xzf build/downloads/monaco.tgz -C build/monaco
 echo "== Assemble"
 # Only the jars the library needs. fla_convert.jar must stay out: it clashes with ffdec_lib.jar.
 for j in ffdec_lib LZMA antlr-runtime-4.11.1 avi cmykjpeg ddsreader decimal gif gifreader gnujpdf jlayer-1.0.2 \
-    jpexs-apng jpexs-jxr-1.0.0 minimal-json-0.9.5 miterstroke nellymoser sfntly tga ttf; do
+    jpexs-apng jpexs-jxr-1.0.0 minimal-json-0.9.5 miterstroke nellymoser sfntly tga tomlj-1.1.1 ttf; do
   cp "build/ffdec/lib/$j.jar" "$RES/lib/"
 done
 cp build/ffdec/flashlib/* "$RES/flashlib/"

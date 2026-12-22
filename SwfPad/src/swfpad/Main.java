@@ -6,6 +6,7 @@ import com.eclipsesource.json.JsonObject;
 import com.eclipsesource.json.JsonValue;
 import com.jpexs.decompiler.flash.abc.avm2.AVM2Code;
 import com.jpexs.decompiler.flash.abc.avm2.instructions.InstructionDefinition;
+import com.jpexs.decompiler.flash.configuration.AppDirectoryProvider;
 import com.jpexs.decompiler.flash.configuration.Configuration;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -57,6 +58,7 @@ public class Main {
             return;
         }
         loadSettings();
+        separateFromFFDec();
         Configuration.playerLibLocation.set(new File(appDir, "flashlib/playerglobal32_0.swc").getAbsolutePath());
         Configuration.airLibLocation.set(new File(appDir, "flashlib/airglobal.swc").getAbsolutePath());
 
@@ -87,6 +89,21 @@ public class Main {
                 instance.delete();
                 System.exit(0);
             }
+        }
+    }
+
+    /**
+     * The FFDec library reads the settings of an installed FFDec from the home folder. This gives it a folder
+     * of its own, so those settings can neither stop SwfPad nor change its results. Must run before Configuration is used.
+     */
+    private static void separateFromFFDec() {
+        File own = new File(DATA, "ffdec");
+        own.mkdirs();
+        System.setProperty("user.home", own.getPath());
+        try {
+            AppDirectoryProvider.getFFDecHome(); // remembers the folder from here on
+        } finally {
+            System.setProperty("user.home", HOME.getPath());
         }
     }
 

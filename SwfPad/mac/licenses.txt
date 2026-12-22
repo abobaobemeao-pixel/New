@@ -7,6 +7,7 @@ SwfPad is built on these open source projects:
   Source: https://github.com/microsoft/monaco-editor
   Its icon font, Codicons, is licensed under CC BY 4.0: https://github.com/microsoft/vscode-codicons
 - The other jars in lib/ come unmodified from the FFDec 26.6.0 download. Their licences are in this folder.
+  tomlj (Apache 2.0): https://github.com/tomlj/tomlj
 
 flashlib/ holds Adobe's and HARMAN's API description files, as shipped with FFDec.
 SwfPad is not affiliated with FFDec, Microsoft or Adobe.

@@ -22,6 +22,11 @@ data = home / ("Library/Application Support/SwfPad" if mac else ".swfpad")
 log = home / "Library/Logs/SwfPad.log"
 log.parent.mkdir(parents=True)
 
+# An installed FFDec leaves settings here. SwfPad must neither need nor use them, even when they are broken.
+for folder in ("Library/Application Support/FFDec", ".config/FFDec", ".FFDec"):
+    (home / folder).mkdir(parents=True)
+    (home / folder / "config.toml").write_text("[decompilation]\nautoDeobfuscate = tru\nthis is not valid")
+
 # Java takes the home folder from the user account, not from HOME, so it is passed separately.
 # The language settings are removed because apps started from Finder have none either.
 env = {k: v for k, v in os.environ.items() if k not in ("JAVA_HOME", "LANG", "LC_ALL", "LC_CTYPE")}
@@ -62,6 +67,8 @@ instance = json.loads(info.read_text())
 base = f"http://127.0.0.1:{instance['port']}"
 try:
     check("/runtime/bin/java" in log.read_text(errors="replace"), "it uses the Java inside the app")
+    check("Exception" not in log.read_text(errors="replace") and "SEVERE" not in log.read_text(errors="replace"),
+          "it ignores the settings of an installed FFDec")
     for page in ("/", "/app.js", "/style.css", "/vs/loader.js", "/vs/editor/editor.main.js",
                  "/vs/base/browser/ui/codicons/codicon/codicon.ttf"):
         check(len(request(page).read()) > 100, "serves " + page)
